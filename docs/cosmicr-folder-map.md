@@ -21,6 +21,10 @@ flowchart TD
     app -.->|ppc-inspect only| reference
 ```
 
+## Runtime dependencies and licensing
+
+See [dependency pins and licenses](dependencies.md) for the pinned Mesa KosmicKrisp revision (`git-c5fb1c3265`), installed-library hash, MIT licensing qualification, and driver fallback/benchmark policy. KosmicKrisp is the default and the only performance baseline; MoltenVK is retained only for compatibility fallback or explicit override.
+
 ## Required paths
 
 | Folder | Role | Path binding |

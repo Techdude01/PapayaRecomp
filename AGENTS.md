@@ -72,6 +72,14 @@ execution blocker. Crash → inspect → verified fix → run again.
 
 Do not claim PPC execution, initialization, first frame, title screen, menu, or gameplay without runtime evidence for that milestone. Prioritize the next observable guest milestone over broad import coverage, renderer rewrites, or tooling work.
 
+## Driver and performance policy — user decision 2026-10-28
+
+- KosmicKrisp is the default driver and the only performance baseline. The user explicitly reported that the current visual check passed; do not substitute model visual judgments.
+- Preserve `--vulkan_driver=moltenvk` as a manual compatibility override and automatic fallback on missing/failed KosmicKrisp initialization, with one clear fallback log line. Do not run further MoltenVK performance cross-checks. Leave its driver-specific async-submit setting unchanged.
+- Mesa pin and licensing/provenance are recorded in `docs/dependencies.md`; preserve that record when changing dependencies.
+- For 1440p optimization work, take the requested single hidden Candidate 3 Metal System Trace and attribute encoder GPU time, MSAA sample counts, shader depth writes/discard, and transfer count/cost before selecting a target.
+- Optimization benchmarks use one matched A/B with cooldown at 90 Hz. Accept a change only for a gain of at least 3 ms with a matched workload. Traced-run timings are diagnostic, not clean A/B evidence.
+
 ## Face diagnostic resolution
 
 Use 1× (1280×720) for future face diagnostic loops by default because it is faster. Use 2× only when a specific mechanism requires that scale, and record the reason. Never compare pixel coordinates or coverage counts across scales without an explicit mapping. The user alone judges whether nose/body/eye visuals look fixed; automated analysis may measure mechanisms but must not issue visual acceptance.
