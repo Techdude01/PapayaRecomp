@@ -118,3 +118,12 @@ Controlled A/B evaluation at 2× guest resolution (2560×1440) on KosmicKrisp (M
 | **Cand 3 (Both Combined)** | `4e11ac0e958f4ab89bde39901e32ecb9` | **90.0 Hz** | 25.979 ms | 38.49 | 1165.7 | 17.0 | 16.12 | **-3.733 ms** | **ACCEPTED** (Compound gain over Base) |
 | **Cand 4 (Cand 3 + DONT_CARE Pruning)** | `0abc8741b43e408fa10ea58c3acb64ec` | **90.0 Hz** | 26.912 ms | 37.16 | 1162.8 | 17.0 | 16.22 | +0.933 ms vs C3 (-2.800 ms vs Base) | **REJECTED** (Adds 0.93 ms overhead vs C3; stays gated) |
 
+## Current Directive: 1440p GPU Bottleneck Attribution
+
+Continuation specification written: [GPU_PROFILING_CONTINUATION_SPEC.md](GPU_PROFILING_CONTINUATION_SPEC.md).
+
+- **Objective**: Identify where the remaining ~26.0 ms of GPU time goes at 1440p (Candidate 3 settings) without implementing new optimizations yet.
+- **Driver Finding**: Mesa Honeykrisp reports `timestampValidBits = 0` and `_kk_CmdWriteTimestamp2` is a stub `ret`. In-stream Vulkan query timestamps are unavailable in Honeykrisp; fallback uses `GpuCompletionTracker` fence intervals (`gpu_complete_interval_ms` = 25.827 ms). MoltenVK natively supports 64-bit query timestamps on the same hardware.
+- **Code Status**: Scope profiling infrastructure implemented in `external/rexglue-sdk` (commit `90a6fa9`). `rexgpu-xenos` build passes cleanly. Next agent continues at Step 1 of the continuation spec.
+
+
