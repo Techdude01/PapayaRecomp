@@ -1,0 +1,105 @@
+# Codex review: findings and evidence snapshot
+
+Advisory snapshot, 2026-10-27. See [scope](README.md). Source state:
+[active STATE.md](../out/fps-next-20261027/STATE.md). Files are being edited by
+another worker; recheck everything before acting. This review did not inspect
+the live bridge or change its jobs.
+
+## What the evidence supports
+
+The historical Option A table reports GPU time falling from about 26.44 ms to
+16.58–16.62 ms, with main passes falling from about 237 to 58.1. That is a
+substantial reported gain. Its 99.5–99.7% one-vblank share describes that
+window, not a guaranteed 60 FPS lock. Mean GPU time has only about
+0.05–0.09 ms below a nominal 16.67 ms budget; tails and heavier scenes matter.
+CPU wall time near 16.4–16.5 ms also deserves attention after GPU savings.
+
+The earlier C5 run reports much smaller render area without a clear timing
+win. That does not isolate the exact GPU bottleneck. Render-area pixels are
+an area proxy, not measured physical attachment bandwidth. Pass-count and
+timing changes support an optimization result, not a precise attribution of
+all saved time to tile LOAD/STORE traffic.
+
+## Concrete issues found in the current files
+
+1. **Fallback test coverage is overstated.**
+   [shared_memory_hoist_test.cpp](../external/rexglue-sdk/tests/unit/graphics/vulkan/shared_memory_hoist_test.cpp)
+   implements a separate `SharedMemoryHazardSimulator`. It tests its own
+   counters and decisions, not `VulkanSharedMemory::UploadRanges`, actual
+   command placement, or production fallback counters. The reported 32
+   assertions are not proof of the production fallback. Tests were read,
+   not executed, during this review.
+2. **A future hoist control can silently enable the candidate.**
+   [run-hoist-abba.py](../out/fps-next-20261027/run-hoist-abba.py)
+   appends `--hoist-shmem-uploads` only for B and omits it for A.
+   [replay-ben-phase1e.envpass](../out/fps-next-20261027/replay-ben-phase1e.envpass)
+   now defaults that setting to true and supports `--no-hoist-shmem-uploads`.
+   A future Option A comparison therefore needs explicit OFF for A. This
+   observation does not retroactively invalidate runs made with older scripts.
+3. **C5 relies on an inherited hoist setting.**
+   [run-c5-abba.py](../out/fps-next-20261027/run-c5-abba.py)
+   currently supplies no explicit hoist flag in either arm. The current helper
+   defaults it ON, but the transcript documents an earlier OFF override.
+   Explicit settings plus actual runtime evidence are more robust than either
+   C++ or helper defaults.
+4. **Artifact prefixes are reused.** Both scripts name results by scale and
+   arm, without a unique experiment ID. Current files differ from the original
+   ABBA table; preserve immutable per-experiment copies before another rerun.
+5. **1440p remains unmatched.** Current A1/B1 CSVs average 147 versus about
+   435 draws. These cannot establish an Option A performance delta or satisfy
+   the requested matched 1440p default-on gate. Nonzero fallback telemetry is
+   useful diagnostic evidence, not proof of correct command ordering.
+
+## Current CSV snapshot
+
+Read-only means across all 1,000 rows in each file; these are the files present
+at inspection, not a reconstructed historical experiment. All show 17 successful
+resolves per frame. Receipts, loaded binaries, contiguous frame IDs, and capture
+comparisons were not independently revalidated for this table.
+
+| File stem | Draws | Swap mean ms | GPU mean ms | Hoists/frame | Fallbacks/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| hoist-1x-a1 | 1270 | 25.901 | 25.597 | 0 | 0 |
+| hoist-1x-b1 | 1258 | 17.584 | 16.969 | 261.753 | 0 |
+| hoist-1x-b2 | 1262 | 16.716 | 16.619 | 261.819 | 0 |
+| hoist-1x-a2 | 1262 | 26.517 | 26.437 | 0 | 0 |
+| hoist-2x-a1 | 147 | 46.651 | 45.737 | 0 | 0 |
+| hoist-2x-b1 | 435.008 | 49.033 | 47.920 | 231.472 | 0.201 |
+
+The current 720p A1/B1 files have different draw counts. Investigate whether
+the difference is capture instrumentation or a changed guest scene; do not
+silently label them matched. The current A2/B2 matching average alone does not
+validate scene equivalence or a full ABBA.
+
+SHA-256 for the CSVs under `out/fps-next-20261027/`:
+
+```text
+af0341182f82613279d6e651015594678571b3ae7151168b7981175b27ecbbd0  hoist-1x-a1.csv
+03ca9cd69594f6f0556561f0a68a9e3ef1732d93213a51778ea39d5a49a98a54  hoist-1x-b1.csv
+763b49c137f1f7b7caee3230b31a313773b90af9320873a172cdace11949db0b  hoist-1x-b2.csv
+12c9a263c060bf9edf4d8535c81a0d65c64677e319436d12eb21351cd6149058  hoist-1x-a2.csv
+8a758ee08bb0ec714ed7b79b424652a668fa2a7a95e24efe358aab74595e62a8  hoist-2x-a1.csv
+29e6f5bfbbe8f59da2e76ddc52b730a8046d36639fddd9fed78f136dfeef10db  hoist-2x-b1.csv
+```
+
+## Correct the barrier interpretation before reusing it
+
+Verified against the pinned
+[Vulkan header](../external/rexglue-sdk/thirdparty/vulkan-headers/include/vulkan/vulkan_core.h).
+
+| Value/tuple | Meaning | Implication |
+| --- | --- | --- |
+| `0x822` | INDEX_READ + SHADER_READ + TRANSFER_READ | Read accesses |
+| `0x1000` | TRANSFER_WRITE | A real write |
+| `0x40` | SHADER_WRITE | Not INDEX_READ |
+| `0x800` | TRANSFER_READ | Not TRANSFER_WRITE |
+| `0x822 → 0x1000` | Reads → transfer write | Preserve ordering when moving uploads |
+| `0x20 → 0x822` | Shader read → combined reads | Candidate for later analysis; masks alone do not prove removal safe |
+| `0x1000 → 0x1000` | Transfer write → transfer write | Preserve required write ordering |
+| `0x20 → 0x1000` | Shader read → transfer write | Preserve required write-after-read ordering |
+| Image layout `2` | COLOR_ATTACHMENT_OPTIMAL | GENERAL is `1` |
+
+Consequently historical tuples #3 and #6 also need corrected labels: shader
+read → shader write, and transfer read → shader write, respectively. Do not
+derive counts per frame by dividing lifetime tuple counts by a different
+measurement window. No barrier deletion is recommended by this review.

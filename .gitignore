@@ -1,0 +1,20 @@
+# Local build outputs
+/build/
+/out/
+
+# User-owned game inputs and derived game-specific outputs
+/private/
+/game/
+/generated/
+*.xex
+*.iso
+*.xcp
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+*.ppm
+
