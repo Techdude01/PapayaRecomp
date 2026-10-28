@@ -103,3 +103,18 @@ Consequently historical tuples #3 and #6 also need corrected labels: shader
 read → shader write, and transfer read → shader write, respectively. Do not
 derive counts per frame by dividing lifetime tuple counts by a different
 measurement window. No barrier deletion is recommended by this review.
+
+## KosmicKrisp 1440p Tuning Sequence (2026-10-28)
+
+Controlled A/B evaluation at 2× guest resolution (2560×1440) on KosmicKrisp (Mesa Honeykrisp arm64). All runs evaluated over 500 audit frames (4000–4499) with mandatory 45s cooldowns between runs.
+
+**Refresh rate check**: All four arms executed with `--refresh-rate 90` (`configured_refresh_hz: 90.0` verified in each run receipt). Workloads are strictly matched (1,159 draws, 17 resolves). Both cleanup checks passed `true`.
+
+| Candidate Arm | Job ID | Refresh Rate | Swap Mean (ms) | FPS | Draw Mean | Resolves | Main Passes | Delta vs Base | Decision |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Base (C5 + Hoist)** | `70bd23c0dd364adc86ac242d816f9e4a` | **90.0 Hz** | 29.712 ms | 33.66 | 1159.8 | 17.0 | 58.98 | — | Reference Base |
+| **Cand 1 (Attachment Retention)** | `7fb85f5415d44d7ca5c0e77a1903b25a` | **90.0 Hz** | 26.266 ms | 38.07 | 1162.6 | 17.0 | 29.11 | **-3.446 ms** | **ACCEPTED** (Exceeds $\ge 3\text{ ms}$ threshold) |
+| **Cand 2 (Transfer-Scope Reuse)** | `9561f1b719834793886106f340ab1b5c` | **90.0 Hz** | 29.380 ms | 34.04 | 1159.6 | 17.0 | 46.09 | -0.332 ms | **REJECTED** (Below threshold, stays gated) |
+| **Cand 3 (Both Combined)** | `4e11ac0e958f4ab89bde39901e32ecb9` | **90.0 Hz** | 25.979 ms | 38.49 | 1165.7 | 17.0 | 16.12 | **-3.733 ms** | **ACCEPTED** (Compound gain over Base) |
+| **Cand 4 (Cand 3 + DONT_CARE Pruning)** | `0abc8741b43e408fa10ea58c3acb64ec` | **90.0 Hz** | 26.912 ms | 37.16 | 1162.8 | 17.0 | 16.22 | +0.933 ms vs C3 (-2.800 ms vs Base) | **REJECTED** (Adds 0.93 ms overhead vs C3; stays gated) |
+
