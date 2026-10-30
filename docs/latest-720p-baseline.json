@@ -1,0 +1,19 @@
+{
+  "accepted_by_user": "2026-10-30",
+  "baseline": "latest fixed 720p / 90 Hz",
+  "plugin_source": "../cosmicR-gpu-runner/.gpu-bridge/route-runs/9791c6590ab24fa0afc0e855186ee2c6/librexgpu-xenos.dylib",
+  "source_run": "9791c6590ab24fa0afc0e855186ee2c6",
+  "accepted_live_job": "45cec2ac622d4354be547f9eb5482fb8",
+  "hashes": {
+    "out/perf-baselines/latest-fixed-720p-90hz/librexgpu-xenos.dylib": "0a86a8c17d1803881342f696f1c4b5ee11ac8cd41ec82e3825ebb9594c3ae128",
+    "out/cosmic-compat-probe/build/librexruntime.dylib": "3eecdb5b07274057739118101ecc25d2f53d4102d8ac1c48de7c7db26493db6f",
+    "out/cosmic-compat-probe/build/cosmic_destruct": "73df315d3ff4faef9807f3d7b17951d4082550d1f71050c85bfe83fd687c6ce0"
+  },
+  "resolution_scale": 1,
+  "refresh_hz": 90,
+  "vulkan_driver": "kosmickrisp",
+  "unsigned_depth_columns": true,
+  "config": "docs/latest-720p-baseline.toml",
+  "source_commit": "Not established for this archived binary; do not equate it with current SDK source",
+  "performance_acceptance": "User-selected baseline; no new matched benchmark claim"
+}
