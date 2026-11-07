@@ -44,20 +44,20 @@ Only two of these are captured as patches in `patches/`:
 **Consequence:** the remaining ~58 edits exist only in the author's working
 copy. See "Reproducibility gap" below.
 
-### Known edit that matters for other machines
+### Local edit: no hardcoded KosmicKrisp ICD path
 
-`src/ui/vulkan/vulkan_moltenvk.cpp` defaults the `vulkan_kosmickrisp_icd` cvar to
-an absolute path under the author's home directory. On any other machine that
-file does not exist, so the app detects no KosmicKrisp driver and falls back to
-MoltenVK. Workarounds until this is committed upstream:
+`28ca7d9` defaults the `vulkan_kosmickrisp_icd` cvar to an absolute path under
+the author's home directory, and a bare run on any other machine therefore
+resolves to a missing manifest. The working copy changes that default to empty
+and, when it is empty, looks for `kosmickrisp_icd.json` then
+`vulkan/kosmickrisp_icd.json` beside the executable. An explicit
+`--vulkan_kosmickrisp_icd=<path>` or `cosmic_destruct.toml` entry still wins.
 
-- launchers pass `--vulkan_kosmickrisp_icd=<path>` explicitly (`tools/launch-app`
-  does), or
-- set `vulkan_kosmickrisp_icd` in `cosmic_destruct.toml`.
-
-`tools/package-app` generates an ICD manifest at
-`out/build/<preset>/vulkan/kosmickrisp_icd.json` pointing at the installed
-driver, so no personal path needs to be stored in the repo.
+This edit is not in `28ca7d9`, so a machine that has only the pinned commit
+falls back to MoltenVK unless a launcher passes the path. `tools/launch-app`
+does; `tools/package-app` writes the manifest to
+`out/build/<preset>/vulkan/kosmickrisp_icd.json` and copies it into the bundle
+at `Contents/MacOS/kosmickrisp_icd.json`.
 
 ## Reproducibility gap — must be closed before a source release
 
