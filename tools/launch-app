@@ -56,7 +56,6 @@ open -na "$OPEN_APP" \
   --native_x_renderer_specialize_texture_constants=true \
   --native_x_renderer_retain_unused_color=true \
   --native_x_renderer_early_z_with_alpha=true \
-  --user_data_root="$MACOS/userdata" \
   --window_width=2560 \
   --window_height=1440 \
   --video_mode_refresh_rate="$REFRESH" \

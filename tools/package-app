@@ -68,7 +68,9 @@ cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2
 # Ship a self-contained ICD that points at Astris (absolute path already in trial-icd)
 cp "$ICD" "$MACOS/kosmickrisp_icd.json"
 
-# Toml: prefer build/cosmic_destruct.toml, force user_data_root + ICD inside the app
+# Toml: prefer build/cosmic_destruct.toml, force ICD inside the app. user_data_root
+# is left alone so saves resolve to the runtime default (~/.local/share/...) and
+# survive a re-package.
 if [[ -f "$BUILD/cosmic_destruct.toml" ]]; then
   cp "$BUILD/cosmic_destruct.toml" "$MACOS/cosmic_destruct.toml"
 else
@@ -82,7 +84,6 @@ macos = Path(sys.argv[1])
 p = macos / "cosmic_destruct.toml"
 text = p.read_text() if p.exists() and p.stat().st_size else ""
 skip_prefixes = (
-    "user_data_root",
     "vulkan_kosmickrisp_icd",
     "# Astris",
     "# Candidate A",
@@ -102,7 +103,6 @@ def ensure(key, value):
     lines.append(f'{key} = {value}')
 
 ensure("vulkan_kosmickrisp_icd", f'"{macos / "kosmickrisp_icd.json"}"')
-ensure("user_data_root", f'"{macos / "userdata"}"')
 ensure("gpu_plugin", '"xenos"')
 ensure("vulkan_driver", '"kosmickrisp"')
 ensure("native_x_renderer", "true")

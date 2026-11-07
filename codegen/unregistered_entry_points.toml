@@ -1,0 +1,17 @@
+# Entry points the analyzer cannot seed: reached only through computed pointers,
+# never a direct bl. Found by scanning all of evidence/legacy-ppc against the
+# generated tree (method in UNREGISTERED_ENTRY_SCAN.md, 2026-11-07).
+#
+# 0x8210BB88 crashed run 008 (FATAL at 14:14:16): mr r3,r4; li r4,0; b 0x82132d38.
+# The other four are clean 2-instruction accessors (li r3,N; blr) that sit in
+# gaps whose next function starts immediately after, so they are boundaries,
+# not fragments of their neighbour.
+#
+# Deliberately excluded: 75 bare `blr` bodies (indistinguishable from boundary
+# noise) and 26 tail-call fragments that jump forward within their predecessor.
+[functions]
+"0x8210BB88" = { name = "sub_8210BB88" }
+"0x822006F8" = { name = "sub_822006F8" }
+"0x82200700" = { name = "sub_82200700" }
+"0x82203240" = { name = "sub_82203240" }
+"0x82208ECC" = { name = "sub_82208ECC" }
