@@ -30,6 +30,8 @@ SCALE="${RESOLUTION_SCALE:-1}"
 # Diagnostic capture: a marker file arms a 120-frame window 30 frames later,
 # writing per-frame draw/target-bind stats plus CPU and GPU attribution.
 DIAG_DIR="${DIAG_DIR:-$ROOT/out/nxr-diag}"
+# Extra cvars for a one-off experiment, e.g. EXTRA_ARGS="--native_x_renderer_alpha_to_coverage=blend".
+EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 VK_ICD_FILENAMES="$ICD" PRESET="$PRESET" BUILD_DIR="$BUILD" "$ROOT/tools/package-app"
 
@@ -80,7 +82,8 @@ open -na "$OPEN_APP" \
   --video_mode_refresh_rate="$REFRESH" \
   --show_fps=false \
   --native_x_renderer_freeze_log=true \
-  --fullscreen="$FULLSCREEN"
+  --fullscreen="$FULLSCREEN" \
+  $EXTRA_ARGS
 
 sleep 2
 # Re-assert Game Mode after launch (macOS sometimes evaluates late).
@@ -88,6 +91,7 @@ sleep 2
 sleep 1
 
 echo "opened $OPEN_APP (refresh=${REFRESH} fullscreen=${FULLSCREEN} scale=${SCALE}x)"
+[[ -n "$EXTRA_ARGS" ]] && echo "extra args: $EXTRA_ARGS"
 if [[ -n "$MARKER" ]]; then
   cat <<EOF
 diagnostic capture armed (120 frames, starting 30 frames after the marker):
