@@ -45,7 +45,6 @@ class CosmicDestructApp : public rex::ReXApp {
       native_x_renderer::Initialize(profile, gs, win, cache_root);
       if (native_x_renderer::Renders()) {
         REXLOG_INFO("[cosmic_destruct] NativeXRenderer initialized and rendering on native swapchain");
-        cosmic_destruct::SetBen10HooksActive(true);
       } else {
         REXLOG_WARN("[cosmic_destruct] NativeXRenderer failed to start, falling back to Xenos renderer");
       }

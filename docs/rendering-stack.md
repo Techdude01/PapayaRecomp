@@ -71,21 +71,29 @@ and NativeX explicitly sets `DILIGENT_NO_METAL`.
 
 ## Where the measured cost actually is
 
-From `run-008-analysis.md`: FPS falls monotonically with draws/swap
-(`<2 → 38.7`, `2-3 → 27.6`, `3+ → 10.0` swaps/s). Per-draw cost dominates, and
-per-draw cost sits **above** Diligent — in the draw submission and state
-binding layer, which on this path is `sdk_draw.cpp` plus the stream binding
-seen in the logs (`SetStreamSource`/swap rising 4.3 → 11.5 in the slow band).
+FPS falls monotonically with draws/swap (`<2 → 38.7`, `2-3 → 27.6`,
+`3+ → 10.0` swaps/s in `run-008-analysis.md`). Per-draw cost dominates and sits
+**above** Diligent, on the game's thread. Measured in log 010:
+
+```
+renderer CPU = 1.68 ms fixed + 5.24 us per draw      GPU wait: 0.00 ms mean
+```
+
+The cost is publishing each command from the game's thread into
+`CommandQueue` (`native_x_renderer.cpp:192` `Enter`, `commands.h:120`), before
+any backend is reached. It is **not** in `sdk_draw.cpp` (6 lines: an include
+with cvar forwarding) and not a stream-binding effect — that earlier reading
+came from swap-normalized counts. See
+[component-replacement-audit.md](component-replacement-audit.md).
 
 So the highest-value replacement target is **not** the RHI. It is the per-draw
-submission path inside NativeXRenderer — the layer that the stream-rebinding
-anomaly points at.
+publish path on the game's thread.
 
 ## Candidates, ranked by evidence
 
-1. **NativeX draw submission / stream binding** — the measured bottleneck.
-   Replace or restructure only after pinpointing it; this is where the 30 fps
-   band lives.
+1. **Per-draw publish from the game's thread** — the measured term (5.24
+   us/draw). Replace or restructure only after attributing time inside
+   `Enter`/`Publish`; this is where the slow band lives.
 2. **Diligent → direct Metal** — would require writing an RHI, because Diligent
    Metal is closed and KosmicKrisp already translates Vulkan→Metal underneath.
    Large effort, unclear gain: there would be two Vulkan→Metal translations
