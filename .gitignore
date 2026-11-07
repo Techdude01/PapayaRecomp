@@ -8,15 +8,24 @@
 /evidence/
 /external/nativex/
 /generated/
+# rexglue re-emits its boilerplate beside the manifest on every codegen run
+/codegen/generated/
 *.xex
 *.iso
 *.xcp
 
 # Editor / OS
 .DS_Store
+*.DS_Store
 .idea/
 .vscode/
 __pycache__/
 *.pyc
 *.ppm
+
+# Local agent tooling and private session state — never publish
+.agents/
+.pi/
+.qoder/
+.cursor/
 

@@ -1,0 +1,38 @@
+diff --git a/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
+index bd888f6..66b3903 100644
+--- a/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/CommandQueueVkImpl.cpp
+@@ -26,12 +26,18 @@
+  */
+ 
+ #include "pch.h"
++#include <cstdio>
+ #include <thread>
+ 
+ #include "CommandQueueVkImpl.hpp"
+ #include "RenderDeviceVkImpl.hpp"
+ #include "VulkanUtilities/Debug.hpp"
+ 
++static unsigned cosmicr_probe_presents = 0;
++static unsigned cosmicr_probe_present_failures = 0;
++extern "C" unsigned cosmicr_probe_present_count() { return cosmicr_probe_presents; }
++extern "C" unsigned cosmicr_probe_present_failure_count() { return cosmicr_probe_present_failures; }
++
+ namespace Diligent
+ {
+ 
+@@ -287,7 +293,13 @@ void CommandQueueVkImpl::InternalSignalSemaphore(VkSemaphore vkTimelineSemaphore
+ VkResult CommandQueueVkImpl::Present(const VkPresentInfoKHR& PresentInfo)
+ {
+     std::lock_guard<std::mutex> QueueGuard{m_QueueMutex};
+-    return vkQueuePresentKHR(m_VkQueue, &PresentInfo);
++    VkResult result = vkQueuePresentKHR(m_VkQueue, &PresentInfo);
++    ++cosmicr_probe_presents;
++    if (result != VK_SUCCESS || (PresentInfo.pResults && PresentInfo.pResults[0] != VK_SUCCESS))
++        ++cosmicr_probe_present_failures;
++    std::fprintf(stderr, "[cosmicr_probe] vkQueuePresentKHR=%d swapchain_result=%d\n",
++                 int(result), PresentInfo.pResults ? int(PresentInfo.pResults[0]) : -999);
++    return result;
+ }
+ 
+ Uint64 CommandQueueVkImpl::BindSparse(const VkBindSparseInfo& InBindInfo)

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Sync cosmicR.app (Game Mode + Diligent deps) and launch via `open`.
+# Bare ./cosmic_destruct skips Game Mode; agent-shell background jobs get SIGKILL'd.
+#
+# Known problems this path fixes:
+#   - Must be a real .app via `open` for Game Mode (GCSupportsGameMode in Info.plist)
+#   - gamepolicyctl `set auto` can drop mid-run → force `set on`
+#   - Diligent needs libvulkan.1.dylib beside the executable
+#   - KosmicKrisp ICD must not point at deleted mesa-build trees
+#   - /Applications/cosmicR.app symlink for Launch Services
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PRESET="${PRESET:-mac-arm64-release}"
+BUILD="${BUILD_DIR:-$ROOT/out/build/$PRESET}"
+APP="$BUILD/cosmicR.app"
+MACOS="$APP/Contents/MacOS"
+ICD_DEFAULT="$BUILD/vulkan/kosmickrisp_icd.json"
+if [[ -n "${VK_ICD_FILENAMES:-}" && -f "${VK_ICD_FILENAMES}" ]]; then
+  ICD="$VK_ICD_FILENAMES"
+else
+  ICD="$ICD_DEFAULT"
+fi
+REFRESH="${REFRESH:-180.0}"
+GAME_DATA="${GAME_DATA_ROOT:-$ROOT/game}"
+FULLSCREEN="${FULLSCREEN:-true}"
+
+VK_ICD_FILENAMES="$ICD" PRESET="$PRESET" BUILD_DIR="$BUILD" "$ROOT/tools/package-app"
+
+pkill -9 -f 'cosmicR.app/Contents/MacOS/cosmicR' 2>/dev/null || true
+pkill -9 -f 'CosmicDestruct.app/Contents/MacOS/' 2>/dev/null || true
+pkill -9 -f './cosmic_destruct --' 2>/dev/null || true
+sleep 1
+
+OPEN_APP=/Applications/cosmicR.app
+if [[ ! -e "$OPEN_APP" ]]; then
+  OPEN_APP="$APP"
+fi
+
+# Force Game Mode on (auto was observed dropping mid-session).
+/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set on >/dev/null 2>&1 || true
+
+open -na "$OPEN_APP" \
+  --env MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-1}" \
+  --env VK_ICD_FILENAMES="$ICD" \
+  --env VK_DRIVER_FILES="$ICD" \
+  --args \
+  --game_data_root="$GAME_DATA" \
+  --gpu_plugin=xenos \
+  --vulkan_driver=kosmickrisp \
+  --vulkan_kosmickrisp_icd="$ICD" \
+  --vulkan_elide_intermediate_depth_transfers=false \
+  --native_x_renderer=true \
+  --native_x_renderer_resolution_scale=2 \
+  --native_x_renderer_compare_unwatched=false \
+  --native_x_renderer_specialize_texture_constants=true \
+  --native_x_renderer_retain_unused_color=true \
+  --native_x_renderer_early_z_with_alpha=true \
+  --user_data_root="$MACOS/userdata" \
+  --window_width=2560 \
+  --window_height=1440 \
+  --video_mode_refresh_rate="$REFRESH" \
+  --show_fps=false \
+  --native_x_renderer_freeze_log=true \
+  --fullscreen="$FULLSCREEN"
+
+sleep 2
+# Re-assert Game Mode after launch (macOS sometimes evaluates late).
+/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set on >/dev/null 2>&1 || true
+sleep 1
+
+echo "opened $OPEN_APP (refresh=${REFRESH} fullscreen=${FULLSCREEN})"
+pgrep -lf 'cosmicR.app/Contents/MacOS/cosmicR' | head -1 || true
+/Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode status 2>&1 | head -3 || true

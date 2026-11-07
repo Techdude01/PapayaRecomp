@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Reclaim regenerable cosmicR / gpu-bridge storage.
+
+Default is dry-run. Pass --apply to delete.
+
+Policy (also in AGENTS.md + .cursor/rules/provenance-storage.mdc):
+  - Never delete: game/, generated PPC, active build binary trees wholesale,
+    evidence/legacy-ppc, external/nativex sources, Archives recovery pointers.
+  - Safe by default: Instruments .trace, one-off llvm/mesa trees under
+    out/gpu-work-labels-*, probe build/logs older than keep-N, gpu-bridge
+    jobs/route-runs older than keep-N.
+  - private/ is deprecated for new writes; this tool does not invent content
+    there. Migrated recovery tars live under ~/Archives/cosmicR/.
+
+Usage:
+  tools/storage-gc              # dry-run
+  tools/storage-gc --apply      # delete
+  tools/storage-gc --apply --keep-logs 20 --keep-jobs 20
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER_BRIDGE = Path.home() / "Projects" / "cosmicR-gpu-runner" / ".gpu-bridge"
+
+
+def du_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def fmt(n: int) -> str:
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int) -> list[Path]:
+    targets: list[Path] = []
+
+    # One-off toolchain trees from Oct gpu-work labeling (not the live Astris driver).
+    gwl = ROOT / "out" / "gpu-work-labels-20261029"
+    for name in (
+        "llvm-project-22",
+        "llvm22-build",
+        "llvm22",
+        "llvm-project",
+        "mesa-src",
+        "mesa-build",
+        "mesa-build-native",
+        "libclc-mesa-build",
+        "libclc22-build",
+        "translator-build",
+        "translator22-build",
+        "spirv-llvm-translator",
+        "spirv-llvm-translator-22",
+        "deps22-mesa",
+        "uv-cache",
+    ):
+        p = gwl / name
+        if p.exists():
+            targets.append(p)
+
+    # Instruments captures: keep JSON/CSV exports; drop raw .trace
+    for trace in ROOT.glob("out/**/*.trace"):
+        targets.append(trace)
+
+    # Probe runtime logs: keep newest N cosmic_destruct_*.log
+    log_dir = ROOT / "out" / "cosmic-compat-probe" / "build" / "logs"
+    if log_dir.is_dir():
+        logs = sorted(
+            log_dir.glob("cosmic_destruct_*.log"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        targets.extend(logs[keep_logs:])
+        gpu_runs = log_dir / "gpu-runs"
+        if gpu_runs.is_dir():
+            runs = sorted(
+                [p for p in gpu_runs.iterdir() if p.is_dir()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            targets.extend(runs[keep_jobs:])
+        smoke = log_dir / "smoke"
+        if smoke.is_dir():
+            # smoke dumps are regenerable
+            targets.append(smoke)
+
+    # gpu-bridge jobs / route-runs
+    if RUNNER_BRIDGE.is_dir():
+        for sub, keep in (("jobs", keep_jobs), ("route-runs", keep_routes)):
+            d = RUNNER_BRIDGE / sub
+            if not d.is_dir():
+                continue
+            entries = sorted(
+                [p for p in d.iterdir() if p.is_dir()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            targets.extend(entries[keep:])
+
+    # Dedup while preserving order
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for t in targets:
+        rp = t.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append(t)
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--apply", action="store_true", help="Actually delete")
+    ap.add_argument("--keep-logs", type=int, default=15)
+    ap.add_argument("--keep-jobs", type=int, default=20)
+    ap.add_argument("--keep-routes", type=int, default=10)
+    args = ap.parse_args()
+
+    targets = plan_deletes(args.keep_logs, args.keep_jobs, args.keep_routes)
+    total = sum(du_bytes(t) for t in targets)
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    print(f"[{mode}] {len(targets)} paths, ~{fmt(total)}")
+    for t in targets:
+        print(f"  {fmt(du_bytes(t)):>8}  {t}")
+
+    if not args.apply:
+        print("Re-run with --apply to delete.")
+        return 0
+
+    freed = 0
+    for t in targets:
+        n = du_bytes(t)
+        if t.is_dir():
+            shutil.rmtree(t, ignore_errors=True)
+        elif t.exists():
+            try:
+                t.unlink()
+            except OSError as e:
+                print(f"skip {t}: {e}", file=sys.stderr)
+                continue
+        freed += n
+        print(f"removed {t}")
+    print(f"Freed ~{fmt(freed)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

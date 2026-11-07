@@ -1,0 +1,51 @@
+# Builds a universal-ready macOS arm64 binary on every push and PR.
+#
+# BLOCKED: this cannot go green until the ReXGlue pin is published. The
+# submodule points at commit 28ca7d9 on branch investigate/ben-head-defect,
+# which is not reachable from rexglue/rexglue-sdk's origin/main. See
+# docs/rexglue-pin.md. Until that branch has a fetchable remote, the
+# submodule step below fails by design - it is not an unrelated flake.
+name: build-macos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify pinned SDK commit is reachable
+        run: |
+          git -C external/rexglue-sdk cat-file -e HEAD^{commit} || {
+            echo "::error::ReXGlue pin is unreachable. See docs/rexglue-pin.md."
+            exit 1
+          }
+          echo "SDK commit: $(git -C external/rexglue-sdk rev-parse HEAD)"
+
+      - name: Toolchain
+        run: |
+          cmake --version
+          ninja --version
+
+      # CI has no game data (by design - assets are never in the repo), so the
+      # configure step is expected to stop at the explicit "Game data not found"
+      # guard. Assert we reach that guard and not an earlier error.
+      - name: Configure reaches the game-data guard
+        run: |
+          set +e
+          cmake --preset mac-arm64-release > configure.log 2>&1
+          status=$?
+          set -e
+          cat configure.log
+          if grep -q "Game data not found" configure.log; then
+            echo "::notice::Configure stopped at the expected game-data guard (no assets in CI)."
+            exit 0
+          fi
+          echo "::error::Configure failed before the game-data guard."
+          exit 1

@@ -1,0 +1,29 @@
+# Ahead-of-time hints for remaining old-cosmic bctr stubs still missing
+# from ReXGlue after seeding thunk_8229aa60.toml.
+#
+# Evidence (offline gap scan 2026-11-03):
+# - Pattern: ReXGlue analyzer seeds direct-bl targets; pure vtable / function-
+#   pointer stubs that end in `mtctr; bctr` (never a bl target) stay unregistered
+#   until hinted. Same class as thunk_824a*.toml / thunk_8229aa60.toml.
+# - Method: compare old-cosmic registered entries that end in bctr against
+#   ReXGlue registration; keep only stubs that sit in neighbor gaps (prev/next
+#   registered in ReXGlue, body absent). Output:
+#   out/ppc-thunk-gap-scan-20261103/unhinted-thunk-{addrs,gaps}.txt
+# - Crash sibling 0x8229AA60 (+ six neighbors) already covered by
+#   thunk_8229aa60.toml. These 13 are the remaining unhinted bctr gaps.
+# - Do not seed the broader "missing small-gap ending in lwz" set — those are
+#   usually mid-body / boundary noise, not proven entry points.
+[functions]
+"0x8212FE20" = { name = "sub_8212FE20" }
+"0x822AA1A8" = { name = "sub_822AA1A8" }
+"0x824ECE80" = { name = "sub_824ECE80" }
+"0x824ECEA0" = { name = "sub_824ECEA0" }
+"0x824ECEC0" = { name = "sub_824ECEC0" }
+"0x824ECEE0" = { name = "sub_824ECEE0" }
+"0x824ECF00" = { name = "sub_824ECF00" }
+"0x824ECF20" = { name = "sub_824ECF20" }
+"0x824ECF40" = { name = "sub_824ECF40" }
+"0x824ECF60" = { name = "sub_824ECF60" }
+"0x824ECF80" = { name = "sub_824ECF80" }
+"0x824ECFA0" = { name = "sub_824ECFA0" }
+"0x824EE830" = { name = "sub_824EE830" }

@@ -1,0 +1,13 @@
+# Evidence-backed native hint for indirect-dispatch target 0x8249F098.
+#
+# Evidence:
+# - Runtime FATAL (build/logs/cosmic_destruct_013.log): indirect call to
+#   unregistered guest address 0x8249F098, ~6s after the 0x824A5948 fix.
+# - Gap analysis (tools/ppc-inspect): 8 bytes after registered 0x8249F090,
+#   8 bytes before registered 0x8249F0A0. Exactly one 2-instruction slot.
+# - Old-cosmic independent toolchain (READ-ONLY corroboration,
+#   ../cosmic/generated/ppc/ppc_recomp.69.cpp, PPC_FUNC_IMPL(__imp__sub_8249F098)):
+#   addi r3,r3,-4; b 0x8249f130. This-adjustor thunk. Same systematic
+#   scanner miss (indirect-only reachability) as 0x824A7818 / 0x824A5948.
+[functions]
+"0x8249F098" = { name = "sub_8249F098" }

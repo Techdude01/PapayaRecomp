@@ -1,0 +1,25 @@
+# Evidence-backed native hints for the 0x8229A9E0..0x8229AAC0 thunk gap.
+#
+# Evidence:
+# - Runtime FATAL (build/logs/cosmic_destruct_1550.log, also 1547/1425/1443/1422):
+#   [FATAL] Call to invalid or unregistered function at guest address 0x8229AA60
+#   on Main XThread after long smooth play (not startup). Exit 134 / SIGABRT.
+# - tools/ppc-inspect 0x8229AA60: ReXGlue unregistered. Neighbor gap prev
+#   0x8229A9E0 (registered) → next 0x8229AAC0 (registered).
+# - Old-cosmic independent toolchain (READ-ONLY,
+#   private/legacy-reference/ppc/ppc_recomp.36.cpp): seven small bctr stubs in
+#   that gap, all present there and absent from ReXGlue registration:
+#     0x8229A9F8, 0x8229AA20, 0x8229AA48, 0x8229AA60, 0x8229AA78,
+#     0x8229AA90, 0x8229AAA8
+# - Crash stub 0x8229AA60 body: lwz r3,0(r4); mr r6,r7; lwz r11,0(r3);
+#   lwz r10,40(r11); mtctr r10; bctr. Classic vtable+40 indirect dispatch.
+# - Same systematic scanner miss as prior thunk_*.toml fixes (indirect-only
+#   reachability; never a bl target).
+[functions]
+"0x8229A9F8" = { name = "sub_8229A9F8" }
+"0x8229AA20" = { name = "sub_8229AA20" }
+"0x8229AA48" = { name = "sub_8229AA48" }
+"0x8229AA60" = { name = "sub_8229AA60" }
+"0x8229AA78" = { name = "sub_8229AA78" }
+"0x8229AA90" = { name = "sub_8229AA90" }
+"0x8229AAA8" = { name = "sub_8229AAA8" }

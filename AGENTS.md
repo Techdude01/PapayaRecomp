@@ -4,19 +4,30 @@
 
 This is a new, independent static recompilation of Ben 10: Ultimate Alien — Cosmic Destruction, targeting macOS arm64. ReXGlue is the default runtime foundation; archived old-cosmic source and artifacts remain read-only evidence.
 
-## Resource layout (updated 2026-11-03; prior cleanup 2026-10-23)
+## Resource layout (updated 2026-11-07; prior cleanup 2026-10-23)
 
-- Game resources and `default.xex` live in ignored `game/`. Launch with `--game_data_root=./game`.
-- **`private/` is deprecated** — do not write new files there. Active NativeX + Diligent are under `external/nativex/` (`external/nativex/provenance.json`). Read-only PPC corroboration is under `evidence/legacy-ppc/` (`evidence/legacy-ppc/provenance.json`). The 2026-10-23 recovery archive was moved to `../Archives/cosmicR/cleanup-20261023/` (pointer: `evidence/cleanup-20261023-pointer/`). Reviewed old-cosmic source snapshots remain on GitHub; do not import old runtime code.
+- **Tracked root is the real project.** `CMakeLists.txt`, `CMakePresets.json`, `src/`,
+  `cmake/rexglue.cmake`, `codegen/*.toml`, `app-resources/` and `tools/` all live at the repo
+  root. `out/cosmic-compat-probe/` is a legacy working build tree, not the source of truth —
+  do not add new source there.
+- `generated/` is **derived** (codegen from the user's XEX) and gitignored. Regenerate with
+  `cmake --build <build> --target cosmic_destruct_codegen`. Never commit it.
+- Game resources and `default.xex` live in ignored `game/`. Verify a copy with
+  `tools/verify-game <dir>` before building or reporting a runtime bug; launch with
+  `--game_data_root=<dir> --gpu_plugin=xenos`.
+- **`private/` is deprecated** — do not write new files there. Active NativeX + Diligent are under `external/nativex/` (`external/nativex/provenance.json`). Read-only PPC corroboration is under `evidence/legacy-ppc/` (`evidence/legacy-ppc/provenance.json`). Recovery archives live under `~/Archives/cosmicR/` with pointers in `evidence/`: `cleanup-20261023/` (2026-10-23 recovery) and `notes-20261107/` (dev research moved out to keep the repo releasable). Reviewed old-cosmic source snapshots remain on GitHub; do not import old runtime code.
 - Regenerable logs, Instruments `.trace`, one-off llvm/mesa trees, and old gpu-bridge jobs: run `tools/storage-gc` (dry-run) then `tools/storage-gc --apply`. Policy: `.cursor/rules/provenance-storage.mdc`.
-- See `docs/cosmicr-folder-map.md` for the dependency diagram. Historical docs may still say `private/`; prefer the paths above.
+- The dependency diagram moved to `~/Archives/cosmicR/notes-20261107/docs/cosmicr-folder-map.md` (it documented the pre-restructure `private/` + `out/` layout). Historical docs may still say `private/` or describe `out/`-relative paths; prefer the paths above.
+- **Never publish**: `.agents/`, `.pi/`, `.qoder/`, `.cursor/`, or any file with a personal
+  absolute path. Public-facing docs are `README.md`, `NOTICE.md`, `docs/BUILDING.md`,
+  `docs/GAME-FILES.md`, `docs/dependencies.md`, `docs/rexglue-pin.md`.
 
 ## Non-negotiable boundaries
 
 - Preserve original PPC guest logic. No JIT, interpreter, gameplay rewrite, fake success, fake assets, fabricated rendering, or skipped unsupported draws.
 - Inspect ReXGlue's actual implementation before adding platform code. Reuse its runtime where compatible; implement only demonstrated missing game-specific behavior.
 - Never modify, migrate, reset, delete, symlink wholesale, or merge history from `../cosmic`. Do not alter its active workers. Treat its evidence as read-only; record exact source path, revision/artifact hash, compatibility requirements, and verification before importing any artifact.
-- Never copy user-owned XEX/assets into tracked files. Keep them under ignored `game/` only. Local corroboration/archives go under `evidence/` or `../Archives/cosmicR/` with a `provenance.json` (or pointer). Never dump new work into `private/`.
+- Never copy user-owned XEX/assets into tracked files. Keep them under ignored `game/` only. Local corroboration/archives go under `evidence/` or `~/Archives/cosmicR/` with a `provenance.json` (or pointer). Never dump new work into `private/`.
 - Unknown Xbox behavior stays explicitly unknown. Do not force success, invent a signed-in identity, or bypass an original guest branch.
 - Keep ReXGlue and every imported source at reproducible revisions; retain applicable license notices. Audit transitive dependency licenses before distribution.
 

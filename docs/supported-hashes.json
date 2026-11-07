@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "game": {
+    "title": "Ben 10: Ultimate Alien - Cosmic Destruction",
+    "platform": "Xbox 360",
+    "notes": "Only the entrypoint XEX is hashed. Recompiled PPC addresses are tied to this exact binary, so a different rip, region, or repack will not run correctly."
+  },
+  "supported": [
+    {
+      "id": "x360-retail",
+      "entrypoint": "default.xex",
+      "size": 7708672,
+      "sha1": "2d31e5bf00108ebe49b6a9210ad24a4672fc96ea",
+      "sha256": "4e8c3b121081ce26fd3ec61f28e935951a755d7015ae42e23a2c7899b730dd89",
+      "disc_id": null,
+      "verified_on": "2026-11-07",
+      "status": "known-good"
+    }
+  ]
+}

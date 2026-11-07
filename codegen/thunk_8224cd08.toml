@@ -1,0 +1,14 @@
+# Evidence-backed native hint for indirect-dispatch target 0x8224CD08.
+#
+# Evidence:
+# - Runtime FATAL (build/logs/cosmic_destruct_019.log): indirect call to
+#   unregistered guest address 0x8224CD08 (past 0x823FBCB0).
+# - Gap analysis (tools/ppc-inspect): 24 bytes after registered 0x8224CCF0,
+#   24 bytes before registered 0x8224CD20. Exactly one 6-instruction slot.
+# - Old-cosmic independent toolchain (READ-ONLY corroboration,
+#   ../cosmic/generated/ppc/ppc_recomp.28.cpp, PPC_FUNC_IMPL(__imp__sub_8224CD08)):
+#   lbz r11,1(r5); rotlwi r11,r11,4; add r10,r11,r3; lwz r9,232(r10);
+#   mtctr r9; bctr. Vtable-dispatch stub (nibble-indexed variant of 0x824A5948).
+#   Same systematic scanner miss (indirect-only reachability).
+[functions]
+"0x8224CD08" = { name = "sub_8224CD08" }

@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Validate a user's game folder before a build or launch.
+
+The recompiled code contains hardcoded PPC addresses from one specific
+default.xex, so a wrong rip does not fail cleanly at runtime - it renders a
+black frame or crashes deep in guest code. This checks cheap, decisive facts
+first and reports exactly one actionable problem.
+
+Usage:
+    tools/verify-game <game-dir> [--user-data PATH]
+
+Exit codes:
+    0  ok
+    1  entrypoint XEX does not match a supported build
+    2  a required asset folder is missing or empty
+    3  user data directory is not writable
+    4  the given path is not a usable game directory
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+REQUIRED_DIRS = (
+    "fmv",
+    "global",
+    "l_chin",
+    "l_cred",
+    "l_mili",
+    "l_pari",
+    "l_romd",
+    "l_romn",
+    "l_rush",
+    "l_titl",
+    "l_tokd",
+    "l_tokn",
+    "$SystemUpdate",
+)
+
+HASHES_PATH = Path(__file__).resolve().parent.parent / "docs" / "supported-hashes.json"
+
+
+class Failure(Exception):
+    def __init__(self, code: int, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+def _digests(path: Path) -> tuple[str, str, int]:
+    sha1 = hashlib.sha1()
+    sha256 = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            sha1.update(chunk)
+            sha256.update(chunk)
+            size += len(chunk)
+    return sha1.hexdigest(), sha256.hexdigest(), size
+
+
+def load_supported() -> list[dict]:
+    try:
+        data = json.loads(HASHES_PATH.read_text())
+    except OSError as exc:
+        raise Failure(4, f"cannot read supported hashes at {HASHES_PATH}: {exc}")
+    return data["supported"]
+
+
+def check_directory(raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise Failure(4, f"no such folder: {path}",
+                      "Point this at the folder that contains default.xex.")
+    if not path.is_dir():
+        raise Failure(4, f"{path} is a file, not a folder",
+                      "Select the folder that contains default.xex, not default.xex itself.")
+    entry = path / "default.xex"
+    if not entry.is_file():
+        raise Failure(4, f"default.xex not found in {path}",
+                      "The game root must contain default.xex directly.")
+    return path
+
+
+def check_hash(game_dir: Path) -> dict:
+    entry = game_dir / "default.xex"
+    sha1, sha256, size = _digests(entry)
+    for candidate in load_supported():
+        if candidate["sha1"].lower() == sha1 and candidate["sha256"].lower() == sha256:
+            return candidate
+    raise Failure(
+        1,
+        "this copy of default.xex is not a supported build",
+        "\n".join([
+            f"  expected sha1   {load_supported()[0]['sha1']}",
+            f"  expected sha256 {load_supported()[0]['sha256']}",
+            f"  actual   sha1   {sha1}",
+            f"  actual   sha256 {sha256}",
+            f"  size            {size} bytes",
+            "A different region, revision, or repack cannot run on this build.",
+            "See docs/GAME-FILES.md.",
+        ]),
+    )
+
+
+def check_disc_id(game_dir: Path, supported: dict) -> str | None:
+    """Advisory only: this title's system.cnf carries no disc ID."""
+    expected = supported.get("disc_id")
+    cnf = game_dir / "system.cnf"
+    if not cnf.is_file():
+        return None
+    text = cnf.read_text(errors="replace")
+    if expected and expected not in text:
+        sys.stderr.write(
+            f"warning: system.cnf does not mention the expected disc ID {expected}\n")
+    return expected
+
+
+def check_folders(game_dir: Path) -> list[str]:
+    missing = []
+    for name in REQUIRED_DIRS:
+        sub = game_dir / name
+        if not sub.is_dir() or not any(sub.iterdir()):
+            missing.append(name)
+    if missing:
+        raise Failure(
+            2,
+            "incomplete game folder, missing: " + ", ".join(missing),
+            "Copy the entire disc contents, not just default.xex.",
+        )
+    return list(REQUIRED_DIRS)
+
+
+def default_user_data() -> Path:
+    return Path.home() / "Library" / "Application Support" / "cosmicR"
+
+
+def check_user_data(raw: str | None) -> Path:
+    path = Path(raw).expanduser() if raw else default_user_data()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write-test"
+        probe.write_text("ok")
+        probe.unlink()
+    except OSError as exc:
+        raise Failure(3, f"cannot write to {path}: {exc}",
+                      "Pass --user-data with a writable location.")
+    return path
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate a game folder for cosmicR.")
+    parser.add_argument("game_dir", help="folder containing default.xex and the asset folders")
+    parser.add_argument("--user-data", default=None,
+                        help="where saves go (default: ~/Library/Application Support/cosmicR)")
+    args = parser.parse_args(argv)
+
+    try:
+        game_dir = check_directory(args.game_dir).resolve()
+        supported = check_hash(game_dir)
+        disc_id = check_disc_id(game_dir, supported)
+        folders = check_folders(game_dir)
+        user_data = check_user_data(args.user_data).resolve()
+    except Failure as failure:
+        print(f"FAIL: {failure.message}", file=sys.stderr)
+        if failure.hint:
+            print(failure.hint, file=sys.stderr)
+        return failure.code
+
+    print("OK: game folder is supported")
+    print(f"  profile     {supported['id']} ({supported['status']})")
+    print(f"  entrypoint  {game_dir / 'default.xex'}")
+    print(f"  game root   {game_dir}")
+    print(f"  disc id     {disc_id or 'not present in system.cnf'}")
+    print(f"  folders     {len(folders)} required folders present")
+    print(f"  user data   {user_data}")
+    print()
+    print("Launch with:")
+    print(f'  tools/launch-app   (GAME_DATA_ROOT="{game_dir}")')
+    print(f'  or: cosmicR --game_data_root="{game_dir}" --gpu_plugin=xenos')
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

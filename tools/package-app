@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Build / refresh cosmicR.app for Game Mode interactive play.
+# Fixes known gaps: Ultimatrix icon, Game Mode plist keys, Diligent libvulkan.1.dylib,
+# Astris ICD (not deleted mesa-build), userdata root, /Applications symlink.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PRESET="${PRESET:-mac-arm64-release}"
+BUILD="${BUILD_DIR:-$ROOT/out/build/$PRESET}"
+RES="$ROOT/app-resources"
+APP="$BUILD/cosmicR.app"
+MACOS="$APP/Contents/MacOS"
+RESOURCES="$APP/Contents/Resources"
+LEGACY="$ROOT/build/CosmicDestruct.app"
+
+# KosmicKrisp is loaded from the installed driver, never redistributed.
+KK_LIB_DEFAULT="/Applications/Astris.app/Contents/Frameworks/libvulkan_kosmickrisp.dylib"
+KK_LIB="${KOSMICKRISP_LIB:-$KK_LIB_DEFAULT}"
+ICD_DEFAULT="$BUILD/vulkan/kosmickrisp_icd.json"
+# Prefer env only if the file still exists (GC may have removed old ICDs).
+if [[ -n "${VK_ICD_FILENAMES:-}" && -f "${VK_ICD_FILENAMES}" ]]; then
+  ICD="$VK_ICD_FILENAMES"
+elif [[ -f "$ICD_DEFAULT" ]]; then
+  ICD="$ICD_DEFAULT"
+elif [[ -f "$KK_LIB" ]]; then
+  ICD="$ICD_DEFAULT"
+  mkdir -p "$(dirname "$ICD")"
+  cat >"$ICD" <<EOF
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "$KK_LIB",
+        "api_version": "1.4.0",
+        "is_portability_driver": true
+    }
+}
+EOF
+else
+  echo "warning: KosmicKrisp driver not found at $KK_LIB; app will use MoltenVK fallback" >&2
+  echo "  set KOSMICKRISP_LIB to your libvulkan_kosmickrisp.dylib to select it" >&2
+  ICD="$ICD_DEFAULT"
+fi
+
+if [[ ! -x "$BUILD/cosmic_destruct" ]]; then
+  echo "missing $BUILD/cosmic_destruct — build first: cmake --build --preset $PRESET" >&2
+  exit 1
+fi
+if [[ ! -f "$RES/AppIcon.icns" || ! -f "$RES/Info.plist" ]]; then
+  echo "missing app-resources (AppIcon.icns / Info.plist)" >&2
+  exit 1
+fi
+if [[ ! -f "$ICD" ]]; then
+  echo "missing KosmicKrisp ICD: $ICD" >&2
+  exit 1
+fi
+
+mkdir -p "$MACOS" "$RESOURCES" "$MACOS/vulkan/lib" "$MACOS/userdata" "$MACOS/logs"
+
+# Binary + runtime deps (Diligent volk needs libvulkan.1 next to the exe)
+cp "$BUILD/cosmic_destruct" "$MACOS/cosmicR"
+cp "$BUILD/librexruntime.dylib" "$MACOS/librexruntime.dylib"
+cp "$BUILD/librexgpu-xenos.dylib" "$MACOS/librexgpu-xenos.dylib"
+chmod +x "$MACOS/cosmicR"
+cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
+cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
+cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
+
+# Ship a self-contained ICD that points at Astris (absolute path already in trial-icd)
+cp "$ICD" "$MACOS/kosmickrisp_icd.json"
+
+# Toml: prefer build/cosmic_destruct.toml, force user_data_root + ICD inside the app
+if [[ -f "$BUILD/cosmic_destruct.toml" ]]; then
+  cp "$BUILD/cosmic_destruct.toml" "$MACOS/cosmic_destruct.toml"
+else
+  : >"$MACOS/cosmic_destruct.toml"
+fi
+MACOS_ABS="$(cd "$MACOS" && pwd)"
+python3 - "$MACOS_ABS" <<'PY'
+from pathlib import Path
+import sys
+macos = Path(sys.argv[1])
+p = macos / "cosmic_destruct.toml"
+text = p.read_text() if p.exists() and p.stat().st_size else ""
+skip_prefixes = (
+    "user_data_root",
+    "vulkan_kosmickrisp_icd",
+    "# Astris",
+    "# Candidate A",
+)
+lines = [
+    ln
+    for ln in text.splitlines()
+    if not any(ln.strip().startswith(pref) for pref in skip_prefixes)
+]
+while lines and lines[-1].strip() == "":
+    lines.pop()
+# gpu_plugin / native_x load from toml after LoadConfig (OK). game_data_root is
+# applied in CosmicDestructApp::OnConfigurePaths because path setup runs first.
+def ensure(key, value):
+    global lines
+    lines = [ln for ln in lines if not ln.strip().startswith(key)]
+    lines.append(f'{key} = {value}')
+
+ensure("vulkan_kosmickrisp_icd", f'"{macos / "kosmickrisp_icd.json"}"')
+ensure("user_data_root", f'"{macos / "userdata"}"')
+ensure("gpu_plugin", '"xenos"')
+ensure("vulkan_driver", '"kosmickrisp"')
+ensure("native_x_renderer", "true")
+ensure("native_x_renderer_resolution_scale", "2")
+ensure("native_x_renderer_specialize_texture_constants", "true")
+ensure("native_x_renderer_retain_unused_color", "true")
+ensure("native_x_renderer_early_z_with_alpha", "true")
+ensure("vulkan_elide_intermediate_depth_transfers", "false")
+ensure("show_fps", "false")
+p.write_text("\n".join(lines) + "\n")
+PY
+cp "$RES/Info.plist" "$APP/Contents/Info.plist"
+cp "$RES/AppIcon.icns" "$RESOURCES/AppIcon.icns"
+echo -n "APPL????" > "$APP/Contents/PkgInfo"
+
+ENT="$(mktemp)"
+cat >"$ENT" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+  <true/>
+</dict>
+</plist>
+EOF
+codesign --force --deep --sign - --entitlements "$ENT" "$APP" >/dev/null
+rm -f "$ENT"
+
+# /Applications links for Launch Services / Game Mode discovery
+ln -sfn "$APP" /Applications/cosmicR.app
+# Keep old name pointing at new app so prior habits / docs still open something real
+ln -sfn "$APP" /Applications/CosmicDestruct.app
+
+# Leave a stub note on the old build path if it still exists as a separate tree
+if [[ -d "$LEGACY" && "$LEGACY" != "$APP" ]]; then
+  echo "legacy CosmicDestruct.app still present at $LEGACY (prefer cosmicR.app)" >"$LEGACY/Contents/Resources/MOVED_TO_cosmicR.txt" 2>/dev/null || true
+fi
+
+echo "packaged $APP"
+echo "  /Applications/cosmicR.app -> $APP"
+echo "  ICD: $ICD"
+echo "  userdata: $MACOS/userdata"
+/usr/libexec/PlistBuddy -c 'Print :GCSupportsGameMode' "$APP/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Contents/Info.plist" 2>/dev/null || true

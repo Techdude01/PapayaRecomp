@@ -1,0 +1,17 @@
+# Evidence-backed native hint for indirect-dispatch target 0x824A7818.
+#
+# Evidence:
+# - Runtime FATAL (build/logs/cosmic_destruct_007.log): indirect call to
+#   unregistered guest address 0x824A7818.
+# - Gap analysis (tools/ppc-inspect): 8 bytes after registered thunk
+#   0x824A7810 (addi r3,r3,-32; b 0x824A73C0), 8 bytes before registered
+#   0x824A7820. Exactly one 2-instruction slot.
+# - Old-cosmic independent toolchain (READ-ONLY corroboration,
+#   ../cosmic/generated/ppc/ppc_recomp.70.cpp, PPC_FUNC_IMPL(__imp__sub_824A7818)):
+#   addi r3,r3,-36; b 0x824a73c0. This-adjustor thunk into the same target as
+#   its 0x824A7810 sibling (-32): classic vtable multiple-inheritance thunk run.
+# - Systematic pattern: same shape as the 0x82154A08 family, previously fixed
+#   via candidate hints. Scanner finds directly-branched thunks but misses
+#   middle thunks reachable only via vtable (indirect) dispatch.
+[functions]
+"0x824A7818" = { name = "sub_824A7818" }
