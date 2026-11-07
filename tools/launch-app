@@ -24,6 +24,12 @@ fi
 REFRESH="${REFRESH:-180.0}"
 GAME_DATA="${GAME_DATA_ROOT:-$ROOT/game}"
 FULLSCREEN="${FULLSCREEN:-true}"
+# 1x is the default for mechanism diagnosis (AGENTS.md); 2x only when the
+# mechanism needs it. Override with RESOLUTION_SCALE=2.
+SCALE="${RESOLUTION_SCALE:-1}"
+# Diagnostic capture: a marker file arms a 120-frame window 30 frames later,
+# writing per-frame draw/target-bind stats plus CPU and GPU attribution.
+DIAG_DIR="${DIAG_DIR:-$ROOT/out/nxr-diag}"
 
 VK_ICD_FILENAMES="$ICD" PRESET="$PRESET" BUILD_DIR="$BUILD" "$ROOT/tools/package-app"
 
@@ -40,6 +46,11 @@ fi
 # Force Game Mode on (auto was observed dropping mid-session).
 /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set on >/dev/null 2>&1 || true
 
+MARKER="$DIAG_DIR/replay-complete.marker"
+rm -f "$MARKER"
+mkdir -p "$DIAG_DIR"
+rm -f "$DIAG_DIR"/intervals.csv "$DIAG_DIR"/attribution-*.csv "$DIAG_DIR"/frames-*.csv
+
 open -na "$OPEN_APP" \
   --env MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-1}" \
   --env VK_ICD_FILENAMES="$ICD" \
@@ -51,7 +62,15 @@ open -na "$OPEN_APP" \
   --vulkan_kosmickrisp_icd="$ICD" \
   --vulkan_elide_intermediate_depth_transfers=false \
   --native_x_renderer=true \
-  --native_x_renderer_resolution_scale=2 \
+  --native_x_renderer_resolution_scale="$SCALE" \
+  --native_x_renderer_interval_csv="$DIAG_DIR/intervals.csv" \
+  --native_x_renderer_interval_timestamps=true \
+  --native_x_renderer_benchmark_start_marker="$MARKER" \
+  --native_x_renderer_attribution_dir="$DIAG_DIR" \
+  --native_x_renderer_attribution_thread_cpu=true \
+  --native_x_renderer_attribution_gpu=true \
+  --native_x_renderer_attribution_start=0 \
+  --native_x_renderer_attribution_end=2147483647 \
   --native_x_renderer_compare_unwatched=false \
   --native_x_renderer_specialize_texture_constants=true \
   --native_x_renderer_retain_unused_color=true \
@@ -68,6 +87,13 @@ sleep 2
 /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set on >/dev/null 2>&1 || true
 sleep 1
 
-echo "opened $OPEN_APP (refresh=${REFRESH} fullscreen=${FULLSCREEN})"
+echo "opened $OPEN_APP (refresh=${REFRESH} fullscreen=${FULLSCREEN} scale=${SCALE}x)"
+if [[ -n "$MARKER" ]]; then
+  cat <<EOF
+diagnostic capture armed (120 frames, starting 30 frames after the marker):
+  touch "$MARKER"
+  -> $DIAG_DIR/intervals.csv, attribution-*.csv
+EOF
+fi
 pgrep -lf 'cosmicR.app/Contents/MacOS/cosmicR' | head -1 || true
 /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode status 2>&1 | head -3 || true

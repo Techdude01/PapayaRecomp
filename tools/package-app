@@ -79,6 +79,7 @@ fi
 MACOS_ABS="$(cd "$MACOS" && pwd)"
 python3 - "$MACOS_ABS" <<'PY'
 from pathlib import Path
+import os
 import sys
 macos = Path(sys.argv[1])
 p = macos / "cosmic_destruct.toml"
@@ -106,7 +107,7 @@ ensure("vulkan_kosmickrisp_icd", f'"{macos / "kosmickrisp_icd.json"}"')
 ensure("gpu_plugin", '"xenos"')
 ensure("vulkan_driver", '"kosmickrisp"')
 ensure("native_x_renderer", "true")
-ensure("native_x_renderer_resolution_scale", "2")
+ensure("native_x_renderer_resolution_scale", os.environ.get("NATIVE_X_SCALE", "1"))
 ensure("native_x_renderer_specialize_texture_constants", "true")
 ensure("native_x_renderer_retain_unused_color", "true")
 ensure("native_x_renderer_early_z_with_alpha", "true")
