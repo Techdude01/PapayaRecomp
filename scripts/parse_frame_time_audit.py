@@ -22,16 +22,11 @@ import re
 import sys
 from typing import Dict, List, Optional, Tuple
 
-FRAME_AUDIT_REGEX = re.compile(
-    r"\[FRAME_AUDIT\]\s+frame=(\d+)\s+draws=(\d+)\s+wall_ms=([\d\.]+)\s+total_draw_ms=([\d\.]+)\s+"
-    r"prim_ms=([\d\.]+)\s+rts_ms=([\d\.]+)\s+pipe_ms=([\d\.]+)\s+bind_ms=([\d\.]+)\s+shmem_ms=([\d\.]+)\s+"
-    r"bar_rp_ms=([\d\.]+)\s+vk_draw_ms=([\d\.]+)\s+fence_wait_ms=([\d\.]+)\s+fence_waits=(\d+)\s+"
-    r"other_ms=([\d\.]+)\s+resolves=(\d+)/(\d+)/(\d+)\s+res_bytes=(\d+)\s+color_clears=(\d+)\s+"
-    r"depth_clears=(\d+)\s+passes=(\d+)"
-)
+FRAME_AUDIT_KEY_REGEX = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)")
 
 
 AUDIT_EXTRA_FIELDS = (
+    "shader_translate_ms", "sampler_prep_ms", "texture_request_ms", "dyn_ms",
     "exec_submit_ms", "submit_count", "copy_resolve_ms", "copy_count", "swap_pre_ms",
     "pre_wall_fence_ms", "pre_wall_fence_count", "break_transfer", "break_framebuffer",
     "break_depth", "break_stencil", "break_color", "break_clear", "break_area",
@@ -102,33 +97,33 @@ def parse_log_file(filepath: str) -> List[FrameRecord]:
     records = []
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
-            match = FRAME_AUDIT_REGEX.search(line)
-            if match:
-                records.append(
-                    FrameRecord(
-                        frame=int(match.group(1)),
-                        draws=int(match.group(2)),
-                        wall_ms=float(match.group(3)),
-                        total_draw_ms=float(match.group(4)),
-                        prim_ms=float(match.group(5)),
-                        rts_ms=float(match.group(6)),
-                        pipe_ms=float(match.group(7)),
-                        bind_ms=float(match.group(8)),
-                        shmem_ms=float(match.group(9)),
-                        bar_rp_ms=float(match.group(10)),
-                        vk_draw_ms=float(match.group(11)),
-                        fence_wait_ms=float(match.group(12)),
-                        fence_waits=int(match.group(13)),
-                        other_ms=float(match.group(14)),
-                        resolve_attempts=int(match.group(15)),
-                        resolve_successes=int(match.group(16)),
-                        resolve_empty=int(match.group(17)),
-                        resolve_bytes=int(match.group(18)),
-                        color_clears=int(match.group(19)),
-                        depth_clears=int(match.group(20)),
-                        passes=int(match.group(21)),
-                    )
-                )
+            if "[FRAME_AUDIT]" not in line:
+                continue
+            fields = dict(FRAME_AUDIT_KEY_REGEX.findall(line.split("[FRAME_AUDIT]", 1)[1]))
+            required = ("frame", "draws", "wall_ms", "total_draw_ms", "prim_ms", "rts_ms",
+                        "pipe_ms", "bind_ms", "shmem_ms", "bar_rp_ms", "vk_draw_ms",
+                        "fence_wait_ms", "fence_waits", "other_ms", "resolves", "res_bytes",
+                        "color_clears", "depth_clears", "passes")
+            if not all(name in fields for name in required):
+                continue
+            resolve_counts = fields["resolves"].split("/")
+            if len(resolve_counts) != 3:
+                continue
+            records.append(FrameRecord(
+                frame=int(fields["frame"]), draws=int(fields["draws"]),
+                wall_ms=float(fields["wall_ms"]), total_draw_ms=float(fields["total_draw_ms"]),
+                prim_ms=float(fields["prim_ms"]), rts_ms=float(fields["rts_ms"]),
+                pipe_ms=float(fields["pipe_ms"]), bind_ms=float(fields["bind_ms"]),
+                shmem_ms=float(fields["shmem_ms"]), bar_rp_ms=float(fields["bar_rp_ms"]),
+                vk_draw_ms=float(fields["vk_draw_ms"]), fence_wait_ms=float(fields["fence_wait_ms"]),
+                fence_waits=int(fields["fence_waits"]), other_ms=float(fields["other_ms"]),
+                resolve_attempts=int(resolve_counts[0]), resolve_successes=int(resolve_counts[1]),
+                resolve_empty=int(resolve_counts[2]), resolve_bytes=int(fields["res_bytes"]),
+                color_clears=int(fields["color_clears"]), depth_clears=int(fields["depth_clears"]),
+                passes=int(fields["passes"]),
+                **{name: float(fields[name]) if name in fields else None
+                   for name in AUDIT_EXTRA_FIELDS},
+            ))
     return records
 
 

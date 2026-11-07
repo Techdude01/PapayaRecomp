@@ -117,6 +117,8 @@ Controlled A/B evaluation at 2× guest resolution (2560×1440) on KosmicKrisp (M
 | **Cand 2 (Transfer-Scope Reuse)** | `9561f1b719834793886106f340ab1b5c` | **90.0 Hz** | 29.380 ms | 34.04 | 1159.6 | 17.0 | 46.09 | -0.332 ms | **REJECTED** (Below threshold, stays gated) |
 | **Cand 3 (Both Combined)** | `4e11ac0e958f4ab89bde39901e32ecb9` | **90.0 Hz** | 25.979 ms | 38.49 | 1165.7 | 17.0 | 16.12 | **-3.733 ms** | **ACCEPTED** (Compound gain over Base) |
 | **Cand 4 (Cand 3 + DONT_CARE Pruning)** | `0abc8741b43e408fa10ea58c3acb64ec` | **90.0 Hz** | 26.912 ms | 37.16 | 1162.8 | 17.0 | 16.22 | +0.933 ms vs C3 (-2.800 ms vs Base) | **REJECTED** (Adds 0.93 ms overhead vs C3; stays gated) |
+| **Cand 3 + G (Pass Coalescing + TBDR Pruning)** | `efbcb31fa2e845019e5a45639b12537e` | **90.0 Hz** | 19.230 ms | 52.00 | 1166.0 | 17.0 | 22.25 | **-2.29 ms vs Control (Fence: -2.88 ms)** | **ACCEPTED** (User decision 2026-10-31: close enough to 3.0 ms bar; breaks 50 FPS barrier at native 1440p) |
+| **Cand 3 + G + Option 1 (Depth Pre-Binding)** | `c39d228710d8442fbbebe9ad576e3b3d` | **90.0 Hz** | 18.492 ms | 54.08 | 1166.0 | 17.0 | 18.28 | **-3.03 ms vs Control (Fence: -3.18 ms, -0.74 ms vs C3+G)** | **ACCEPTED** (User decision 2026-10-31: officially crosses >= 3.0 ms bar; reduces passes to 18) |
 
 ## Current Directive: 1440p GPU Bottleneck Attribution
 

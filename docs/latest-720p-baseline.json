@@ -15,5 +15,17 @@
   "unsigned_depth_columns": true,
   "config": "docs/latest-720p-baseline.toml",
   "source_commit": "Not established for this archived binary; do not equate it with current SDK source",
-  "performance_acceptance": "User-selected baseline; no new matched benchmark claim"
+  "performance_acceptance": "User-selected baseline; no new matched benchmark claim",
+  "user_observations": [
+    {
+      "job": "ce4a38c3bec54bcab7b5ea83e7083407",
+      "internal_resolution": "2560x1440 native",
+      "resolution_scale": 2,
+      "refresh_target_hz": 120,
+      "observed_fps": "35\u201340",
+      "source": "User report during live gameplay",
+      "plugin_sha256": "0a86a8c17d1803881342f696f1c4b5ee11ac8cd41ec82e3825ebb9594c3ae128",
+      "measurement_scope": "Interactive observation; no matched benchmark or percentile claim"
+    }
+  ]
 }

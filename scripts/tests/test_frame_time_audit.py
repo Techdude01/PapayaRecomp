@@ -22,6 +22,49 @@ def record(frame, swap=None):
 
 
 class AuditValidationTests(unittest.TestCase):
+    def test_frame_audit_preparation_fields_and_draw_residual(self):
+        line = (
+            "[FRAME_AUDIT] frame=12 draws=3 wall_ms=10.000 total_draw_ms=8.000 "
+            "prim_ms=1.000 shader_translate_ms=0.500 sampler_prep_ms=0.250 "
+            "texture_request_ms=0.750 rts_ms=0.500 pipe_ms=0.250 dyn_ms=0.250 "
+            "bind_ms=0.500 shmem_ms=0.500 bar_rp_ms=0.250 vk_draw_ms=0.250 "
+            "fence_wait_ms=2.000 fence_waits=3 pre_wall_fence_ms=1.250 "
+            "pre_wall_fence_count=1 other_ms=3.000 resolves=1/1/0 res_bytes=64 "
+            "color_clears=0 depth_clears=0 passes=2 merged_passes=0 elided_transfers=0\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.log"
+            path.write_text(line)
+            row = audit.parse_log_file(str(path))[0]
+        self.assertEqual(row.shader_translate_ms, 0.5)
+        self.assertEqual(row.sampler_prep_ms, 0.25)
+        self.assertEqual(row.texture_request_ms, 0.75)
+        self.assertEqual(row.dyn_ms, 0.25)
+        self.assertEqual(row.pre_wall_fence_ms, 1.25)
+        self.assertEqual(row.pre_wall_fence_count, 1.0)
+        draw_components = (
+            row.prim_ms + row.shader_translate_ms + row.sampler_prep_ms +
+            row.texture_request_ms + row.rts_ms + row.pipe_ms + row.dyn_ms +
+            row.bind_ms + row.shmem_ms + row.bar_rp_ms + row.vk_draw_ms + row.other_ms
+        )
+        self.assertAlmostEqual(draw_components, row.total_draw_ms)
+
+    def test_legacy_frame_audit_log_still_parses(self):
+        line = (
+            "[FRAME_AUDIT] frame=4 draws=1 wall_ms=5.0 total_draw_ms=3.0 "
+            "prim_ms=0.5 sh_samp_ms=0.8 rts_ms=0.2 pipe_ms=0.1 dyn_ms=0.1 "
+            "bind_ms=0.2 shmem_ms=0.3 bar_rp_ms=0.1 vk_draw_ms=0.1 "
+            "fence_wait_ms=1.0 fence_waits=1 other_ms=0.6 resolves=0/0/0 "
+            "res_bytes=0 color_clears=0 depth_clears=0 passes=0\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.log"
+            path.write_text(line)
+            rows = audit.parse_log_file(str(path))
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0].shader_translate_ms)
+        self.assertEqual(rows[0].dyn_ms, 0.1)
+
     def test_attachment_break_attribution_survives_csv_loading(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audit.csv"

@@ -10,9 +10,11 @@ flowchart TD
     build["cosmicR/out/cosmic-compat-probe/build<br/>current executable and GPU plugin"]
     runner["cosmicR-gpu-runner<br/>launch and capture tools"]
     jobs["cosmicR-gpu-runner/.gpu-bridge/jobs<br/>run logs and captures"]
-    reference["cosmicR/private/legacy-reference/ppc<br/>read-only corroboration"]
+    reference["cosmicR/evidence/legacy-ppc/ppc<br/>read-only corroboration"]
+    nativex["cosmicR/external/nativex<br/>NativeXRenderer + Diligent"]
     app -->|builds with| sdk
     app -->|codegen input| game
+    app -->|links| nativex
     app -->|produces| build
     build -->|runtime data| game
     runner -->|launches through build symlink| build
@@ -34,7 +36,9 @@ See [dependency pins and licenses](dependencies.md) for the pinned Mesa KosmicKr
 | [Application project](./out/cosmic-compat-probe) | App source, generation manifests, helper tools and generated PPC | Important custom source remains inside ignored `out/`; preserve it during future cosmicR cleanup |
 | [Active build](./out/cosmic-compat-probe/build) | Executable, Vulkan stack and GPU plugin | Runner `.gpu-bridge/native-probe/build` symlink |
 | [Runner](../cosmicR-gpu-runner) | Separate tool repository and running bridge service | `.gpu-bridge/config.json`; service was restarted to reload the resource path |
-| [Archived PPC reference](./private/legacy-reference/ppc) | Original independent-toolchain evidence | `ppc-inspect`; hashes and original source revision in neighboring `provenance.json` |
+| [Archived PPC reference](./evidence/legacy-ppc/ppc) | Original independent-toolchain evidence | `ppc-inspect`; hashes in `evidence/legacy-ppc/provenance.json` |
+| [NativeX + Diligent](./external/nativex) | Active native renderer clones | `external/nativex/provenance.json`; linked from probe CMake |
+| Cleanup recovery archive | `../Archives/cosmicR/cleanup-20261023/` | Moved out of tree 2026-11-03; pointer under `evidence/cleanup-20261023-pointer/` |
 
 `rexglue-120fps` and `cosmicR-diagnostic-tools` are SDK worktrees, rather than runtime resource dependencies. The optimization spec references `rexglue-120fps`. `.diagnostic-no-witness-20261023` is a retained diagnostic build. They are outside the old-cosmic retirement scope and remain in place.
 

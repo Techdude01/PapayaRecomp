@@ -5,6 +5,8 @@
 # User-owned game inputs and derived game-specific outputs
 /private/
 /game/
+/evidence/
+/external/nativex/
 /generated/
 *.xex
 *.iso
