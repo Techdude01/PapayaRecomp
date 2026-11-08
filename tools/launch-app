@@ -32,6 +32,8 @@ SCALE="${RESOLUTION_SCALE:-1}"
 DIAG_DIR="${DIAG_DIR:-$ROOT/out/nxr-diag}"
 # Extra cvars for a one-off experiment, e.g. EXTRA_ARGS="--native_x_renderer_alpha_to_coverage=blend".
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+# CANARY: make a candidate change visible in the log so an arm can be attributed to its build.
+echo "launch-app canary $(date +%H%M%S) build=$(date -r "$BUILD/cosmicR.app/Contents/MacOS/cosmicR" +%H:%M:%S) extra=[$EXTRA_ARGS]"
 
 VK_ICD_FILENAMES="$ICD" PRESET="$PRESET" BUILD_DIR="$BUILD" "$ROOT/tools/package-app"
 
