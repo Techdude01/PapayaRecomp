@@ -1,8 +1,18 @@
 # ReXGlue SDK pin
 
+## Current local pin — 2026-11-12
+
+The parent records `a716bdca44ef8210d930bc8f091fef2229ef9f00`. This adds the
+existing default-off register-diagnostic helper on top of the UI checkpoint
+below. The focused known/unknown-register and live-log-level test passed.
+`gpu_lazy_register_debug` remains false; this is not acceptance of the rejected
+performance experiment. The bulk shader-constant write path, gamma access,
+input recording and game-specific menu file-read edits remain uncommitted.
+All SDK commits recorded here are local and were not pushed.
+
 ## Current local UI checkpoint — 2026-11-12
 
-The parent now records SDK commit
+The earlier UI-only checkpoint records SDK commit
 `61959360f67567d3562d183e2afdb53e69d39638`, on top of previously pinned
 `f7fb39e7482c2f38fbd5ea962356947e7e743d21`. Two focused local commits record
 the existing UI implementation: `c309c21` adds logical window resizing for the
