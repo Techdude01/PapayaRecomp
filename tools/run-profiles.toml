@@ -1,0 +1,1551 @@
+# Runner-owned settings. Do not assemble shell environment flags for routine runs.
+version = 1
+
+[defaults]
+trace = "out/run-inputs/heavy-scene/input.trace"
+refresh = 120
+scale = 1
+visible = false
+replay = true
+fullscreen = false
+frames = 600
+settle_frames = 30
+timeout_seconds = 120
+cpu_sample_seconds = 0
+metal_trace_seconds = 0
+cooldown_seconds = 30
+minimum_draws = 750
+maximum_draws = 950
+
+[defaults.cvars]
+cosmic_launcher = false
+native_x_renderer_antialiasing = "fxaa"
+native_x_renderer_early_z_with_alpha = false
+native_x_renderer_sparse_specialization_cache = false
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_compact_sampler_cache = false
+native_x_renderer_clamp_resolved_samplers = true
+native_x_renderer_continue_bound_clears = true
+native_x_renderer_elide_redundant_resolves = true
+native_x_renderer_aa_scratch_cache = true
+native_x_renderer_batch_vertex_requests = true
+native_x_renderer_filter_descriptor_bindings = false
+native_x_renderer_acquire_wait_us = 0
+native_x_renderer_release_stale_interval = 1
+native_x_renderer_present_diagnostics = false
+native_x_renderer_commit_before_clear = false
+native_x_renderer_async_submission = false
+native_x_renderer_kosmickrisp_fence_pool = false
+native_x_renderer_restart_color_clear = false
+native_x_renderer_restart_depth_clear = false
+native_x_renderer_attribution_dir = ""
+native_x_renderer_attribution_gpu = false
+native_x_renderer_attribution_thread_cpu = false
+native_x_renderer_attribution_temporal_only = false
+
+[profiles.launcher]
+description = "Visible pre-launch settings UI; no replay or timer. Play starts the guest only after verification."
+kind = "interactive"
+launcher_ui = true
+visible = true
+replay = false
+fullscreen = false
+frames = 0
+timeout_seconds = 0
+[profiles.launcher.cvars]
+cosmic_launcher = true
+native_x_renderer_async_submission = true
+
+[profiles.launcher-no-perf]
+description = "Visible pink-flicker isolation: launcher preferences unchanged, optional renderer optimizations disabled; tiled-clear/first-draw fixes retained."
+kind = "interactive"
+launcher_ui = true
+visible = true
+replay = false
+fullscreen = false
+frames = 0
+timeout_seconds = 0
+[profiles.launcher-no-perf.cvars]
+native_x_renderer_aa_scratch_cache = false
+native_x_renderer_batch_vertex_requests = false
+cosmic_launcher = true
+native_x_renderer_async_submission = false
+native_x_renderer_specialize_alpha_constants = false
+native_x_renderer_specialize_fetch_constants = false
+native_x_renderer_specialize_float_constants = false
+native_x_renderer_specialize_texture_constants = false
+native_x_renderer_retain_unused_color = false
+native_x_renderer_early_z_with_alpha = false
+native_x_renderer_grouped_depth_prepass = false
+native_x_renderer_binding_cache = false
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_resolve_to_srv = false
+native_x_renderer_upload_ahead = 0
+native_x_renderer_continue_bound_clears = false
+native_x_renderer_wait_offscreen_pipelines = true
+
+[profiles.play]
+description = "Visible live play; unlimited, no capture or replay."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 180
+frames = 0
+timeout_seconds = 0
+[profiles.play.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = false
+
+[profiles.play-1440p-fxaa]
+description = "Visible live play at 1440p with FXAA and accepted optimizations; unlimited user input."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = false
+scale = 2
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-1440p-fxaa.cvars]
+native_x_renderer_antialiasing = "fxaa"
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_early_z_with_alpha = false
+show_fps = false
+
+[profiles.record-amazon]
+description = "Visible play with input recording in The Amazon; saves to out/run-inputs/amazon/input.trace on quit."
+kind = "interactive"
+visible = true
+replay = false
+record = true
+fullscreen = true
+refresh = 180
+frames = 0
+timeout_seconds = 0
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.record-amazon.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = false
+
+[profiles.play-30]
+description = "Visible 720p play for progression diagnosis with 30 Hz guest video mode."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 30
+frames = 0
+timeout_seconds = 0
+[profiles.play-30.cvars]
+native_x_renderer_async_submission = true
+
+[profiles.play-30-vsync]
+description = "Visible 720p play at 30 Hz guest cadence with FIFO display sync."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 30
+frames = 0
+timeout_seconds = 0
+[profiles.play-30-vsync.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_present_mode = "vsync"
+
+[profiles.play-120-vsync]
+description = "Visible 720p progression test at 120 Hz guest cadence with FIFO display sync."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-120-vsync.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_present_mode = "vsync"
+
+[profiles.play-120-vsync-no-resolve-skip]
+description = "Visible 720p pink-edge diagnosis; same 120 Hz FIFO play with resolve overwrite skipping off."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-120-vsync-no-resolve-skip.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_present_mode = "vsync"
+native_x_renderer_resolve_overwrite_skip = false
+
+[profiles.play-120-vsync-no-texture-spec]
+description = "Visible pink-flicker diagnosis; resolve skipping and texture-constant specialization off."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-120-vsync-no-texture-spec.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_present_mode = "vsync"
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_specialize_texture_constants = false
+
+[profiles.play-120-vsync-no-aa]
+description = "Visible startup pink-flicker diagnosis; AA, resolve skipping and texture specialization off."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-120-vsync-no-aa.cvars]
+native_x_renderer_antialiasing = "off"
+native_x_renderer_async_submission = true
+native_x_renderer_present_mode = "vsync"
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_specialize_texture_constants = false
+
+[profiles.play-120-vsync-no-async]
+description = "Visible startup pink-flicker diagnosis; async, AA, resolve skipping and texture specialization off."
+kind = "interactive"
+visible = true
+replay = false
+fullscreen = true
+refresh = 120
+frames = 0
+timeout_seconds = 0
+[profiles.play-120-vsync-no-async.cvars]
+native_x_renderer_antialiasing = "off"
+native_x_renderer_async_submission = false
+native_x_renderer_present_mode = "vsync"
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_specialize_texture_constants = false
+
+[profiles.startup-pink-capture]
+description = "Bounded startup source/resolve/present readbacks; diagnostic only, no replay."
+kind = "diagnostic"
+startup_capture = true
+replay = false
+visible = false
+fullscreen = false
+frames = 90
+settle_frames = 0
+timeout_seconds = 90
+minimum_draws = 0
+maximum_draws = 10000
+[profiles.startup-pink-capture.cvars]
+native_x_renderer_antialiasing = "off"
+native_x_renderer_async_submission = false
+native_x_renderer_present_mode = "vsync"
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_specialize_texture_constants = false
+native_x_renderer_startup_capture_dir = "{diagnostics}"
+
+[profiles.startup-pink-400-no-perf]
+description = "Existing off-screen startup capture, frames 0..399; launcher-no-perf correctness settings, no timing verdict."
+kind = "diagnostic"
+startup_capture = true
+launcher_ui = false
+visible = false
+replay = false
+fullscreen = false
+refresh = 120
+scale = 1
+frames = 400
+settle_frames = 0
+timeout_seconds = 180
+minimum_draws = 0
+maximum_draws = 10000
+artifact_budget_gib = 20
+[profiles.startup-pink-400-no-perf.cvars]
+native_x_renderer_aa_scratch_cache = false
+native_x_renderer_batch_vertex_requests = false
+cosmic_launcher = false
+hidden_window = true
+fullscreen = false
+window_width = 2560
+window_height = 1440
+native_x_renderer_resolution_scale = 1
+native_x_renderer_antialiasing = "smaa"
+native_x_renderer_present_mode = "vsync"
+video_mode_refresh_rate = 120
+show_fps = false
+audio_mute = true
+native_x_renderer_async_submission = false
+native_x_renderer_specialize_alpha_constants = false
+native_x_renderer_specialize_fetch_constants = false
+native_x_renderer_specialize_float_constants = false
+native_x_renderer_specialize_texture_constants = false
+native_x_renderer_retain_unused_color = false
+native_x_renderer_early_z_with_alpha = false
+native_x_renderer_grouped_depth_prepass = false
+native_x_renderer_binding_cache = false
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_resolve_to_srv = false
+native_x_renderer_upload_ahead = 0
+native_x_renderer_continue_bound_clears = false
+native_x_renderer_wait_offscreen_pipelines = true
+native_x_renderer_startup_capture_dir = "{diagnostics}"
+native_x_renderer_startup_capture_frames = 400
+
+[profiles.startup-pink-first-draw]
+capture_profile = "startup-pink-first-draw"
+description = "Off-screen first-draw input/output diagnosis, frames 0..1; no timing verdict."
+kind = "diagnostic"
+startup_capture = true
+launcher_ui = false
+visible = false
+replay = false
+fullscreen = false
+refresh = 120
+scale = 1
+frames = 2
+settle_frames = 0
+timeout_seconds = 180
+minimum_draws = 0
+maximum_draws = 10000
+artifact_budget_gib = 20
+[profiles.startup-pink-first-draw.cvars]
+cosmic_launcher = false
+hidden_window = true
+fullscreen = false
+window_width = 2560
+window_height = 1440
+native_x_renderer_resolution_scale = 1
+native_x_renderer_antialiasing = "smaa"
+native_x_renderer_present_mode = "vsync"
+video_mode_refresh_rate = 120
+show_fps = false
+audio_mute = true
+native_x_renderer_async_submission = false
+native_x_renderer_specialize_alpha_constants = false
+native_x_renderer_specialize_fetch_constants = false
+native_x_renderer_specialize_float_constants = false
+native_x_renderer_specialize_texture_constants = false
+native_x_renderer_retain_unused_color = false
+native_x_renderer_early_z_with_alpha = false
+native_x_renderer_grouped_depth_prepass = false
+native_x_renderer_binding_cache = false
+native_x_renderer_resolve_overwrite_skip = false
+native_x_renderer_resolve_to_srv = false
+native_x_renderer_upload_ahead = 0
+native_x_renderer_continue_bound_clears = false
+native_x_renderer_wait_offscreen_pipelines = true
+native_x_renderer_startup_capture_dir = "{diagnostics}"
+native_x_renderer_startup_capture_frames = 2
+native_x_renderer_readback_frame = 0
+native_x_renderer_texture_probe_frame = 0
+native_x_renderer_draw_log = 2
+
+[profiles.replay]
+description = "Visible recorded route; unlimited, for human inspection."
+kind = "interactive"
+visible = true
+frames = 0
+timeout_seconds = 0
+refresh = 180
+[profiles.replay.cvars]
+native_x_renderer_async_submission = true
+
+[profiles.baseline-720p]
+description = "Clean 120 Hz control, 720p internal, windowed output, 600 heavy frames."
+kind = "benchmark"
+
+[profiles.present-720p]
+description = "Presentation phase diagnosis; 1200 heavy frames, full attribution off."
+kind = "diagnostic"
+frames = 1200
+[profiles.present-720p.cvars]
+native_x_renderer_present_diagnostics = true
+
+[profiles.acquire-720p]
+description = "Candidate: 1000 us acquire wait; otherwise baseline-720p."
+kind = "benchmark"
+[profiles.acquire-720p.cvars]
+native_x_renderer_acquire_wait_us = 1000
+
+[profiles.submit-sample-720p]
+description = "One 5 s CPU-stack sample during the heavy scene; diagnostic timings only."
+kind = "diagnostic"
+frames = 1800
+cpu_sample_seconds = 5
+[profiles.submit-sample-720p.cvars]
+native_x_renderer_present_diagnostics = true
+
+[profiles.retire-720p]
+description = "Candidate: retire stale resources every four presents; otherwise baseline-720p."
+kind = "benchmark"
+[profiles.retire-720p.cvars]
+native_x_renderer_release_stale_interval = 4
+
+[profiles.commit-before-clear-720p]
+description = "Candidate: commit SRVs before pending clears; otherwise baseline-720p."
+kind = "benchmark"
+[profiles.commit-before-clear-720p.cvars]
+native_x_renderer_commit_before_clear = true
+
+[profiles.async-submit-720p]
+description = "Candidate: asynchronous driver submission; otherwise baseline-720p."
+kind = "benchmark"
+[profiles.async-submit-720p.cvars]
+native_x_renderer_async_submission = true
+
+[profiles.fence-pool-720p]
+description = "Candidate: safe KosmicKrisp Metal fence pooling; otherwise baseline-720p."
+kind = "benchmark"
+[profiles.fence-pool-720p.cvars]
+native_x_renderer_kosmickrisp_fence_pool = true
+
+[profiles.native-1440p]
+description = "Native 2560x1440 internal rendering (scale 2), SMAA, 600 captured frames."
+kind = "benchmark"
+scale = 2
+
+[profiles.present-1440p]
+description = "Presentation phase diagnosis at native 1440p (scale 2); 1200 heavy frames."
+kind = "diagnostic"
+scale = 2
+frames = 1200
+[profiles.present-1440p.cvars]
+native_x_renderer_present_diagnostics = true
+
+# New level section: observed 347..367 draws. Preserve the older ~799-draw
+# profiles for historical reproduction rather than weakening their contract.
+[profiles.level-1440p]
+description = "Metal 4 new-level control, native 1440p, accepted async path on."
+kind = "benchmark"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+[profiles.level-1440p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 256
+
+[profiles.level-memory-1440p]
+description = "New-level candidate: retain device-local pages up to 512 MB; async on."
+kind = "benchmark"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+[profiles.level-memory-1440p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 512
+
+[profiles.level-async-control-1440p]
+description = "New-level Metal 4 async-off control, memory reserve 256 MB."
+kind = "benchmark"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+[profiles.level-async-control-1440p.cvars]
+native_x_renderer_async_submission = false
+native_x_renderer_device_local_reserve_mb = 256
+
+[profiles.level-metal-1440p]
+description = "One 8 s Metal System Trace in the settled new level; diagnostic only."
+kind = "diagnostic"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+frames = 1800
+timeout_seconds = 180
+metal_trace_seconds = 8
+[profiles.level-metal-1440p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 256
+native_x_renderer_present_diagnostics = true
+
+[profiles.level-fsr-720to1440]
+description = "FSR 3.1 execution audit: exact 1280x720 temporal input to 2560x1440 output; not an A/B arm."
+kind = "diagnostic"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+frames = 1200
+expected_fsr_input = [1280, 720]
+expected_fsr_output = [2560, 1440]
+require_temporal_history = true
+[profiles.level-fsr-720to1440.cvars]
+native_x_renderer_antialiasing = "fsr_performance"
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 256
+native_x_renderer_frame_generation = false
+
+[profiles.replay-fsr-720to1440]
+description = "Visible FSR motion-history candidate replay; unlimited for human inspection."
+kind = "interactive"
+visible = true
+scale = 2
+frames = 0
+timeout_seconds = 0
+minimum_draws = 330
+maximum_draws = 380
+[profiles.replay-fsr-720to1440.cvars]
+native_x_renderer_antialiasing = "fsr_performance"
+native_x_renderer_async_submission = true
+
+[profiles.amazon-metal-720p]
+description = "Amazon 720p internal: one focused 8 s Metal System Trace without extra instruments; diagnostic only."
+kind = "diagnostic"
+scale = 1
+refresh = 120
+frames = 1200
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+metal_trace_seconds = 8
+metal_trace_save_seconds = 300
+[profiles.amazon-metal-720p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+
+[profiles.amazon-metal-cpu-720p]
+description = "Amazon 720p internal: one 15 s Metal System Trace plus Time Profiler; diagnostic only."
+kind = "diagnostic"
+scale = 1
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+metal_trace_seconds = 15
+metal_trace_instruments = ["Time Profiler"]
+metal_trace_save_seconds = 300
+[profiles.amazon-metal-cpu-720p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+
+[profiles.amazon-game-performance-720p]
+description = "Amazon 720p internal: one 8 s Game Performance Instruments capture; diagnostic only."
+kind = "diagnostic"
+scale = 1
+refresh = 120
+frames = 1200
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+metal_trace_seconds = 8
+metal_trace_template = "Game Performance"
+metal_trace_save_seconds = 300
+[profiles.amazon-game-performance-720p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+
+[profiles.amazon-attribution-720p]
+description = "Amazon 720p internal: 60 frames of CPU scopes, draw/shader inventory, plus a 5 s CPU sample; diagnostic only."
+kind = "diagnostic"
+scale = 1
+refresh = 120
+frames = 1200
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+cpu_sample_seconds = 5
+[profiles.amazon-attribution-720p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_present_diagnostics = true
+native_x_renderer_attribution_dir = "{diagnostics}"
+native_x_renderer_attribution_start = 5500
+native_x_renderer_attribution_end = 5559
+native_x_renderer_attribution_thread_cpu = true
+native_x_renderer_attribution_gpu = false
+native_x_renderer_attribution_labels = false
+
+[profiles.amazon-1440p-control]
+description = "Amazon 1440p baseline A: scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-control.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = false
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-const-cache]
+description = "Amazon 1440p candidate B: scale 2, cache_system_constants=true; 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-const-cache.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-fxaa]
+description = "Amazon 1440p candidate: Single-pass FXAA (replaces 6 SMAA passes per frame); scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-fxaa.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_antialiasing = "fxaa"
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-native-opt]
+description = "Amazon 1440p candidate: commit_before_clear + resolve_to_srv + clear_resolve_alias; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-native-opt.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_clear_resolve_alias = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-fence-pool]
+description = "Amazon 1440p candidate: kosmickrisp_fence_pool=true; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-fence-pool.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_kosmickrisp_fence_pool = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-reserve512]
+description = "Amazon 1440p candidate: device_local_reserve_mb=512; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-reserve512.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-bound-clears]
+description = "Amazon 1440p candidate: continue_bound_clears=true; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-bound-clears.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_continue_bound_clears = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-elide-resolves]
+description = "Amazon 1440p candidate: elide_redundant_resolves=true; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-elide-resolves.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_elide_redundant_resolves = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-compact-sampler]
+description = "Amazon 1440p candidate: compact_sampler_cache=true; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-compact-sampler.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_compact_sampler_cache = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-stale-release2]
+description = "Amazon 1440p candidate: release_stale_interval=2; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-1440p-stale-release2.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_release_stale_interval = 2
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-1440p-fsr-720to1440]
+description = "Amazon 1440p FSR 3.1 candidate: 1280x720 base upscaled to 1440p output; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+expected_fsr_input = [1280, 720]
+expected_fsr_output = [2560, 1440]
+[profiles.amazon-1440p-fsr-720to1440.cvars]
+native_x_renderer_antialiasing = "fsr_performance"
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 512
+native_x_renderer_frame_generation = false
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-native-1440p]
+description = "Amazon native 2560x1440 internal, SMAA, same baseline settings; one 1800-frame capture."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 1800
+settle_frames = 600
+timeout_seconds = 180
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-native-1440p.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+
+[profiles.amazon-compact-control]
+description = "Amazon baseline A: general 348-word key; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 450
+maximum_draws = 850
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-compact-control.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-compact-spec]
+description = "Amazon candidate B: compact 25-word texture specialization; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 450
+maximum_draws = 850
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-compact-spec.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-section-control]
+description = "Amazon section new baseline A: single pipeline lookup + compact spec; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-section-control.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = false
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-const-cache]
+description = "Amazon candidate: system constants upload dirty bypass; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-const-cache.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-single-pipeline]
+description = "Amazon candidate: single deferred pipeline lookup with MRU cache; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 450
+maximum_draws = 850
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-single-pipeline.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-view-cache]
+description = "Amazon candidate 4: 4-way associative texture view cache; 720p internal, 120 Hz, 1800 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 450
+maximum_draws = 850
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-view-cache.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_associative_view_cache = true
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+[profiles.amazon-spin-control]
+description = "Amazon wait-policy A: OS yield; 720p internal, 120 Hz, 1800 frames, retained frame."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-spin-control.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_arm64_spin_hint = false
+
+[profiles.amazon-register-debug]
+description = "Amazon candidate B: lazy register metadata for debug logging; compare saved spin-control A."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-register-debug.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = true
+
+[profiles.amazon-spin-hint]
+description = "Amazon wait-policy B: ARM64 hardware hint; otherwise identical to spin-control."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 1
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-spin-hint.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_arm64_spin_hint = true
+
+[profiles.amazon-baseline]
+description = "Clean baseline in The Amazon; 120 Hz, 1440p output, input replay, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-baseline.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_sparse_specialization_cache = false
+native_x_renderer_compact_sampler_cache = false
+
+[profiles.amazon-candidate2]
+description = "Candidate 2 (Draw Cache) in The Amazon; 120 Hz, 1440p output, input replay, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate2.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_sparse_specialization_cache = true
+native_x_renderer_compact_sampler_cache = true
+
+[profiles.amazon-candidate-early-z]
+description = "Candidate: early_z_with_alpha=true on The Amazon; 120 Hz, 1440p, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate-early-z.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_early_z_with_alpha = true
+
+[profiles.amazon-candidate-native-opt]
+description = "Candidate: Native GPU overhead reduction (commit_before_clear + resolve_to_srv); 120 Hz, 1440p, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate-native-opt.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+
+[profiles.amazon-candidate1-clear-restart]
+description = "Candidate 1: Tile loadOp CLEAR (restart_color_clear + restart_depth_clear); 120 Hz, 1440p, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate1-clear-restart.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_restart_color_clear = true
+native_x_renderer_restart_depth_clear = true
+
+[profiles.amazon-candidate2-clear-alias]
+description = "Candidate 2: Whole clear-after resolve aliasing (clear_resolve_alias=true); 120 Hz, 1440p, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate2-clear-alias.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_clear_resolve_alias = true
+
+[profiles.amazon-candidate3-fxaa]
+description = "Candidate 3: Lightweight Single-Pass FXAA at 1440p (replaces 3-pass SMAA); 120 Hz, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate3-fxaa.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_antialiasing = "fxaa"
+
+[profiles.amazon-candidate4-reserve512]
+description = "Candidate 4: Device Local Reserve 512 MB in The Amazon; 120 Hz, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate4-reserve512.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_device_local_reserve_mb = 512
+
+[profiles.amazon-candidate-no-aa]
+description = "Candidate: Native GPU optimization with AA off (no SMAA passes at 1440p); 120 Hz, 1800 frames."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+frames = 1800
+settle_frames = 60
+timeout_seconds = 120
+minimum_draws = 1000
+maximum_draws = 2500
+trace = "out/run-inputs/amazon/input.trace"
+[profiles.amazon-candidate-no-aa.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_commit_before_clear = true
+native_x_renderer_resolve_to_srv = true
+native_x_renderer_antialiasing = "off"
+native_x_renderer_device_local_reserve_mb = 256
+native_x_renderer_frame_generation = false
+
+[profiles.level-fsr-cost-720to1440]
+description = "One hidden FSR CPU/GPU stage-cost diagnostic; perturbed timings, not a benchmark."
+kind = "diagnostic"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+frames = 1200
+timeout_seconds = 100
+expected_fsr_input = [1280, 720]
+expected_fsr_output = [2560, 1440]
+require_temporal_history = true
+[profiles.level-fsr-cost-720to1440.cvars]
+native_x_renderer_antialiasing = "fsr_performance"
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 256
+native_x_renderer_frame_generation = false
+native_x_renderer_attribution_dir = "{diagnostics}"
+native_x_renderer_attribution_start = 6000
+native_x_renderer_attribution_end = 6599
+native_x_renderer_attribution_temporal_only = true
+native_x_renderer_attribution_gpu = true
+native_x_renderer_attribution_thread_cpu = true
+native_x_renderer_attribution_labels = false
+
+[profiles.level-fsr-metal-720to1440]
+description = "One hidden labeled 8 s Metal trace of FSR, motion and geometry masks."
+kind = "diagnostic"
+scale = 2
+minimum_draws = 330
+maximum_draws = 380
+frames = 1200
+timeout_seconds = 100
+metal_trace_seconds = 8
+expected_fsr_input = [1280, 720]
+expected_fsr_output = [2560, 1440]
+require_temporal_history = true
+[profiles.level-fsr-metal-720to1440.cvars]
+native_x_renderer_antialiasing = "fsr_performance"
+native_x_renderer_async_submission = true
+native_x_renderer_device_local_reserve_mb = 256
+native_x_renderer_frame_generation = false
+native_x_renderer_attribution_dir = "{diagnostics}"
+native_x_renderer_attribution_start = 3000
+native_x_renderer_attribution_end = 9000
+native_x_renderer_attribution_temporal_only = true
+native_x_renderer_attribution_gpu = false
+native_x_renderer_attribution_thread_cpu = false
+native_x_renderer_attribution_labels = true
+
+[profiles.menu-approach0-nativex]
+description = "Approach 0: replay into Options > Gameplay on NativeX; interval timing, no frame capture."
+kind = "diagnostic"
+replay = true
+visible = false
+fullscreen = false
+frames = 1
+settle_frames = 0
+timeout_seconds = 120
+minimum_draws = 0
+maximum_draws = 10000
+[profiles.menu-approach0-nativex.cvars]
+native_x_renderer_async_submission = false
+
+[profiles.menu-approach0-xenos]
+description = "Approach 0: replay into Options > Gameplay on the SDK Xenos renderer; interval timing, no frame capture."
+kind = "diagnostic"
+replay = true
+visible = false
+fullscreen = false
+frames = 1
+settle_frames = 0
+timeout_seconds = 120
+minimum_draws = 0
+maximum_draws = 10000
+[profiles.menu-approach0-xenos.cvars]
+native_x_renderer = false
+
+[profiles.menu-approach0-nativex-visible]
+description = "Approach 0: visible menu route on NativeX for human comparison."
+kind = "interactive"
+replay = true
+visible = true
+fullscreen = false
+frames = 0
+timeout_seconds = 0
+refresh = 120
+
+[profiles.menu-approach0-xenos-visible]
+description = "Approach 0: visible menu route on the SDK Xenos renderer for human comparison."
+kind = "interactive"
+replay = true
+visible = true
+fullscreen = false
+frames = 0
+timeout_seconds = 0
+refresh = 120
+[profiles.menu-approach0-xenos-visible.cvars]
+native_x_renderer = false
+
+[profiles.amazon-viewport-scissor]
+description = "Viewport/scissor filtering B plus heap counters; saved 1536 MB control; scale 2, 120 Hz, 600 frames, hidden, audio muted."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 120
+scale = 2
+frames = 600
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-viewport-scissor.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+
+native_x_renderer_filter_viewport_scissor = true
+native_x_renderer_dynamic_heap_diagnostics = true
+
+
+[profiles.amazon-next-control-180]
+description = "Current Amazon 180 FPS control; isolated candidate, native scale 2, 1536 MB."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-next-control-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+native_x_renderer_aa_scratch_cache = false
+native_x_renderer_batch_vertex_requests = false
+native_x_renderer_filter_descriptor_bindings = false
+
+[profiles.amazon-next-aa-scratch-180]
+description = "Current Amazon 180 FPS aa-scratch; isolated candidate, native scale 2, 1536 MB."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-next-aa-scratch-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+native_x_renderer_aa_scratch_cache = true
+native_x_renderer_batch_vertex_requests = false
+native_x_renderer_filter_descriptor_bindings = false
+
+[profiles.amazon-next-vertex-batch-180]
+description = "Current Amazon 180 FPS vertex-batch; isolated candidate, native scale 2, 1536 MB."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-next-vertex-batch-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+native_x_renderer_aa_scratch_cache = false
+native_x_renderer_batch_vertex_requests = true
+native_x_renderer_filter_descriptor_bindings = false
+
+[profiles.amazon-next-descriptor-bind-180]
+description = "Current Amazon 180 FPS descriptor-bind; isolated candidate, native scale 2, 1536 MB."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-next-descriptor-bind-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+native_x_renderer_aa_scratch_cache = false
+native_x_renderer_batch_vertex_requests = false
+native_x_renderer_filter_descriptor_bindings = true
+
+[profiles.amazon-next-aa-vertex-combo-180]
+description = "User-requested AA scratch reuse plus vertex request batching; matched fresh 180 FPS control."
+kind = "benchmark"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+[profiles.amazon-next-aa-vertex-combo-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+native_x_renderer_aa_scratch_cache = true
+native_x_renderer_batch_vertex_requests = true
+native_x_renderer_filter_descriptor_bindings = false
+
+[profiles.amazon-cpu-current-180]
+description = "Current Amazon CPU sample at 180 FPS guest cap; filtering and heap counters off; diagnostic only."
+kind = "diagnostic"
+visible = false
+replay = true
+refresh = 180
+scale = 2
+frames = 1800
+settle_frames = 60
+timeout_seconds = 240
+minimum_draws = 200
+maximum_draws = 450
+trace = "out/run-inputs/amazon/input.trace"
+capture_ppm = true
+cpu_sample_seconds = 5
+[profiles.amazon-cpu-current-180.cvars]
+native_x_renderer_async_submission = true
+native_x_renderer_specialize_texture_constants = true
+native_x_renderer_compact_texture_specialization = true
+native_x_renderer_cache_system_constants = true
+native_x_renderer_device_local_reserve_mb = 1536
+native_x_renderer_associative_view_cache = false
+native_x_renderer_arm64_spin_hint = false
+gpu_lazy_register_debug = false
+audio_mute = true
+native_x_renderer_filter_viewport_scissor = false
+native_x_renderer_dynamic_heap_diagnostics = false
+

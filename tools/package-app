@@ -13,16 +13,16 @@ MACOS="$APP/Contents/MacOS"
 RESOURCES="$APP/Contents/Resources"
 LEGACY="$ROOT/build/CosmicDestruct.app"
 
-# KosmicKrisp is loaded from the installed driver, never redistributed.
-KK_LIB_DEFAULT="/Applications/Astris.app/Contents/Frameworks/libvulkan_kosmickrisp.dylib"
-KK_LIB="${KOSMICKRISP_LIB:-$KK_LIB_DEFAULT}"
+# Default to the exact accepted local artifact. Explicit manual overrides remain
+# available, but managed runs verify the pin and never inherit these overrides.
+if [[ -n "${KOSMICKRISP_LIB:-}" ]]; then
+  KK_LIB="$KOSMICKRISP_LIB"
+else
+  KK_LIB="$(python3 "$ROOT/tools/driver_pin.py")"
+fi
 ICD_DEFAULT="$BUILD/vulkan/kosmickrisp_icd.json"
 # Prefer env only if the file still exists (GC may have removed old ICDs).
-if [[ -n "${VK_ICD_FILENAMES:-}" && -f "${VK_ICD_FILENAMES}" ]]; then
-  ICD="$VK_ICD_FILENAMES"
-elif [[ -f "$ICD_DEFAULT" ]]; then
-  ICD="$ICD_DEFAULT"
-elif [[ -f "$KK_LIB" ]]; then
+if [[ -f "$KK_LIB" ]]; then
   ICD="$ICD_DEFAULT"
   mkdir -p "$(dirname "$ICD")"
   cat >"$ICD" <<EOF
@@ -35,9 +35,11 @@ elif [[ -f "$KK_LIB" ]]; then
     }
 }
 EOF
+elif [[ -f "$ICD_DEFAULT" ]]; then
+  ICD="$ICD_DEFAULT"
 else
   echo "warning: KosmicKrisp driver not found at $KK_LIB; app will use MoltenVK fallback" >&2
-  echo "  set KOSMICKRISP_LIB to your libvulkan_kosmickrisp.dylib to select it" >&2
+  echo "  run tools/build-kosmickrisp or set KOSMICKRISP_LIB to select it" >&2
   ICD="$ICD_DEFAULT"
 fi
 
@@ -107,6 +109,7 @@ ensure("vulkan_kosmickrisp_icd", f'"{macos / "kosmickrisp_icd.json"}"')
 ensure("gpu_plugin", '"xenos"')
 ensure("vulkan_driver", '"kosmickrisp"')
 ensure("native_x_renderer", "true")
+ensure("cosmic_launcher", "true")
 ensure("native_x_renderer_resolution_scale", os.environ.get("NATIVE_X_SCALE", "1"))
 ensure("native_x_renderer_specialize_texture_constants", "true")
 ensure("native_x_renderer_retain_unused_color", "true")
@@ -132,6 +135,11 @@ cat >"$ENT" <<'EOF'
 </dict>
 </plist>
 EOF
+if [[ -n "${PACKAGE_IDENTITY_PATH:-}" ]]; then
+  # Verify copied build bytes before signing. Mutable bundle resources (logs/saves)
+  # can change the signed executable's envelope even when executable code is identical.
+  python3 "$ROOT/tools/runtime_identity.py" "$BUILD" "$MACOS" "$ENT" "$0" "$PACKAGE_IDENTITY_PATH"
+fi
 codesign --force --deep --sign - --entitlements "$ENT" "$APP" >/dev/null
 rm -f "$ENT"
 

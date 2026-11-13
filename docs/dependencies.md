@@ -5,13 +5,21 @@ This records the current local macOS runtime inputs. It is not a completed distr
 | Dependency | Pin / provenance | License / distribution posture |
 |---|---|---|
 | ReXGlue SDK | Git submodule `external/rexglue-sdk`; the parent commit pins the exact SDK commit | Preserve the SDK's BSD-3-Clause notices and all imported third-party notices; audit transitive licenses before distribution |
-| Mesa KosmicKrisp Vulkan-to-Metal driver | **Mesa 26.2.0-devel (`git-c5fb1c3265`)**; locally installed `/Applications/Astris.app/Contents/Frameworks/libvulkan_kosmickrisp.dylib`; SHA-256 **`98f3259c7c53ea3c263bb62574bbe9f8148aa991ff19c2eb5753b06f03ce0ac0`** | Mesa's main license is **MIT**; individual files/dependencies have their own SPDX terms. This installed binary is used read-only, not copied into tracked files or redistributed. A full binary/transitive license audit is **not** complete. |
+| Mesa KosmicKrisp Vulkan-to-Metal driver | **Mesa 27.0.0-devel (`git-1bf320f5e9`) / Metal 4**; exact revision and artifact SHA-256 in `tools/kosmickrisp-pin.json`; local artifact resolved and verified by `tools/driver_pin.py` | Mesa main license **MIT**; preserve individual file/dependency SPDX terms. Locally built artifact is ignored and not redistributed. |
 | AMD FidelityFX SDK | Optional official CMake FetchContent from `https://github.com/rexglue/FidelityFX-SDK.git`, revision **`eee08db1688ac3d1275a70b728f4a8ba22914213`**; local source `external/rexglue-sdk/out/build/mac-arm64/_deps/fidelityfx-src` | **MIT**, AMD copyright 2024, source `LICENSE.txt`; preserve copyright/permission notice. Optional integration enabled only in this local build via `REXGLUE_ENABLE_FIDELITYFX=ON`; project option default remains OFF. |
 | MoltenVK | Existing local Vulkan installation; retained as a compatibility fallback/manual override, not a performance baseline | Preserve installed/upstream license notices; no new binary import or redistribution in this change |
 
-Mesa upstream: <https://gitlab.freedesktop.org/mesa/mesa>. License authority: <https://docs.mesa3d.org/license.html>. The revision above is the build's reported abbreviated revision, not an independently verified full Git object ID or a claim that this installed build is reproducible from a fully captured build environment. Original local provenance: `out/kosmickrisp-trial-20261028/driver-provenance.json` (ignored evidence).
+Mesa upstream: <https://gitlab.freedesktop.org/mesa/mesa>. License authority: <https://docs.mesa3d.org/license.html>. The current full source object is recorded in the pin and exists in the research checkout. The artifact is identified by its exact hash and observed runtime driver string; this is not a claim of a fully reproducible captured build environment. The older Mesa 26.2 artifact remains historical evidence. Original local provenance: `out/kosmickrisp-trial-20261028/driver-provenance.json` (ignored evidence).
 
 ## Optional spatial FSR presenter
+
+Local checkpoint limitation: the exact accepted KosmicKrisp artifact is still
+a separately supplied ignored build input. The current development helper
+`tools/build-kosmickrisp` is held out of the verified checkpoint workflow: its
+staging destination differs from the pin resolver's artifact path. Restore
+the recorded artifact to the path in `tools/kosmickrisp-pin.json` and verify
+its hash; do not treat the helper or the driver pin as proof of a complete
+fresh-machine build recipe. No driver binary is committed here.
 
 `external/rexglue-sdk/cmake/rexglue_fidelityfx.cmake` owns the FidelityFX pin and official integration. The Vulkan spatial `present_effect=fsr` path selects EASU upsampling and RCAS sharpening; it is not temporal FSR2/FSR3. `present_effect=metalfx` is **only an alias for FSR** in `src/ui/presenter.cpp:119`, not Apple's native MetalFX. No MetalFX implementation or performance claim is implied. Runtime effect/pass-count and physical swapchain-size verification are required; build enablement alone is not execution evidence.
 
@@ -21,7 +29,7 @@ The first official macOS build with the option ON failed because the pinned temp
 
 - Default `vulkan_driver`: **`kosmickrisp`**. KosmicKrisp is the **only performance baseline** going forward; historical MoltenVK cross-checks are not comparative optimization evidence.
 - Manual compatibility override: **`--vulkan_driver=moltenvk`**. This never attempts KosmicKrisp first.
-- The installed pinned driver is selected through `vulkan_kosmickrisp_icd`, initially pointing at `out/kosmickrisp-trial-20261028/trial-icd.json` in this checkout. The manifest references the external installed library; no game assets or driver binary are tracked.
+- The default KosmicKrisp artifact is resolved by `tools/driver_pin.py` against `tools/kosmickrisp-pin.json`. Missing or changed pinned bytes stop packaging instead of silently selecting an older local/installed driver. An explicit `KOSMICKRISP_LIB` override remains available for manual work; managed runs replace it with the pin, record the pin and reject a different packaged hash/runtime revision. The ICD is regenerated from the selected artifact, so stale ICD environment settings cannot undo this selection. Runtime MoltenVK initialization fallback remains unchanged. `tools/build-kosmickrisp` requires source HEAD at the pinned revision; rebuilding different bytes requires explicit pin review rather than silently replacing the accepted artifact.
 - If the KosmicKrisp manifest is missing, or instance/device/provider initialization fails, destroy the failed runtime and retry MoltenVK once. Emit one clear fallback line: `KosmicKrisp unavailable (<reason>); falling back to MoltenVK`. If MoltenVK also fails, initialization remains a failure; do not fake success.
 - Both loader environment variables (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`) are replaced for a manual override/fallback, so stale KosmicKrisp selection cannot defeat recovery.
 - The existing MoltenVK-only async-submit setting stays unchanged. It is not a KosmicKrisp performance knob.

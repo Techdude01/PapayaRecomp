@@ -54,12 +54,13 @@ it anywhere and point at it explicitly (step 3). Detailed help:
 
 - **App:** double-click `cosmicR.app`. It checks the two locations above for a
   `default.xex` and starts.
-- **Terminal:** `tools/launch-app` (uses `$GAME_DATA_ROOT`, default `./game`).
+- **Terminal:** `tools/run-game run play` (default game folder: `./game`).
+  See [run profiles and benchmarking](docs/RUNNING.md) for replay and diagnostic runs.
 
 Custom location:
 
 ```sh
-GAME_DATA_ROOT="/Volumes/Xbox/game" tools/launch-app
+tools/run-game run play --game-data "/Volumes/Xbox/game"
 # or directly:
 cosmicR --game_data_root="/Volumes/Xbox/game" --gpu_plugin=xenos
 ```

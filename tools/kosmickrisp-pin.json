@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "revision": "1bf320f5e9a72f5bd0ed4e311979feba1f5d8f5a",
+  "driver_info": "Mesa 27.0.0-devel (git-1bf320f5e9)",
+  "sha256": "12fd99ce3ed46c6d6a3233e274ae7d74ef5440358c34d0e446fa26a8b37e0f17",
+  "artifact": "out/drivers/kosmickrisp/1bf320f5e9/libvulkan_kosmickrisp.dylib",
+  "source": "https://github.com/Facepunch/mesa-kosmickrisp.git",
+  "license": "MIT; preserve individual file SPDX terms",
+  "origin_artifact": "out/driver-build-upstream/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib",
+  "note": "Local artifact observed in the faster November 8 runs. Revision and symbols correspond to MTL4 source; no fully reproducible build-environment claim. Not the separate driver-build-metal4 artifact."
+}

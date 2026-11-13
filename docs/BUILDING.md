@@ -82,6 +82,9 @@ or delete `generated/default/codegen.build.stamp`.
 
 ## 4. Run
 
+Routine profiles and isolated benchmark captures are documented in [RUNNING.md](RUNNING.md).
+Use `tools/run-game run play` for visible live play, or `tools/run-game list` for other profiles.
+
 ```sh
 ./out/build/mac-arm64-release/cosmic_destruct \
     --game_data_root="$PWD/game" --gpu_plugin=xenos

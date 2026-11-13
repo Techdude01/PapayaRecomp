@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Wait for a REPLAY_INPUT=1 launch-app run to finish its input trace, then touch its marker so the
+# diagnostic capture window opens on the recorded scene (the app holds the trace's released end
+# state, so the scene stops there). Exits 1 if the log reports a replay/recording failure.
+#
+# Usage: tools/watch-replay [timeout_seconds]   (default 75; the trace is 67 s, so a wait past that
+# means the run is not replaying this trace and will not finish)
+#   follow with: until ! pgrep -f 'cosmicR.app/Contents/MacOS/cosmicR' >/dev/null; do sleep 1; done
+#
+# The app names its logs in sequence and LOGS_DIR holds every past run, so the newest file with a
+# replay line is usually an OLD run. A log counts only if it mentions this run's trace path; among
+# those, the most recent one wins.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PRESET="${PRESET:-mac-arm64-release}"
+BUILD="${BUILD_DIR:-$ROOT/out/build/$PRESET}"
+DIAG_DIR="${DIAG_DIR:-$ROOT/out/nxr-diag}"
+INPUT_TRACE="${INPUT_TRACE:-$DIAG_DIR/input.trace}"
+MARKER="$DIAG_DIR/replay-complete.marker"
+TIMEOUT="${1:-75}"
+
+LOGS_DIR="$BUILD/cosmicR.app/Contents/MacOS/logs"
+find_log() {
+  local best="" best_mtime=0 f m
+  for f in "$LOGS_DIR"/cosmic_destruct_*.log; do
+    [[ -f "$f" ]] || continue
+    grep -qF "Input trace: mode=replay path='$INPUT_TRACE'" "$f" || continue
+    m=$(stat -f %m "$f")
+    if [[ "$m" -gt "$best_mtime" ]]; then best="$f"; best_mtime="$m"; fi
+  done
+  printf '%s' "$best"
+}
+
+log=""
+deadline=$(( $(date +%s) + TIMEOUT ))
+while :; do
+  if [[ -z "$log" ]]; then log=$(find_log); fi
+  if [[ -n "$log" ]]; then
+    if grep -q "Input trace replay complete" "$log"; then
+      touch "$MARKER"
+      echo "watch-replay: trace ended, marker written ($log)"
+      # The renderer reads the marker once per present; if the window's frames are already behind
+      # it, the capture writes nothing and the run is a loss.
+      sleep 2
+      if ! grep -q "NXR_BENCH_WINDOW" "$log"; then
+        echo "watch-replay: WARNING: the marker was written but no NXR_BENCH_WINDOW line followed:" >&2
+        echo "  the app may be gone, or the window offset points behind the frames already presented" >&2
+      fi
+      exit 0
+    fi
+    if grep -q "Input trace: missing or oversized\|recording failed\|Input trace:.*invalid" "$log"; then
+      echo "watch-replay: trace failed:" >&2
+      grep "Input trace" "$log" | tail -3 >&2
+      exit 1
+    fi
+    if ! pgrep -f 'cosmicR.app/Contents/MacOS/cosmicR' >/dev/null; then
+      echo "watch-replay: the app exited before the trace ended" >&2
+      exit 1
+    fi
+  fi
+  if [[ "$(date +%s)" -ge "$deadline" ]]; then
+    echo "watch-replay: timed out after ${TIMEOUT}s (no replay run of $INPUT_TRACE found)" >&2
+    exit 1
+  fi
+  sleep 1
+done

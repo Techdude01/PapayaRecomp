@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Summarise a baseline interval capture (tools/launch-app BASELINE=1).
+
+Prints the frame interval distribution, split by draw count, so a scene's weight is visible next to
+its pacing. Diagnostic: the numbers come from one run, and acceptance needs a matched A/B.
+
+Usage: tools/baseline-summary [intervals.csv]   (default out/nxr-baseline/intervals.csv)
+"""
+import csv
+import statistics
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out/nxr-baseline/intervals.csv"
+    if not path.is_file():
+        print(f"baseline-summary: no interval capture at {path}", file=sys.stderr)
+        return 1
+    rows = []
+    with path.open(newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                rows.append((int(r["frame"]), float(r["swap_interval_ms"]), int(r["draws"])))
+            except (KeyError, ValueError):
+                continue
+    if not rows:
+        print(f"baseline-summary: {path} has no interval rows", file=sys.stderr)
+        return 1
+    rows.sort()
+    iv = [r[1] for r in rows]
+    print(f"{path}")
+    print(f"frames {rows[0][0]}..{rows[-1][0]}  rows {len(rows)}  draws {min(r[2] for r in rows)}..{max(r[2] for r in rows)}")
+    print(f"interval ms: median {statistics.median(iv):.2f}  min {min(iv):.2f}  max {max(iv):.2f}")
+    # Scene weight below and above 600 draws: a light scene's interval says nothing about the heavy one.
+    for label, keep in (("light (<600 draws)", lambda d: d < 600), ("heavy (>=600 draws)", lambda d: d >= 600)):
+        sub = [x for _, x, d in rows if keep(d)]
+        if len(sub) >= 10:
+            sub.sort()
+            print(f"{label}: n {len(sub)}  median {statistics.median(sub):.2f}  "
+                  f"p10 {sub[len(sub) // 10]:.2f}  p90 {sub[len(sub) * 9 // 10]:.2f}")
+        elif sub:
+            print(f"{label}: n {len(sub)} (too few rows to summarise)")
+        else:
+            print(f"{label}: none in this window")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

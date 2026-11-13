@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Trim an SDK controller input trace (COSMIC_INPUT_TRACE 1) to a time cap.
+
+Rows are "S <micros> <poll> <result> <packet> <buttons> <lt> <rt> <lx> <ly> <rx> <ry>".
+The poll field only has to strictly increase on the way in (the loader rejects ties), so a trim
+renumbers it 1..N; times stay as recorded. The output ends with a neutral release and END at the
+cap, and the last state before the cut is held only until the cut, never for the whole tail.
+
+Usage: tools/trim-input-trace <in.trace> <out.trace> [cap_seconds=90]
+"""
+import sys
+
+HEADER = "COSMIC_INPUT_TRACE 1"
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__.strip().splitlines()[0] + "\n" + __doc__.strip().splitlines()[-1])
+    src, dst = sys.argv[1], sys.argv[2]
+    cap_us = int(round(float(sys.argv[3]) * 1e6)) if len(sys.argv) > 3 else 90_000_000
+
+    lines = open(src).read().splitlines()
+    if not lines or lines[0] != HEADER:
+        sys.exit(f"{src}: not a COSMIC_INPUT_TRACE 1 trace")
+
+    samples = []
+    for line in lines[1:]:
+        parts = line.split()
+        if not parts or parts[0] == "END":
+            continue
+        if parts[0] != "S" or len(parts) != 12:
+            sys.exit(f"{src}: malformed row: {line}")
+        # micros poll result packet buttons lt rt lx ly rx ry
+        samples.append((int(parts[1]), *parts[2:]))
+    if not samples:
+        sys.exit(f"{src}: no samples")
+    if samples[0][0] != 0:
+        sys.exit(f"{src}: first sample is not at t=0")
+
+    kept = [s for s in samples if s[0] <= cap_us]
+    if not kept:
+        sys.exit(f"{src}: cap is before the first sample")
+    last_us = kept[-1][0]
+
+    out = [HEADER]
+    for poll, sample in enumerate(kept, start=1):
+        us, _poll, result, packet, buttons, lt, rt, lx, ly, rx, ry = sample
+        out.append(f"S {us} {poll} {result} {packet} {buttons} {lt} {rt} {lx} {ly} {rx} {ry}")
+    # End exactly at the last kept state's time: a released, neutral close.
+    end_us = last_us + 1
+    tail = f"S {end_us} {len(kept) + 1} 0 0 0 0 0 0 0 0 0"
+    out.append(tail)
+    out.append(f"END {end_us} {len(kept) + 1}")
+
+    with open(dst, "w") as f:
+        f.write("\n".join(out) + "\n")
+    print(f"{dst}: {len(kept)} events, ends at {end_us / 1e6:.2f}s (cap {cap_us / 1e6:.0f}s, "
+          f"source {samples[-1][0] / 1e6:.2f}s)")
+
+
+if __name__ == "__main__":
+    main()

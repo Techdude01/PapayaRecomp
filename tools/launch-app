@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Low-level launcher. Routine runs: tools/run-game (see docs/RUNNING.md).
 # Sync cosmicR.app (Game Mode + Diligent deps) and launch via `open`.
 # Bare ./cosmic_destruct skips Game Mode; agent-shell background jobs get SIGKILL'd.
 #
@@ -21,7 +22,15 @@ if [[ -n "${VK_ICD_FILENAMES:-}" && -f "${VK_ICD_FILENAMES}" ]]; then
 else
   ICD="$ICD_DEFAULT"
 fi
-REFRESH="${REFRESH:-180.0}"
+# Guest video mode refresh, in Hz. The guest paces off what VdQueryVideoMode reports (the SDK's
+# video_mode_refresh_rate, default 60), so leaving it unset is a 60 Hz cap, not "display default".
+# 180.0 matches the display; pass a number explicitly.
+REFRESH="${REFRESH-180.0}"
+# The guest paces off this value (VdQueryVideoMode); an empty one would be the SDK's 60 Hz default.
+if [[ -z "$REFRESH" && "${BASELINE:-0}" == "1" ]]; then
+  echo "launch-app: REFRESH must be a number for a baseline: empty is the SDK's 60 Hz guest mode" >&2
+  exit 2
+fi
 GAME_DATA="${GAME_DATA_ROOT:-$ROOT/game}"
 FULLSCREEN="${FULLSCREEN:-true}"
 # 1x is the default for mechanism diagnosis (AGENTS.md); 2x only when the
@@ -32,17 +41,64 @@ SCALE="${RESOLUTION_SCALE:-1}"
 DIAG_DIR="${DIAG_DIR:-$ROOT/out/nxr-diag}"
 # Extra cvars for a one-off experiment, e.g. EXTRA_ARGS="--native_x_renderer_alpha_to_coverage=blend".
 EXTRA_ARGS="${EXTRA_ARGS:-}"
-# CANARY: make a candidate change visible in the log so an arm can be attributed to its build.
-echo "launch-app canary $(date +%H%M%S) build=$(date -r "$BUILD/cosmicR.app/Contents/MacOS/cosmicR" +%H:%M:%S) extra=[$EXTRA_ARGS]"
-
+# Controller input trace (SDK input_record_path / input_replay_path, user 0):
+#   RECORD_INPUT=1  record this run; finish by touching "$INPUT_TRACE.stop" with the
+#                   controls released (a hidden run needs the window focused to record).
+#   REPLAY_INPUT=1  replay the recorded trace instead of live input.
+# Replay end: the trace's last state is held (release-all, since END requires a neutral
+# state), then the marker below is written so the capture window opens on the same scene.
+INPUT_TRACE="${INPUT_TRACE:-$DIAG_DIR/input.trace}"
+RECORD_INPUT="${RECORD_INPUT:-0}"
+# Visible runs (VISIBLE=1) use the same recorded route by default: the app launch path stays (Game
+# Mode), the window is shown, and only live input is replaced.
+VISIBLE="${VISIBLE:-0}"
+# BASELINE_INTERVAL_FRAMES=N: record present intervals for N frames ending at the replay-complete
+# marker instead of the 120 frames after it. The heavy section is reached BEFORE the trace ends, so
+# a marker-relative window placed after it measures the idle scene, not the scene under study.
+BASELINE_INTERVAL_FRAMES="${BASELINE_INTERVAL_FRAMES:-0}"
+# FRAMES before the marker where the interval window opens (before the trace ends, i.e. still in the scene).
+BASELINE_INTERVAL_LEAD="${BASELINE_INTERVAL_LEAD:-0}"
+# BASELINE=1: attribution off, interval window only. This is the configuration a change is judged
+# on (one matched A/B at 120 Hz); attribution perturbs the frame and is for diagnosis.
+BASELINE="${BASELINE:-0}"
+# A baseline on battery measured 19-27 ms/frame where the same build on power measured 13.3: macOS
+# caps the GPU and background work on battery. Refuse rather than record a number that is power state.
+if [[ "$BASELINE" == "1" ]] && pmset -g batt 2>/dev/null | grep -q "Battery Power"; then
+  echo "launch-app: refusing a baseline run on battery power (plug in first, or ALLOW_BATTERY=1)" >&2
+  [[ "${ALLOW_BATTERY:-0}" == "1" ]] || exit 3
+fi
+# Results land in their own directory: launch-app empties DIAG_DIR on every run.
+BASELINE_DIR="${BASELINE_DIR:-$ROOT/out/nxr-baseline}"
+# The app runs with its bundle's MacOS/ as cwd, so a relative CSV path would be written there.
+[[ "$BASELINE_DIR" == /* ]] || BASELINE_DIR="$ROOT/$BASELINE_DIR"
+REPLAY_INPUT="${REPLAY_INPUT:-$([[ "$VISIBLE" == "1" && "$RECORD_INPUT" != "1" ]] && echo 1 || echo 0)}"
+INPUT_ARGS=()
+if [[ "$RECORD_INPUT" == "1" && "$REPLAY_INPUT" == "1" ]]; then
+  echo "launch-app: RECORD_INPUT and REPLAY_INPUT are mutually exclusive" >&2
+  exit 2
+fi
+if [[ "$RECORD_INPUT" == "1" ]]; then
+  rm -f "$INPUT_TRACE" "$INPUT_TRACE.stop"
+  INPUT_ARGS=(--input_record_path="$INPUT_TRACE")
+elif [[ "$REPLAY_INPUT" == "1" ]]; then
+  if [[ ! -f "$INPUT_TRACE" ]]; then
+    echo "launch-app: no input trace at $INPUT_TRACE (record one first)" >&2
+    exit 2
+  fi
+  INPUT_ARGS=(--input_replay_path="$INPUT_TRACE" --input_replay_clock=time)
+fi
 VK_ICD_FILENAMES="$ICD" PRESET="$PRESET" BUILD_DIR="$BUILD" "$ROOT/tools/package-app"
+# Print the packaged build, including first launches where the bundle did not exist yet.
+echo "launch-app canary $(date +%H%M%S) build=$(date -r "$MACOS/cosmicR" +%H:%M:%S) extra=[$EXTRA_ARGS]"
 
-pkill -9 -f 'cosmicR.app/Contents/MacOS/cosmicR' 2>/dev/null || true
-pkill -9 -f 'CosmicDestruct.app/Contents/MacOS/' 2>/dev/null || true
-pkill -9 -f './cosmic_destruct --' 2>/dev/null || true
+if [[ "${LAUNCH_MANAGED:-0}" != "1" ]]; then
+  pkill -9 -f 'cosmicR.app/Contents/MacOS/cosmicR' 2>/dev/null || true
+  pkill -9 -f 'CosmicDestruct.app/Contents/MacOS/' 2>/dev/null || true
+  pkill -9 -f './cosmic_destruct --' 2>/dev/null || true
+fi
 sleep 1
 
-OPEN_APP=/Applications/cosmicR.app
+OPEN_APP="${OPEN_APP:-/Applications/cosmicR.app}"
 if [[ ! -e "$OPEN_APP" ]]; then
   OPEN_APP="$APP"
 fi
@@ -55,51 +111,179 @@ rm -f "$MARKER"
 mkdir -p "$DIAG_DIR"
 rm -f "$DIAG_DIR"/intervals.csv "$DIAG_DIR"/attribution-*.csv "$DIAG_DIR"/frames-*.csv
 
-open -na "$OPEN_APP" \
-  --env MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-1}" \
-  --env VK_ICD_FILENAMES="$ICD" \
-  --env VK_DRIVER_FILES="$ICD" \
-  --args \
-  --game_data_root="$GAME_DATA" \
-  --gpu_plugin=xenos \
-  --vulkan_driver=kosmickrisp \
-  --vulkan_kosmickrisp_icd="$ICD" \
-  --vulkan_elide_intermediate_depth_transfers=false \
-  --native_x_renderer=true \
-  --native_x_renderer_resolution_scale="$SCALE" \
-  --native_x_renderer_interval_csv="$DIAG_DIR/intervals.csv" \
-  --native_x_renderer_interval_timestamps=true \
-  --native_x_renderer_benchmark_start_marker="$MARKER" \
-  --native_x_renderer_attribution_dir="$DIAG_DIR" \
-  --native_x_renderer_attribution_thread_cpu=true \
-  --native_x_renderer_attribution_gpu=true \
-  --native_x_renderer_attribution_start=0 \
-  --native_x_renderer_attribution_end=2147483647 \
-  --native_x_renderer_compare_unwatched=false \
-  --native_x_renderer_specialize_texture_constants=true \
-  --native_x_renderer_retain_unused_color=true \
-  --native_x_renderer_early_z_with_alpha=true \
-  --window_width=2560 \
-  --window_height=1440 \
-  --video_mode_refresh_rate="$REFRESH" \
-  --show_fps=false \
-  --native_x_renderer_freeze_log=true \
-  --fullscreen="$FULLSCREEN" \
-  $EXTRA_ARGS
+# LAUNCH_MODE=app (default) launches the .app via `open` (Game Mode). LAUNCH_MODE=process runs
+# the bundled binary directly: macOS treats it as a foreground process, so a hidden window keeps
+# foreground GPU/CPU scheduling — an app launched in the background gets a lower QoS and loses FPS.
+# VISIBLE=1 shows the window (app mode, Game Mode); otherwise the run is hidden (process mode,
+# window shown entirely off every display).
+if [[ "$VISIBLE" == "1" ]]; then
+  LAUNCH_MODE="${LAUNCH_MODE:-app}"
+  HIDE_ARGS=()
+else
+  LAUNCH_MODE="${LAUNCH_MODE:-process}"
+  HIDE_ARGS=(--hidden_window=true)
+fi
+if [[ "$BASELINE" == "1" ]]; then
+  # A baseline run keeps its interval CSV: it is the measurement. It lives outside DIAG_DIR, which
+  # the next launch empties.
+  mkdir -p "$BASELINE_DIR"
+  rm -f "$BASELINE_DIR/intervals.csv"
+fi
+ARGS=(
+  --gpu_plugin=xenos
+  --vulkan_driver=kosmickrisp
+  --vulkan_kosmickrisp_icd="$ICD"
+  --vulkan_elide_intermediate_depth_transfers=false
+  --native_x_renderer=true
+  --native_x_renderer_interval_csv="$([[ "$BASELINE" == "1" ]] && echo "$BASELINE_DIR" || echo "$DIAG_DIR")/intervals.csv"
+  --native_x_renderer_interval_timestamps=true
+  --native_x_renderer_benchmark_start_marker="$MARKER"
+  --native_x_renderer_compare_unwatched=false
+  --native_x_renderer_specialize_texture_constants=true
+  --native_x_renderer_retain_unused_color=true
+  --native_x_renderer_early_z_with_alpha=true
+  --show_fps=false
+  --native_x_renderer_freeze_log=true
+  --audio_mute="${MUTE_AUDIO:-$([[ "$VISIBLE" == "1" ]] && echo 0 || echo 1)}"
+)
+if [[ "${START_LAUNCHER:-0}" == "1" ]]; then
+  ARGS+=( --cosmic_launcher=true --cosmic_initial_game_data_root="$GAME_DATA" )
+else
+  ARGS+=( --cosmic_launcher=false --game_data_root="$GAME_DATA" \
+    --native_x_renderer_resolution_scale="$SCALE" --window_width=2560 --window_height=1440 \
+    --fullscreen="$FULLSCREEN" )
+fi
+# BASELINE=1: the timing a change is judged on -- attribution off (it costs frames), only the
+# interval window on, and the trees fix explicitly retained.
+if [[ "$BASELINE" == "1" ]]; then
+  ARGS+=( --native_x_renderer_early_z_with_alpha=true )
+  if [[ "${START_LAUNCHER:-0}" != "1" ]]; then ARGS+=( --video_mode_refresh_rate="$REFRESH" ); fi
+else
+  ARGS+=(
+    --native_x_renderer_attribution_dir="$DIAG_DIR"
+    --native_x_renderer_attribution_thread_cpu=true
+    --native_x_renderer_attribution_gpu=true
+    --native_x_renderer_attribution_start=0
+    --native_x_renderer_attribution_end=2147483647
+  )
+fi
+if [[ "$BASELINE_INTERVAL_FRAMES" != "0" ]]; then
+  # The window ends at the marker: open it BASELINE_INTERVAL_FRAMES - BASELINE_INTERVAL_LEAD frames
+  # before the trace ends, which is the only way to measure the heavy section (it is reached by
+  # roughly the trace's 60 s point).
+  ARGS+=(
+    --native_x_renderer_benchmark_window_start_offset="$(( BASELINE_INTERVAL_LEAD - BASELINE_INTERVAL_FRAMES ))"
+    --native_x_renderer_benchmark_window_frames="$BASELINE_INTERVAL_FRAMES"
+  )
+fi
+# macOS Bash treats empty arrays as unset under nounset.
+ARGS+=( ${INPUT_ARGS[@]+"${INPUT_ARGS[@]}"} )
+ARGS+=( ${HIDE_ARGS[@]+"${HIDE_ARGS[@]}"} )
+# shellcheck disable=SC2206  # EXTRA_ARGS is deliberately word-split
+ARGS+=($EXTRA_ARGS)
+# Named profiles use a JSON argv array so empty strings and paths with spaces survive.
+if [[ -n "${LAUNCH_ARGS_FILE:-}" ]]; then
+  python3 - "$LAUNCH_ARGS_FILE" <<'PY'
+import json, sys
+args = json.load(open(sys.argv[1]))
+if not isinstance(args, list) or any(not isinstance(a, str) or '\0' in a for a in args):
+    raise SystemExit("launch-app: LAUNCH_ARGS_FILE must contain a JSON string array")
+PY
+  while IFS= read -r -d '' argument; do ARGS+=("$argument"); done < <(
+    python3 - "$LAUNCH_ARGS_FILE" <<'PY'
+import json, sys
+for arg in json.load(open(sys.argv[1])):
+    sys.stdout.buffer.write(arg.encode() + b'\0')
+PY
+  )
+fi
 
+if [[ "${PINK_CAPTURE:-0}" == "1" ]]; then
+  python3 - "$ROOT" "$DIAG_DIR" "${ARGS[@]}" <<'PY'
+import importlib.machinery, json, os, sys, types
+from pathlib import Path
+root, diagnostics = sys.argv[1:3]
+args = sys.argv[3:]
+last = {arg.split('=', 1)[0]: index for index, arg in enumerate(args)}
+args = [arg for index, arg in enumerate(args) if last[arg.split('=', 1)[0]] == index]
+runner = types.ModuleType('run_game')
+runner.__file__ = str(Path(root) / 'tools/run-game')
+importlib.machinery.SourceFileLoader('run_game', runner.__file__).exec_module(runner)
+effective = runner.validate_hidden_launch(args, dict(os.environ), Path(diagnostics))
+Path(diagnostics, 'effective-argv.json').write_text(json.dumps(dict(argv=args, effective=effective), indent=2) + '\n')
+Path(diagnostics, 'final-args.nul').write_bytes(b''.join(arg.encode() + b'\0' for arg in args))
+PY
+  FILTERED_ARGS=()
+  while IFS= read -r -d '' argument; do FILTERED_ARGS+=("$argument"); done < "$DIAG_DIR/final-args.nul"
+  ARGS=("${FILTERED_ARGS[@]}")
+fi
+
+LAUNCHED_PID=""
+if [[ "$LAUNCH_MODE" == "process" ]]; then
+  mkdir -p "$BUILD/logs"
+  # The exe's own logs/ (SDK default) is inside the bundle; keep that, it is what watch-replay reads.
+  ( cd "$MACOS" && exec env MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-1}" VK_ICD_FILENAMES="$ICD" \
+      VK_DRIVER_FILES="$ICD" "$MACOS/cosmicR" "${ARGS[@]}" ) >"${LAUNCH_STDOUT:-$BUILD/logs/launch-process.out}" 2>&1 &
+  LAUNCHED_PID=$!
+  echo "process pid $LAUNCHED_PID"
+else
+  OPEN_HUD_ARGS=()
+  if [[ "${START_LAUNCHER:-0}" == "1" ]]; then
+    OPEN_HUD_ARGS+=( --env MTL_HUD_ENABLED=1 --env COSMICR_HUD_CONTROL=launcher )
+  else
+    OPEN_HUD_ARGS+=( --env MTL_HUD_ENABLED="${MTL_HUD_ENABLED:-1}" )
+  fi
+  open -na "$OPEN_APP" \
+    ${OPEN_HUD_ARGS[@]+"${OPEN_HUD_ARGS[@]}"} \
+    --env VK_ICD_FILENAMES="$ICD" \
+    --env VK_DRIVER_FILES="$ICD" \
+    --args "${ARGS[@]}"
+fi
+
+# Written immediately after launch so an interrupted manager can stop only its own PID.
+if [[ -n "${LAUNCH_RECEIPT:-}" ]]; then
+  python3 - "$LAUNCH_RECEIPT" "$MACOS/cosmicR" "$LAUNCHED_PID" "$LAUNCH_MODE" "${ARGS[@]}" <<'PY'
+import json, sys, time
+from pathlib import Path
+path, executable, pid, mode = sys.argv[1:5]
+Path(path).write_text(json.dumps(dict(executable=executable, pid=int(pid) if pid else None,
+                                    mode=mode, argv=sys.argv[5:], launched_at=time.time()), indent=2) + '\n')
+PY
+fi
 sleep 2
 # Re-assert Game Mode after launch (macOS sometimes evaluates late).
 /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode set on >/dev/null 2>&1 || true
 sleep 1
 
-echo "opened $OPEN_APP (refresh=${REFRESH} fullscreen=${FULLSCREEN} scale=${SCALE}x)"
+echo "opened $OPEN_APP via $LAUNCH_MODE (refresh=${REFRESH} fullscreen=${FULLSCREEN} scale=${SCALE}x)"
 [[ -n "$EXTRA_ARGS" ]] && echo "extra args: $EXTRA_ARGS"
-if [[ -n "$MARKER" ]]; then
+if [[ -n "$MARKER" && "$BASELINE_INTERVAL_FRAMES" == "0" && "$BASELINE" != "1" ]]; then
   cat <<EOF
 diagnostic capture armed (120 frames, starting 30 frames after the marker):
   touch "$MARKER"
   -> $DIAG_DIR/intervals.csv, attribution-*.csv
 EOF
 fi
+if [[ "$RECORD_INPUT" == "1" ]]; then
+  cat <<EOF
+recording controller input to $INPUT_TRACE
+  play to the heavy section, release the controls, then finish:
+  touch "$INPUT_TRACE.stop"   (checked every 64 guest polls; the trace must end released)
+EOF
+elif [[ "$REPLAY_INPUT" == "1" ]]; then
+  cat <<EOF
+replaying $INPUT_TRACE; the marker is written when the trace ends, so the capture
+  window opens on the recorded scene. Log confirms with "Input trace replay complete".
+EOF
+fi
 pgrep -lf 'cosmicR.app/Contents/MacOS/cosmicR' | head -1 || true
 /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl game-mode status 2>&1 | head -3 || true
+
+if [[ "$BASELINE" == "1" && "$BASELINE_INTERVAL_FRAMES" != "0" ]]; then
+  cat <<EOF
+
+capture window: $BASELINE_INTERVAL_FRAMES frames, start offset $(( BASELINE_INTERVAL_LEAD - BASELINE_INTERVAL_FRAMES )) from marker
+  output: $BASELINE_DIR/intervals.csv
+  summarise: tools/baseline-summary "$BASELINE_DIR/intervals.csv"
+EOF
+fi
