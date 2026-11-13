@@ -52,8 +52,8 @@ it anywhere and point at it explicitly (step 3). Detailed help:
 
 ### 3. Run
 
-- **App:** double-click `cosmicR.app`. It checks the two locations above for a
-  `default.xex` and starts.
+- **App:** double-click `cosmicR.app` to open Play, Video and Game Files settings.
+  Select a prepared game folder if needed, then press Play to verify it and start.
 - **Terminal:** `tools/run-game run play` (default game folder: `./game`).
   See [run profiles and benchmarking](docs/RUNNING.md) for replay and diagnostic runs.
 
