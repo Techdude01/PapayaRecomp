@@ -54,9 +54,23 @@ endif()
 
 rexglue_setup_target(cosmic_destruct GPU_PLUGINS xenos)
 target_link_libraries(cosmic_destruct PRIVATE native_x_renderer)
+
+# Product preferences are independent of UI/runtime lifetimes. No integration
+# side effects until the launcher/in-game panel explicitly constructs a store.
+add_library(cosmic_settings STATIC src/product_settings.cpp)
+target_include_directories(cosmic_settings PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src")
+target_link_libraries(cosmic_settings PRIVATE tomlplusplus)
+add_library(cosmic_settings_runtime STATIC src/settings_launch_overrides.cpp)
+target_link_libraries(cosmic_settings_runtime PUBLIC cosmic_settings PRIVATE rex::runtime)
+target_link_libraries(cosmic_destruct PRIVATE cosmic_settings_runtime)
+add_executable(product_settings_test EXCLUDE_FROM_ALL tools/product-settings-test.cpp)
 add_executable(game_data_paths_test EXCLUDE_FROM_ALL tools/game-data-paths-test.cpp)
 target_include_directories(game_data_paths_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(game_data_paths_test PRIVATE cxx_std_17)
+target_link_libraries(product_settings_test PRIVATE cosmic_settings_runtime rex::runtime)
+if(APPLE)
+    target_link_options(product_settings_test PRIVATE -Wl,-dead_strip)
+endif()
 target_include_directories(cosmic_destruct PRIVATE
     "${NATIVEX_ROOT}/NativeXRenderer/include"
 )

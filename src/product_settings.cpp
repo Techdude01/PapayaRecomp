@@ -1,0 +1,342 @@
+#include "product_settings.h"
+
+#include <toml++/toml.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <type_traits>
+#include <unistd.h>
+
+namespace cosmic::settings {
+namespace {
+constexpr std::array<Definition, 8> kDefinitions{{
+    {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
+    {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
+    {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
+    {Field::Antialiasing, "antialiasing", "Antialiasing", ApplyPolicy::RestartGame},
+    {Field::FrameRateMode, "frame_rate_mode", "Frame-rate mode", ApplyPolicy::RestartGame},
+    {Field::Vsync, "vsync", "VSync", ApplyPolicy::LiveCapable},
+    {Field::MetalHud, "metal_hud", "Performance display", ApplyPolicy::RestartApplication},
+    {Field::GameDataRoot, "game_data_root", "Game files", ApplyPolicy::RestartApplication},
+}};
+
+bool Equal(Field field, const Values& a, const Values& b) {
+  switch (field) {
+    case Field::RenderResolution: return a.render_resolution == b.render_resolution;
+    case Field::OutputSize: return a.output_width == b.output_width && a.output_height == b.output_height;
+    case Field::Fullscreen: return a.fullscreen == b.fullscreen;
+    case Field::Antialiasing: return a.antialiasing == b.antialiasing;
+    case Field::FrameRateMode: return a.frame_rate_mode == b.frame_rate_mode;
+    case Field::Vsync: return a.vsync == b.vsync;
+    case Field::MetalHud: return a.metal_hud == b.metal_hud;
+    case Field::GameDataRoot: return a.game_data_root == b.game_data_root;
+  }
+  return false;
+}
+bool Locked(const Session& session, Field field) {
+  return std::find(session.locked.begin(), session.locked.end(), field) != session.locked.end();
+}
+Result Error(std::string message) { return {{{std::nullopt, std::move(message)}}, {}, false}; }
+
+int Rate(FrameRateMode mode) {
+  switch (mode) {
+    case FrameRateMode::Fps30: return 30;
+    case FrameRateMode::Fps60: return 60;
+    case FrameRateMode::Fps120: return 120;
+    case FrameRateMode::Uncapped240: return 240;
+  }
+  throw std::invalid_argument("unsupported frame-rate mode");
+}
+const char* Resolution(RenderResolution resolution) {
+  switch (resolution) {
+    case RenderResolution::Automatic: return "auto";
+    case RenderResolution::Native720: return "720p";
+    case RenderResolution::Native1080: return "1080p";
+    case RenderResolution::Native1440: return "1440p";
+  }
+  throw std::invalid_argument("unsupported render resolution");
+}
+
+std::string ReadFile(const std::filesystem::path& file) {
+  // User settings are small. Refuse accidental assets/logs instead of loading
+  // unbounded files or following a configuration symlink during replacement.
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file)))
+    throw std::runtime_error("configuration must be a regular file");
+  if (std::filesystem::file_size(file) > 1024 * 1024)
+    throw std::runtime_error("configuration exceeds 1 MiB");
+  std::ifstream stream(file, std::ios::binary);
+  if (!stream) throw std::runtime_error("could not read configuration");
+  std::string data{std::istreambuf_iterator<char>(stream), {}};
+  if (stream.bad()) throw std::runtime_error("configuration read failed");
+  return data;
+}
+
+// Serialize writers using this module before checking the disk revision. The
+// lock remains a harmless sibling file; deleting it would race another writer.
+class SaveLock {
+ public:
+  explicit SaveLock(const std::filesystem::path& file) {
+    if (!file.parent_path().empty()) std::filesystem::create_directories(file.parent_path());
+    const auto lock_file = file.string() + ".lock";
+    fd_ = open(lock_file.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd_ < 0) throw std::runtime_error("could not open settings writer lock");
+    if (flock(fd_, LOCK_EX | LOCK_NB)) {
+      close(fd_); fd_ = -1;
+      throw std::runtime_error("settings are being saved by another writer; retry later");
+    }
+  }
+  ~SaveLock() { if (fd_ >= 0) { flock(fd_, LOCK_UN); close(fd_); } }
+  SaveLock(const SaveLock&) = delete;
+  SaveLock& operator=(const SaveLock&) = delete;
+ private:
+  int fd_ = -1;
+};
+
+// Same-directory exclusive temporary file + fsync + atomic rename. Until rename
+// succeeds, the old file is untouched. No game/save/cache path is ever written.
+void AtomicWrite(const std::filesystem::path& file, const std::string& data) {
+  auto parent = file.parent_path();
+  if (parent.empty()) parent = ".";
+  std::filesystem::create_directories(parent);
+  const auto status = std::filesystem::symlink_status(file);
+  if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+    throw std::runtime_error("refusing to replace a non-regular configuration file");
+  static std::atomic<unsigned> sequence{0};
+  std::filesystem::path temporary;
+  int fd = -1;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    temporary = file.string() + ".tmp-" + std::to_string(getpid()) + "-" + std::to_string(sequence++);
+    fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd >= 0 || errno != EEXIST) break;
+  }
+  if (fd < 0) throw std::runtime_error("could not create temporary configuration: " + std::string(std::strerror(errno)));
+  try {
+    size_t offset = 0;
+    while (offset < data.size()) {
+      auto written = write(fd, data.data() + offset, data.size() - offset);
+      if (written < 0 && errno == EINTR) continue;
+      if (written <= 0) throw std::runtime_error("could not write temporary configuration");
+      offset += size_t(written);
+    }
+    if (fsync(fd)) throw std::runtime_error("could not sync temporary configuration");
+    const int closed = close(fd);
+    fd = -1;
+    if (closed) throw std::runtime_error("could not close temporary configuration");
+    if (rename(temporary.c_str(), file.c_str()))
+      throw std::runtime_error("could not replace configuration: " + std::string(std::strerror(errno)));
+  } catch (...) {
+    if (fd >= 0) close(fd);
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    throw;
+  }
+}
+
+std::string Serialize(const Values& v) {
+  toml::table video{{"render_resolution", Resolution(v.render_resolution)},
+                   {"output_width", v.output_width}, {"output_height", v.output_height},
+                   {"fullscreen", v.fullscreen},
+                   {"antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off"},
+                   {"frame_rate_mode", Rate(v.frame_rate_mode)}, {"vsync", v.vsync},
+                   {"metal_hud", v.metal_hud}};
+  toml::table root{{"schema_version", 1}, {"video", std::move(video)},
+                   {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
+  std::ostringstream text;
+  text << toml::toml_formatter{root} << '\n';
+  return text.str();
+}
+
+// Parse into a temporary candidate; never mutate a partially loaded preference.
+Result Parse(const std::string& text, const Values& baseline, Values& output) {
+  Result result;
+  auto root = toml::parse(text);
+  auto version = root["schema_version"].value<int64_t>();
+  if (!root["schema_version"].is_integer() || !version || *version != 1)
+    return Error("unsupported or missing settings schema_version; file left unchanged");
+  Values candidate = baseline;
+  auto section = [&](const char* name) -> const toml::table* {
+    auto* node = root.get(name);
+    if (!node) return nullptr;
+    if (!node->is_table()) result.errors.push_back({{}, std::string(name) + " must be a table"});
+    return node->as_table();
+  };
+  const auto* video = section("video");
+  const auto* game = section("game");
+  auto get = [&]<typename T>(const toml::table* table, const char* key, T& value, Field field) {
+    if (!table || !table->contains(key)) return;
+    auto parsed = (*table)[key].value<T>();
+    // TOML booleans/strings/integers have distinct types; no stringly coercion.
+    const auto* node = table->get(key);
+    bool correct_type = false;
+    if constexpr (std::is_same_v<T, bool>) correct_type = node->is_boolean();
+    else if constexpr (std::is_integral_v<T>) correct_type = node->is_integer();
+    else correct_type = node->is_string();
+    if (!parsed || !correct_type) result.errors.push_back({field, std::string(key) + " has the wrong value type"});
+    else value = *parsed;
+  };
+  std::string resolution = Resolution(candidate.render_resolution);
+  get(video, "render_resolution", resolution, Field::RenderResolution);
+  if (resolution == "auto") candidate.render_resolution = RenderResolution::Automatic;
+  else if (resolution == "720p") candidate.render_resolution = RenderResolution::Native720;
+  else if (resolution == "1080p") candidate.render_resolution = RenderResolution::Native1080;
+  else if (resolution == "1440p") candidate.render_resolution = RenderResolution::Native1440;
+  else result.errors.push_back({Field::RenderResolution, "render_resolution must be auto, 720p, 1080p or 1440p"});
+  get(video, "output_width", candidate.output_width, Field::OutputSize);
+  get(video, "output_height", candidate.output_height, Field::OutputSize);
+  get(video, "fullscreen", candidate.fullscreen, Field::Fullscreen);
+  std::string aa = candidate.antialiasing == Antialiasing::Smaa ? "smaa" : candidate.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off";
+  get(video, "antialiasing", aa, Field::Antialiasing);
+  if (aa == "off") candidate.antialiasing = Antialiasing::Off;
+  else if (aa == "fxaa") candidate.antialiasing = Antialiasing::Fxaa;
+  else if (aa == "smaa") candidate.antialiasing = Antialiasing::Smaa;
+  else result.errors.push_back({Field::Antialiasing, "antialiasing must be off, fxaa or smaa"});
+  int rate = Rate(candidate.frame_rate_mode);
+  get(video, "frame_rate_mode", rate, Field::FrameRateMode);
+  if (rate == 30) candidate.frame_rate_mode = FrameRateMode::Fps30;
+  else if (rate == 60) candidate.frame_rate_mode = FrameRateMode::Fps60;
+  else if (rate == 120) candidate.frame_rate_mode = FrameRateMode::Fps120;
+  else if (rate == 240) candidate.frame_rate_mode = FrameRateMode::Uncapped240;
+  else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 30, 60, 120 or 240"});
+  get(video, "vsync", candidate.vsync, Field::Vsync);
+  get(video, "metal_hud", candidate.metal_hud, Field::MetalHud);
+  std::string path = candidate.game_data_root.string();
+  get(game, "game_data_root", path, Field::GameDataRoot);
+  candidate.game_data_root = path;
+  const auto validated = Validate(candidate);
+  result.errors.insert(result.errors.end(), validated.errors.begin(), validated.errors.end());
+  for (const auto& [key, value] : root) {
+    if (key != "schema_version" && key != "video" && key != "game")
+      result.warnings.push_back("Ignoring unknown section/key: " + std::string(key.str()));
+  }
+  const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
+      "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud"};
+  if (video) for (const auto& [key, value] : *video)
+    if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
+      result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
+  if (game) for (const auto& [key, value] : *game)
+    if (key != "game_data_root") result.warnings.push_back("Ignoring unknown game key: " + std::string(key.str()));
+  if (result.ok()) output = std::move(candidate);
+  return result;
+}
+}  // namespace
+
+const std::array<Definition, 8>& Definitions() { return kDefinitions; }
+
+Result Validate(const Values& v) {
+  Result r;
+  auto invalid = [&](Field f, const char* message) { r.errors.push_back({f, message}); };
+  if (v.render_resolution != RenderResolution::Automatic && v.render_resolution != RenderResolution::Native720 && v.render_resolution != RenderResolution::Native1080 &&
+      v.render_resolution != RenderResolution::Native1440) invalid(Field::RenderResolution, "unsupported render resolution");
+  if (v.output_width < 320 || v.output_height < 180 || v.output_width > 8192 || v.output_height > 8192)
+    invalid(Field::OutputSize, "output dimensions outside supported bounds");
+  if (v.antialiasing != Antialiasing::Off && v.antialiasing != Antialiasing::Fxaa && v.antialiasing != Antialiasing::Smaa)
+    invalid(Field::Antialiasing, "unsupported antialiasing mode");
+  if (v.frame_rate_mode != FrameRateMode::Fps30 && v.frame_rate_mode != FrameRateMode::Fps60 &&
+      v.frame_rate_mode != FrameRateMode::Fps120 && v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
+  if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
+      v.game_data_root.string().find('\0') != std::string::npos)
+    invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
+  return r;
+}
+
+Store::Store(std::filesystem::path file, Values baseline, Session session, LiveVsync live_vsync)
+    : file_(std::move(file)), baseline_(baseline), saved_(baseline), desired_(std::move(baseline)),
+      session_(std::move(session)), live_vsync_(std::move(live_vsync)) {
+  if (file_.empty() || !Validate(baseline_).ok() || (session_.effective && !Validate(*session_.effective).ok()))
+    throw std::invalid_argument("invalid settings baseline, effective state or configuration path");
+}
+
+Snapshot Store::Read() const {
+  Snapshot snapshot{saved_, desired_, session_.effective, session_.locked, {}, desired_ != saved_};
+  if (session_.effective) for (const auto& definition : kDefinitions)
+    if (!Locked(session_, definition.field) && !Equal(definition.field, desired_, *session_.effective))
+      snapshot.pending_restart.push_back(definition.field);
+  return snapshot;
+}
+
+Result Store::Load() {
+  try {
+    if (!std::filesystem::exists(std::filesystem::symlink_status(file_))) {
+      disk_revision_.reset();
+      Result missing; missing.missing = true; return missing;
+    }
+    Values loaded;
+    const auto text = ReadFile(file_);
+    auto result = Parse(text, baseline_, loaded);
+    if (result.ok()) {
+      saved_ = desired_ = std::move(loaded);
+      disk_revision_ = text;
+    }
+    return result;
+  } catch (const std::exception& e) { return Error(e.what()); }
+}
+
+Result Store::Apply(const Values& requested) {
+  auto result = Validate(requested);
+  for (const auto& definition : kDefinitions)
+    if (Locked(session_, definition.field) && !Equal(definition.field, requested, desired_))
+      result.errors.push_back({definition.field, "setting is locked by an explicit launch override"});
+  if (!result.ok()) return result;
+  if (session_.effective && live_vsync_ && !Locked(session_, Field::Vsync) &&
+      requested.vsync != session_.effective->vsync) {
+    std::string error;
+    try {
+      if (!live_vsync_(requested.vsync, error))
+        return {{{Field::Vsync, error.empty() ? "runtime rejected VSync; preferences unchanged" : error}}, {}, false};
+    } catch (const std::exception& e) {
+      return {{{Field::Vsync, e.what()}}, {}, false};
+    }
+    session_.effective->vsync = requested.vsync;
+  }
+  desired_ = requested;
+  return result;
+}
+
+Result Store::Save() {
+  try {
+    SaveLock writer(file_);
+    if (std::filesystem::exists(std::filesystem::symlink_status(file_))) {
+      const auto previous = ReadFile(file_);
+      Values ignored;
+      if (!Parse(previous, baseline_, ignored).ok())
+        return Error("existing configuration is invalid or newer; refusing to overwrite it");
+      if (!disk_revision_ || *disk_revision_ != previous)
+        return Error("configuration changed externally; reload before saving");
+      AtomicWrite(file_.string() + ".bak", previous);
+    } else if (disk_revision_) return Error("configuration was removed externally; reload before saving");
+    const auto text = Serialize(desired_);
+    AtomicWrite(file_, text);
+    disk_revision_ = text;
+    saved_ = desired_;
+    return {};
+  } catch (const std::exception& e) { return Error(e.what()); }
+}
+
+LaunchPlan Store::BuildLaunchPlan() const {
+  LaunchPlan plan;
+  auto add = [&](Field field, std::string name, std::string value) {
+    if (!Locked(session_, field)) plan.cvars.push_back({std::move(name), std::move(value)});
+  };
+  const auto& v = desired_;
+  const char* scale = v.render_resolution == RenderResolution::Automatic ? "0" : v.render_resolution == RenderResolution::Native720 ? "1" :
+      v.render_resolution == RenderResolution::Native1080 ? "1.5" : "2";
+  add(Field::RenderResolution, "native_x_renderer_resolution_scale", scale);
+  add(Field::OutputSize, "window_width", std::to_string(v.output_width));
+  add(Field::OutputSize, "window_height", std::to_string(v.output_height));
+  add(Field::Fullscreen, "fullscreen", v.fullscreen ? "true" : "false");
+  add(Field::Antialiasing, "native_x_renderer_antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
+  add(Field::FrameRateMode, "video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
+  add(Field::Vsync, "native_x_renderer_present_mode", v.vsync ? "vsync" : "mailbox");
+  if (!v.game_data_root.empty()) add(Field::GameDataRoot, "game_data_root", v.game_data_root.string());
+  if (!Locked(session_, Field::MetalHud)) plan.metal_hud = v.metal_hud;
+  return plan;
+}
+}  // namespace cosmic::settings
