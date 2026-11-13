@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "native_x_renderer_ben10.h"
+#include "game_data_paths.h"
 
 REXCVAR_DEFINE_BOOL(test_draw_observer, false, "Diagnostic",
                     "Test draw observer seam on startup");
@@ -151,28 +152,10 @@ class CosmicDestructApp : public rex::ReXApp {
       paths.user_data_root = exe / "userdata";
     }
     if (paths.game_data_root.empty()) {
-      for (const auto& candidate : GameDataCandidates()) {
-        if (std::filesystem::is_regular_file(candidate / "default.xex")) {
-          paths.game_data_root = candidate;
-          break;
-        }
-      }
+      const char* home = std::getenv("HOME");
+      paths.game_data_root = cosmic::ResolveGameDataRoot(
+          paths.game_data_root, rex::filesystem::GetExecutableFolder(), home ? home : "");
     }
   }
 
- private:
-  static std::vector<std::filesystem::path> GameDataCandidates() {
-    std::vector<std::filesystem::path> out;
-    const auto exe = rex::filesystem::GetExecutableFolder();
-    out.push_back(exe / "game");
-    // Bare binary: <root>/out/<preset>/, so the repo's game/ is two levels up.
-    out.push_back(exe / ".." / ".." / "game");
-    out.push_back(exe / ".." / ".." / ".." / "game");
-    const char* home = std::getenv("HOME");
-    if (home != nullptr) {
-      out.emplace_back(std::filesystem::path(home) / "Library" / "Application Support" /
-                       "cosmicR" / "game");
-    }
-    return out;
-  }
 };
