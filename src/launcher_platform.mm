@@ -1,0 +1,157 @@
+#include "launcher_platform.h"
+#import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <mach-o/dyld.h>
+
+namespace cosmic::launcher {
+static bool g_initial_process_hud = [] {
+  const char* env = std::getenv("MTL_HUD_ENABLED");
+  return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
+}();
+
+bool InitialProcessMetalHud() {
+  return g_initial_process_hud;
+}
+
+bool ConfigureMetalHudLayer(void* opaque_layer, bool enabled, bool primary) {
+  if (![NSThread isMainThread]) return false;
+  CAMetalLayer* layer = (__bridge CAMetalLayer*)opaque_layer;
+  if (![layer isKindOfClass:[CAMetalLayer class]]) return false;
+  if (@available(macOS 13.0, *)) {
+    if (enabled) {
+      layer.developerHUDProperties = @{
+        @"mode": @"default",
+        @"logging": @"default"
+      };
+    } else {
+      layer.developerHUDProperties = @{
+        @"mode": @"disabled"
+      };
+    }
+    return true;
+  }
+  return false;
+}
+namespace {
+void CollectLayers(CALayer* layer, NSMutableArray<CAMetalLayer*>* layers) {
+  if ([layer isKindOfClass:[CAMetalLayer class]] && ![layers containsObject:layer]) [layers addObject:(CAMetalLayer*)layer];
+  for (CALayer* child in layer.sublayers) CollectLayers(child, layers);
+}
+void CollectViews(NSView* view, NSMutableArray<CAMetalLayer*>* layers) {
+  CollectLayers(view.layer, layers);
+  for (NSView* child in view.subviews) CollectViews(child, layers);
+}
+}
+bool SetMetalHudVisible(void* native_view, bool enabled) {
+  if (!native_view || ![NSThread isMainThread]) return false;
+  @autoreleasepool {
+    NSView* view = (__bridge NSView*)native_view;
+    NSMutableArray<CAMetalLayer*>* layers = [NSMutableArray array];
+    CollectViews(view, layers);
+    if (!layers.count) return false;
+    // NativeX uses the content view's own layer; before handoff, the SDK uses
+    // its first Metal child. Hide inactive layers so they do not duplicate HUDs.
+    CAMetalLayer* primary = [view.layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer*)view.layer : layers.firstObject;
+    for (CAMetalLayer* layer in layers)
+      if (!ConfigureMetalHudLayer((__bridge void*)layer, enabled && layer == primary, layer == primary)) return false;
+    return true;
+  }
+}
+std::optional<std::filesystem::path> ChooseGameFolder() {
+  @autoreleasepool {
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    [panel setTitle:@"Choose your Cosmic Destruction game folder"];
+    [panel setCanChooseDirectories:YES];
+    [panel setCanChooseFiles:NO];
+    [panel setAllowsMultipleSelection:NO];
+    [panel setCanCreateDirectories:NO];
+    if ([panel runModal] != NSModalResponseOK) return {};
+    const char* path = [[[panel URLs] firstObject] fileSystemRepresentation];
+    return path ? std::optional<std::filesystem::path>(path) : std::nullopt;
+  }
+}
+
+void SaveMetalHudPreference(bool enable) {
+  const char* home = std::getenv("HOME");
+  if (!home) return;
+  auto config_path = std::filesystem::path(home) / "Library/Application Support/cosmicR/config.toml";
+  try {
+    std::string content;
+    if (std::filesystem::exists(config_path)) {
+      std::ifstream in(config_path);
+      std::stringstream ss;
+      ss << in.rdbuf();
+      content = ss.str();
+    }
+    size_t pos = content.find("metal_hud");
+    if (pos != std::string::npos) {
+      size_t end = content.find('\n', pos);
+      content.replace(pos, end - pos, std::string("metal_hud = ") + (enable ? "true" : "false"));
+    } else {
+      size_t vid = content.find("[video]");
+      if (vid != std::string::npos) {
+        content.insert(vid + 7, std::string("\nmetal_hud = ") + (enable ? "true" : "false"));
+      } else {
+        content += std::string("\n[video]\nmetal_hud = ") + (enable ? "true" : "false") + "\n";
+      }
+    }
+    std::ofstream out(config_path);
+    out << content;
+  } catch (...) {}
+}
+
+void RestartApplication() {
+  RelaunchWithMetalHud(false, false);
+}
+
+void RelaunchWithMetalHud(bool enable_metal_hud, bool skip_launcher) {
+  @autoreleasepool {
+    NSString* exePath = [[NSBundle mainBundle] executablePath];
+    if (!exePath) {
+      char path[1024];
+      uint32_t size = sizeof(path);
+      if (_NSGetExecutablePath(path, &size) == 0) {
+        exePath = [NSString stringWithUTF8String:path];
+      }
+    }
+    if (!exePath) return;
+
+    if (enable_metal_hud) {
+      setenv("MTL_HUD_ENABLED", "1", 1);
+    } else {
+      setenv("MTL_HUD_ENABLED", "0", 1);
+    }
+    setenv("COSMICR_HUD_CONTROL", "active", 1);
+
+    NSMutableArray* args = [NSMutableArray arrayWithObject:exePath];
+    NSArray* currentArgs = [[NSProcessInfo processInfo] arguments];
+    for (NSUInteger i = 1; i < [currentArgs count]; ++i) {
+      NSString* arg = [currentArgs objectAtIndex:i];
+      if (![arg hasPrefix:@"--cosmic_launcher="] && ![arg hasPrefix:@"--native_x_renderer="]) {
+        [args addObject:arg];
+      }
+    }
+    if (skip_launcher) {
+      [args addObject:@"--cosmic_launcher=false"];
+    }
+
+    std::vector<char*> c_argv;
+    for (NSString* str in args) {
+      c_argv.push_back(const_cast<char*>([str UTF8String]));
+    }
+    c_argv.push_back(nullptr);
+
+    execv([exePath fileSystemRepresentation], c_argv.data());
+
+    // Fallback if execv fails:
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:exePath];
+    task.arguments = [args subarrayWithRange:NSMakeRange(1, [args count] - 1)];
+    [task launch];
+    exit(0);
+  }
+}
+}  // namespace cosmic::launcher

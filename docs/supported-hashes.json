@@ -5,6 +5,10 @@
     "platform": "Xbox 360",
     "notes": "Only the entrypoint XEX is hashed. Recompiled PPC addresses are tied to this exact binary, so a different rip, region, or repack will not run correctly."
   },
+  "required_dirs": [
+    "fmv", "global", "l_chin", "l_cred", "l_mili", "l_pari", "l_romd",
+    "l_romn", "l_rush", "l_titl", "l_tokd", "l_tokn", "$SystemUpdate"
+  ],
   "supported": [
     {
       "id": "x360-retail",

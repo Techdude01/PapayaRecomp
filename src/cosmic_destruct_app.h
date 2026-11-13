@@ -13,10 +13,13 @@
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "native_x_renderer_ben10.h"
+#include "launcher_host.h"
 #include "game_data_paths.h"
+#include "settings_launch_overrides.h"
 
 REXCVAR_DEFINE_BOOL(test_draw_observer, false, "Diagnostic",
                     "Test draw observer seam on startup");
@@ -25,6 +28,9 @@ REXCVAR_DEFINE_BOOL(test_native_handoff_failure, false, "Diagnostic",
 REXCVAR_DEFINE_BOOL(test_ben10_d3d_hooks, false, "Diagnostic",
                     "Enable Ben 10 D3D entry point hooks and telemetry validation");
 REXCVAR_DECLARE(bool, native_x_renderer);
+REXCVAR_DECLARE(bool, cosmic_launcher);
+REXCVAR_DEFINE_STRING(cosmic_initial_game_data_root, "", "cosmicR",
+                     "Developer launcher folder hint; does not lock the user's Game Files selector");
 
 class CosmicDestructApp : public rex::ReXApp {
  public:
@@ -34,6 +40,74 @@ class CosmicDestructApp : public rex::ReXApp {
       rex::ui::WindowedAppContext& ctx) {
     return std::unique_ptr<CosmicDestructApp>(new CosmicDestructApp(ctx, "cosmic_destruct",
         PPCImageConfig));
+  }
+
+  bool SetupEnvironment() override {
+    if (!rex::ReXApp::SetupEnvironment()) return false;
+    if (REXCVAR_GET(cosmic_launcher)) {
+      setenv("COSMICR_HUD_CONTROL", "launcher", 1);
+      launcher_ = std::make_unique<cosmic::launcher::Host>();
+      std::string error;
+      if (!launcher_->Configure(rex::filesystem::GetExecutableFolder(), error)) {
+        REXLOG_ERROR("[cosmic_launcher] {}", error);
+        return false;
+      }
+    } else {
+      const char* home = std::getenv("HOME");
+      if (home) {
+        auto config_path = std::filesystem::path(home) / "Library/Application Support/cosmicR/config.toml";
+        if (std::filesystem::exists(config_path)) {
+          try {
+            std::ifstream in(config_path);
+            std::string line;
+            while (std::getline(in, line)) {
+              if (line.find("metal_hud") != std::string::npos) {
+                if (line.find("true") != std::string::npos || line.find("1") != std::string::npos) {
+                  setenv("MTL_HUD_ENABLED", "1", 1);
+                } else if (line.find("false") != std::string::npos || line.find("0") != std::string::npos) {
+                  setenv("MTL_HUD_ENABLED", "0", 1);
+                }
+              } else if (line.find("frame_rate_mode") != std::string::npos) {
+                if (line.find("240") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "240.0");
+                } else if (line.find("120") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "120.0");
+                } else if (line.find("60") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "60.0");
+                } else if (line.find("30") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "30.0");
+                }
+              } else if (line.find("render_resolution") != std::string::npos) {
+                if (line.find("1440p") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "2");
+                } else if (line.find("1080p") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "1.5");
+                } else if (line.find("720p") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "1");
+                }
+              }
+            }
+          } catch (...) {}
+        }
+      }
+    }
+    return true;
+  }
+
+  void OnConfigureFonts(ImFontAtlas* atlas) override {
+    if (launcher_) launcher_->ConfigureFonts(atlas);
+  }
+
+  void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    if (launcher_) launcher_->CreateDialog(drawer, [this] { window()->RequestClose(); });
+  }
+
+  std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
+      std::function<void(rex::PathConfig)> resume) override {
+    if (!launcher_) return defaults;
+    return launcher_->Finalize(defaults, std::move(resume), window(), [this](std::function<void()> action) {
+      app_context().CallInUIThreadDeferred(std::move(action));
+    });
   }
 
   void OnPostSetup() override {
@@ -120,12 +194,14 @@ class CosmicDestructApp : public rex::ReXApp {
   }
 
   void OnShutdown() override {
+    if (launcher_) launcher_->Cancel();
     if (REXCVAR_GET(test_ben10_d3d_hooks) || cosmic_destruct::AreBen10HooksActive()) {
       cosmic_destruct::PrintBen10HookTelemetry();
     }
   }
 
   bool OnWindowCloseRequested() override {
+    if (launcher_) launcher_->Cancel();
     if (REXCVAR_GET(test_ben10_d3d_hooks) || cosmic_destruct::AreBen10HooksActive()) {
       cosmic_destruct::PrintBen10HookTelemetry();
     }
@@ -152,10 +228,14 @@ class CosmicDestructApp : public rex::ReXApp {
       paths.user_data_root = exe / "userdata";
     }
     if (paths.game_data_root.empty()) {
+      if (REXCVAR_GET(cosmic_launcher) && !REXCVAR_GET(cosmic_initial_game_data_root).empty())
+        paths.game_data_root = REXCVAR_GET(cosmic_initial_game_data_root);
       const char* home = std::getenv("HOME");
       paths.game_data_root = cosmic::ResolveGameDataRoot(
           paths.game_data_root, rex::filesystem::GetExecutableFolder(), home ? home : "");
     }
   }
 
+ private:
+  std::unique_ptr<cosmic::launcher::Host> launcher_;
 };

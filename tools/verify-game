@@ -26,22 +26,6 @@ import os
 import sys
 from pathlib import Path
 
-REQUIRED_DIRS = (
-    "fmv",
-    "global",
-    "l_chin",
-    "l_cred",
-    "l_mili",
-    "l_pari",
-    "l_romd",
-    "l_romn",
-    "l_rush",
-    "l_titl",
-    "l_tokd",
-    "l_tokn",
-    "$SystemUpdate",
-)
-
 HASHES_PATH = Path(__file__).resolve().parent.parent / "docs" / "supported-hashes.json"
 
 
@@ -123,8 +107,12 @@ def check_disc_id(game_dir: Path, supported: dict) -> str | None:
 
 
 def check_folders(game_dir: Path) -> list[str]:
+    try:
+        required_dirs = json.loads(HASHES_PATH.read_text())["required_dirs"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise Failure(4, f"cannot read required folders from {HASHES_PATH}: {exc}")
     missing = []
-    for name in REQUIRED_DIRS:
+    for name in required_dirs:
         sub = game_dir / name
         if not sub.is_dir() or not any(sub.iterdir()):
             missing.append(name)
@@ -134,7 +122,7 @@ def check_folders(game_dir: Path) -> list[str]:
             "incomplete game folder, missing: " + ", ".join(missing),
             "Copy the entire disc contents, not just default.xex.",
         )
-    return list(REQUIRED_DIRS)
+    return list(required_dirs)
 
 
 def default_user_data() -> Path:
