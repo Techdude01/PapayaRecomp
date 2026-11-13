@@ -45,6 +45,10 @@ set(COSMICDESTRUCT_SOURCES
 )
 
 add_subdirectory("${NATIVEX_ROOT}/NativeXRenderer" "${CMAKE_BINARY_DIR}/native_x_renderer" EXCLUDE_FROM_ALL)
+if(APPLE)
+    target_sources(Diligent-GraphicsEngineVk-static PRIVATE
+        "${NATIVEX_ROOT}/DiligentCore/Graphics/GraphicsEngineVulkan/src/AsyncSubmissionApple.mm")
+endif()
 
 if(WIN32)
     add_executable(cosmic_destruct WIN32 ${COSMICDESTRUCT_SOURCES})
@@ -112,6 +116,36 @@ if(APPLE)
 endif()
 
 # Focused host-only test: the actual game profile feeds the actual surface decoder.
+add_executable(native_menu_text_test EXCLUDE_FROM_ALL tools/native-menu-text-test.cpp
+    "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
+target_include_directories(native_menu_text_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+target_compile_features(native_menu_text_test PRIVATE cxx_std_17)
+
+add_executable(pink_pixels EXCLUDE_FROM_ALL tools/pink-pixels.cpp)
+target_compile_features(pink_pixels PRIVATE cxx_std_17)
+
+add_executable(native_draw_cache_test EXCLUDE_FROM_ALL tools/native-draw-cache-test.cpp)
+add_executable(native_aa_scratch_test EXCLUDE_FROM_ALL tools/native-aa-scratch-test.cpp)
+target_include_directories(native_aa_scratch_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+target_compile_features(native_aa_scratch_test PRIVATE cxx_std_20)
+add_executable(native_vertex_request_test EXCLUDE_FROM_ALL tools/native-vertex-request-test.cpp)
+target_include_directories(native_vertex_request_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+target_compile_features(native_vertex_request_test PRIVATE cxx_std_17)
+add_executable(native_dynamic_state_test EXCLUDE_FROM_ALL tools/native-dynamic-state-test.cpp)
+target_include_directories(native_dynamic_state_test PRIVATE
+    $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,INCLUDE_DIRECTORIES>)
+target_compile_definitions(native_dynamic_state_test PRIVATE
+    $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,COMPILE_DEFINITIONS>)
+target_link_libraries(native_dynamic_state_test PRIVATE native_x_renderer rex::runtime)
+if(APPLE)
+    target_link_options(native_dynamic_state_test PRIVATE -Wl,-dead_strip)
+endif()
+target_include_directories(native_draw_cache_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+target_link_libraries(native_draw_cache_test PRIVATE native_x_renderer rex::runtime)
+if(APPLE)
+    target_link_options(native_draw_cache_test PRIVATE -Wl,-dead_strip)
+endif()
+
 add_executable(ben10_surface_profile_test
     "${CMAKE_CURRENT_LIST_DIR}/tools/ben10-surface-profile-test.cpp"
     src/native_x_renderer_ben10.cpp)
