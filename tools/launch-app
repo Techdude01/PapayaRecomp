@@ -141,7 +141,7 @@ ARGS=(
   --native_x_renderer_compare_unwatched=false
   --native_x_renderer_specialize_texture_constants=true
   --native_x_renderer_retain_unused_color=true
-  --native_x_renderer_early_z_with_alpha=true
+  --native_x_renderer_early_z_with_alpha=false
   --show_fps=false
   --native_x_renderer_freeze_log=true
   --audio_mute="${MUTE_AUDIO:-$([[ "$VISIBLE" == "1" ]] && echo 0 || echo 1)}"
@@ -156,7 +156,7 @@ fi
 # BASELINE=1: the timing a change is judged on -- attribution off (it costs frames), only the
 # interval window on, and the trees fix explicitly retained.
 if [[ "$BASELINE" == "1" ]]; then
-  ARGS+=( --native_x_renderer_early_z_with_alpha=true )
+  ARGS+=( --native_x_renderer_early_z_with_alpha=false )
   if [[ "${START_LAUNCHER:-0}" != "1" ]]; then ARGS+=( --video_mode_refresh_rate="$REFRESH" ); fi
 else
   ARGS+=(

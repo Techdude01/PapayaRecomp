@@ -45,7 +45,19 @@ This is a new, independent static recompilation of Ben 10: Ultimate Alien — Co
 - The agent is expected to identify and flag gross or basic failures directly (e.g., solid pink screen compositor fills, completely uninitialized or cleared presentation buffers, massive channel/byte corruption across the frame). Do not dismiss automated checks when identifying these gross breaks.
 - For fine fidelity, diagnose rendering mechanisms with measurements (fragment samples/derivatives, geometry, coverage, surviving destination writes, ROI error metrics) and present captures to the user for visual verdict. Keep mechanism evidence separate from the user's visual acceptance.
 
-## Debugging helpers (out/cosmic-compat-probe/tools/)
+## Running and debugging
+
+### Runtime runner entry point
+
+For routine play, replay, profiling and benchmark work, use `tools/run-game` and
+`docs/RUNNING.md`. Start with `tools/run-game list` / `tools/run-game plan <profile>`.
+Named settings live in `tools/run-profiles.toml`; each run keeps its own artifacts under
+`out/runs/`. Do not assemble ad-hoc `EXTRA_ARGS` / launcher environment recipes or use
+historical shared `out/nxr-diag` captures as the current run. Managed hidden runs own their
+timer, replay marker, PID, log archival and summary; do not launch `watch-replay` alongside them.
+Visible play/replay remains unlimited. Dated reproduction commands are historical evidence.
+
+### Legacy debugging helpers (out/cosmic-compat-probe/tools/)
 
 Thin wrappers over existing artifacts. No new framework; no manual C++ compile
 commands (wire anything compiled through CMake so include paths come from the
@@ -107,6 +119,18 @@ Do not claim PPC execution, initialization, first frame, title screen, menu, or 
 - Mesa pin and licensing/provenance are recorded in `docs/dependencies.md`; preserve that record when changing dependencies.
 - For 1440p optimization work, take the requested single hidden Candidate 3 Metal System Trace and attribute encoder GPU time, MSAA sample counts, shader depth writes/discard, and transfer count/cost before selecting a target.
 - Optimization benchmarks use one matched A/B with cooldown at **120 Hz only** (user decision 2026-11-04: 90 Hz masks gains by capping). Accept a change only for a gain of at least 1 ms with a matched workload (user decision 2026-11-02: was 3 ms; 3 ms was too coarse for NativeX pass work). Flag gains of at least 0.5 ms for later user review. Traced-run timings are diagnostic, not clean A/B evidence.
+- **Saved control reuse — user decision 2026-11-11:** run only candidate B and compare with `out/runs/20261111T234445Z-amazon-spin-control-15ae14` until the baseline actually changes. Do not rerun A for each candidate. Record the intended candidate source/build delta, preserve driver/config/replay/workload checks, and label this a saved-baseline comparison rather than a same-build pair. Rebase the saved control only after an actual baseline change.
+
+Current accepted performance baseline (user decision 2026-11-12): AA scratch
+reuse and vertex request batching are enabled together; descriptor-bind
+filtering stays off. The user explicitly accepted this combination despite
+the 0.368 ms mean gain (observed p99 improvement 1.929 ms in one fresh pair).
+For the current optimization series use a 180 FPS guest cap, superseding the
+older 120-only instruction above. Reuse the accepted saved B
+`out/runs/20261113T032200Z-amazon-next-aa-vertex-combo-180-f4a90a` until another
+actual baseline change. This supersedes the November 11 saved control for
+the current configuration. Record intended default/config/build changes in
+saved-baseline comparisons. Details: `docs/aa-vertex-combo-20261112.md`.
 
 ## Face diagnostic resolution
 
