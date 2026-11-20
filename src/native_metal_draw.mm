@@ -1659,7 +1659,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      active_submission->encoder_state.Reset();
    }
  }
- const bool can_dedup = active_submission && (active_submission->render_encoder == enc);
+ const bool can_dedup = false;
  if (can_dedup) {
    if (active_submission->encoder_state.pipeline != pipeline) {
      [enc setRenderPipelineState:pipeline];
@@ -2328,7 +2328,7 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const r
     }
   }
   if(active_submission) active_submission->stencil_written = true;
-  const bool can_dedup = active_submission && (active_submission->render_encoder == enc);
+  const bool can_dedup = false;
   if (can_dedup) {
     if (active_submission->encoder_state.pipeline != pipeline) {
       [enc setRenderPipelineState:pipeline];
