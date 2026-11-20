@@ -156,3 +156,13 @@ measure different stages; retain logs and do not treat the counters as identical
 - FSR 3.1 temporal upscaling **is the primary performance path** (2026-11-05 user decision: "remove fsr restriction... 1080p FSR 3.1... much better than FSR1"). FSR1 spatial is deprioritized as lower quality. 1080p render base (1280×720 guest → 1920×1080 host) upscaled to 1440p output (2560×1440) is the benchmark target; frame cost must still be measured at 1440p output.
 - The 10.1 ms native-1440p baseline remains the comparison point. Benchmarks per Driver and performance policy: one matched A/B with cooldown at 120 Hz, accept ≥1 ms gain.
 - Visual quality of the upscaled result is judged by the user; automated checks cover only gross failures (same rule as before).
+
+## Native Metal Backend Architecture Policy — user decision 2026-11-14
+
+- **Native Metal target is real-time performance (30–60 FPS):** The native Metal backend is no longer restricted to a slow, fail-closed synchronous verification harness.
+- **Architectural rewrites authorized for Metal:**
+  - **No per-command stalls:** Eliminate `[command commit]; [command waitUntilCompleted];` on every draw/clear/resolve. Batch commands into a per-frame `MTLCommandBuffer` or triple-buffered command stream.
+  - **GPU-driven Presentation:** Replace CPU software `ComposeFrontBuffer` scaling/letterboxing with a Metal GPU render pass straight into `CAMetalDrawable`.
+  - **GPU-resident Resolves & Textures:** Maintain resolved attachments and decoded guest textures directly in `MTLStorageModePrivate` textures on the GPU to avoid round-tripping through CPU RAM.
+  - **Strip hot-path readbacks & disk I/O:** Disable per-draw pixel diffing, `before`/`after` blits, and per-command JSON/evidence disk dumping in normal playback mode (`native_metal_fast_path=true`).
+- **Preserved invariants:** Do not fabricate non-existent rendering or patch guest logic. Retain error logging when genuinely unsupported shader/texture features occur.

@@ -1,4 +1,6 @@
 #include "VulkanUtilities/CommandBuffer.hpp"
+#include "pass_targets.h"
+#include <rex/cvar.h>
 #include <iostream>
 #include <stdexcept>
 
@@ -121,6 +123,17 @@ int main() {
 
     commands.ReportPassCensus();
 
+    // Redundant unbind elision verification:
+    native_x_renderer::pass_targets::Invalidate();
+    Check(!native_x_renderer::pass_targets::IsBound(nullptr), "null texture must not be bound");
+    native_x_renderer::pass_targets::TakeStats();
+    REXCVAR_SET(native_x_renderer_elide_redundant_unbinds, true);
+    native_x_renderer::pass_targets::Unbind(nullptr);
+    auto unbind_stats = native_x_renderer::pass_targets::TakeStats();
+    Check(unbind_stats.binds == 0, "unbind when already unbound must be elided");
+    REXCVAR_SET(native_x_renderer_elide_redundant_unbinds, false);
+
     std::cout << "Dynamic viewport/scissor recording, changes, resets and bypass passed.\n";
     std::cout << "Pass census begin, draw count, resume tracking, and inactive no-op passed.\n";
+    std::cout << "Redundant pass_targets unbind elision passed.\n";
 }
