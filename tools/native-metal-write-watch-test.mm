@@ -1,0 +1,140 @@
+#include "native_metal_guest.h"
+#include "native_metal_draw.h"
+#include "commands.h"
+#include <rex/graphics/pipeline/texture/util.h>
+#include <rex/memory.h>
+#include <rex/logging.h>
+#import <Metal/Metal.h>
+#include <stdexcept>
+#include <iostream>
+static void Check(bool b,const std::string& s){if(!b)throw std::runtime_error(s);}
+int main(int argc,char** argv)try{@autoreleasepool{
+  Check(argc==2,"usage: native_metal_write_watch_test <new output>");rex::InitLogging();
+  rex::memory::Memory memory;Check(memory.Initialize(),"SDK memory initialization");
+  auto heap=memory.LookupHeap(0xA0100000u);
+  Check(heap&&heap->AllocFixed(0xA0100000u,131072,65536,
+    rex::memory::kMemoryAllocationReserve|rex::memory::kMemoryAllocationCommit,
+    rex::memory::kMemoryProtectRead|rex::memory::kMemoryProtectWrite),"physical allocation");
+  auto d=MTLCreateSystemDefaultDevice();auto q=[d newCommandQueue];std::string error;
+  cosmic::metal::GuestExecutor e;Check(e.Initialize((__bridge void*)d,(__bridge void*)q,argv[1],error),error);
+  e.SetFastPath(true);e.SetDeferColorResolve(true);e.SetGuestMemory(memory.physical_membase());
+  e.SetGuestDirectWriter([](uint32_t,uint32_t){return true;});
+  unsigned notifications=0;
+  std::pair<cosmic::metal::GuestExecutor*,unsigned*> context{&e,&notifications};
+  auto handle=memory.RegisterPhysicalMemoryInvalidationCallback(
+    [](void* p,uint32_t a,uint32_t n,bool)->std::pair<uint32_t,uint32_t>{
+      auto c=static_cast<decltype(context)*>(p);++*c->second;c->first->NotifyCpuWrite(a,n);return {a,n};
+    },&context);
+  e.SetCpuWriteWatch([&](uint32_t a,uint32_t n){memory.EnablePhysicalMemoryAccessCallbacks(a,n,true,false);});
+  native_x_renderer::Command clear;clear.type=native_x_renderer::Command::Type::kClear;
+  clear.r[1]=0x30;clear.r[5]=0x42;clear.f1=0.5;clear.surfaces[4]={1,64,768,64,32,true};
+  Check(e.Execute(clear,error),error);
+  native_x_renderer::Command resolve;resolve.type=native_x_renderer::Command::Type::kResolve;
+  resolve.surfaces[0]=clear.surfaces[4];resolve.fetch[1]=22;resolve.has_dest_packet=true;
+  resolve.dest_base=0x100000;resolve.dest_info=0x302;resolve.dest_pitch=64|(32u<<16);
+  Check(e.Execute(resolve,error),error);Check(e.Synchronize(error),error);
+  Check(e.GetResolvedTexture(0x100000,22)->HasCompleteCoverage(64,32),"producer not reusable");
+  // An actual guest alias store, without manually calling InvalidateRange.
+  *memory.TranslateVirtual<volatile uint32_t*>(0xA0100000u)=0x12345678u;
+  native_x_renderer::Command nop;nop.type=native_x_renderer::Command::Type::kNone;
+  Check(e.Execute(nop,error),error);Check(notifications>0,"SDK write watch did not fire");
+  Check(e.GetResolvedTexture(0x100000,22)->dirty_by_cpu,"unnotified CPU alias store reused stale producer");
+
+  // Check 7: Tiled lower-row virtual alias mutation and producer invalidation
+  native_x_renderer::Command begin_tiling;
+  begin_tiling.type = native_x_renderer::Command::Type::kBeginTiling;
+  begin_tiling.count = 2; begin_tiling.width = 64; begin_tiling.height = 64;
+  Check(e.Execute(begin_tiling, error), error);
+
+  native_x_renderer::Command clear_tiled;
+  clear_tiled.type = native_x_renderer::Command::Type::kClear;
+  clear_tiled.r[1] = 0x30; clear_tiled.r[5] = 0x77; clear_tiled.f1 = 0.75f;
+  clear_tiled.surfaces[4] = {1, 64, 768, 64, 32, true}; // captured 64x32, active tiling 64x64
+  Check(e.Execute(clear_tiled, error), error);
+
+  native_x_renderer::Command resolve_tiled;
+  resolve_tiled.type = native_x_renderer::Command::Type::kResolve;
+  resolve_tiled.surfaces[0] = clear_tiled.surfaces[4];
+  resolve_tiled.fetch[1] = 22; resolve_tiled.has_dest_packet = true;
+  resolve_tiled.dest_base = 0x110000; resolve_tiled.dest_info = 0x302;
+  resolve_tiled.dest_pitch = 64 | (64u << 16);
+  Check(e.Execute(resolve_tiled, error), error);
+  Check(e.Synchronize(error), error);
+
+  auto r_tiled = e.GetResolvedTexture(0x110000, 22);
+  Check(r_tiled && r_tiled->HasCompleteCoverage(64, 64), "tiled resolve full coverage");
+
+  // Mutate a lower-row address (y = 48 > 32, x = 16) through the virtual alias
+  uint32_t lower_offset = rex::graphics::texture_util::GetTiledOffset2D(16, 48, 64, 2);
+  Check(lower_offset < 65536, "offset within heap");
+  unsigned prev_notifications = notifications;
+  *memory.TranslateVirtual<volatile uint32_t*>(0xA0110000u + lower_offset) = 0xDEADBEEFu;
+  Check(e.Execute(nop, error), error);
+  Check(notifications > prev_notifications, "SDK write watch did not fire on lower-row alias store");
+  Check(r_tiled->dirty_by_cpu, "lower-row CPU alias store did not mark producer dirty");
+
+  native_x_renderer::Command end_tiling;
+  end_tiling.type = native_x_renderer::Command::Type::kEndTiling;
+  Check(e.Execute(end_tiling, error), error);
+
+  memory.UnregisterPhysicalMemoryInvalidationCallback(handle);e.SetCpuWriteWatch({});
+
+  // N03: Comprehensive ownership interval registration tests
+  {
+    using namespace cosmic::metal;
+    ClearGuestMemoryOwnership();
+    Check(!HasGuestMemoryOwnership(0x1000, 0x1000), "unregistered ownership check");
+
+    // Zero size
+    RegisterGuestMemoryRange(0x1000, 0);
+    Check(HasGuestMemoryOwnership(0x1000, 0), "zero size ownership");
+    Check(!HasGuestMemoryOwnership(0x1000, 4), "zero size must not register extent");
+
+    // Base registration
+    RegisterGuestMemoryRange(0x10000, 0x4000); // [0x10000, 0x14000)
+    Check(HasGuestMemoryOwnership(0x10000, 0x4000), "exact range ownership");
+    Check(HasGuestMemoryOwnership(0x11000, 0x1000), "subrange ownership");
+
+    // Duplicate registration (fast path)
+    RegisterGuestMemoryRange(0x10000, 0x4000);
+    Check(HasGuestMemoryOwnership(0x10000, 0x4000), "duplicate range ownership");
+
+    // Nested registration (fast path)
+    RegisterGuestMemoryRange(0x11000, 0x2000);
+    Check(HasGuestMemoryOwnership(0x10000, 0x4000), "nested range ownership");
+
+    // Touching / adjacent registration
+    RegisterGuestMemoryRange(0x14000, 0x2000); // merges to [0x10000, 0x16000)
+    Check(HasGuestMemoryOwnership(0x10000, 0x6000), "touching range ownership");
+
+    // Disjoint insert
+    RegisterGuestMemoryRange(0x20000, 0x4000); // [0x20000, 0x24000)
+    RegisterGuestMemoryRange(0x30000, 0x4000); // [0x30000, 0x34000)
+    Check(HasGuestMemoryOwnership(0x20000, 0x4000), "disjoint range 1");
+    Check(HasGuestMemoryOwnership(0x30000, 0x4000), "disjoint range 2");
+    Check(!HasGuestMemoryOwnership(0x24000, 0x1000), "gap between disjoint ranges");
+
+    // Bridging several intervals
+    RegisterGuestMemoryRange(0x15000, 0x17000); // merges first two
+    Check(HasGuestMemoryOwnership(0x10000, 0x1c000), "partially bridged intervals");
+    RegisterGuestMemoryRange(0x2b000, 0x10000); // bridges into third -> [0x10000, 0x3b000)
+    Check(HasGuestMemoryOwnership(0x10000, 0x2b000), "fully bridged intervals");
+
+    // Unregister and re-register
+    UnregisterGuestMemoryRange(0x20000, 0x4000); // splits
+    Check(HasGuestMemoryOwnership(0x10000, 0x10000), "pre-split interval");
+    Check(!HasGuestMemoryOwnership(0x20000, 0x4000), "unregistered hole");
+    Check(HasGuestMemoryOwnership(0x24000, 0x17000), "post-split interval");
+    RegisterGuestMemoryRange(0x20000, 0x4000); // re-register hole, reconnects
+    Check(HasGuestMemoryOwnership(0x10000, 0x2b000), "reconnected interval");
+
+    // Upper physical boundary clipping at 512 MiB
+    uint32_t top = (512u << 20) - 0x1000;
+    RegisterGuestMemoryRange(top, 0x10000); // exceeds 512 MB
+    Check(HasGuestMemoryOwnership(top, 0x1000), "clipped upper boundary owned");
+    Check(!HasGuestMemoryOwnership(512u << 20, 0x1000), "beyond 512 MB not owned");
+    ClearGuestMemoryOwnership();
+  }
+
+  std::cout<<"Actual SDK physical write watch invalidates retained GPU depth through guest alias store\n";return 0;
+}}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

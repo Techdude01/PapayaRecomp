@@ -5,6 +5,7 @@
 
 cmake_minimum_required(VERSION 3.25)
 project(cosmic_destruct LANGUAGES CXX)
+option(COSMICR_MSC_SPIKE "Build offline shader fixture extraction (no game integration)" OFF)
 if(APPLE)
     enable_language(OBJCXX)
 endif()
@@ -45,6 +46,9 @@ set(COSMICDESTRUCT_SOURCES
 )
 
 add_subdirectory("${NATIVEX_ROOT}/NativeXRenderer" "${CMAKE_BINARY_DIR}/native_x_renderer" EXCLUDE_FROM_ALL)
+if(COSMICR_MSC_SPIKE)
+    include(cmake/msc-fixture.cmake)
+endif()
 if(APPLE)
     target_sources(Diligent-GraphicsEngineVk-static PRIVATE
         "${NATIVEX_ROOT}/DiligentCore/Graphics/GraphicsEngineVulkan/src/AsyncSubmissionApple.mm")
@@ -58,6 +62,197 @@ endif()
 
 rexglue_setup_target(cosmic_destruct GPU_PLUGINS xenos)
 target_link_libraries(cosmic_destruct PRIVATE native_x_renderer)
+
+if(APPLE)
+    include(cmake/metal-live.cmake)
+    target_sources(cosmic_metal_shader PRIVATE src/native_metal_depth_resolve.mm)
+    set_source_files_properties(src/native_metal_depth_resolve.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_PRECOMPILE_HEADERS ON)
+    add_library(cosmic_native_metal STATIC src/native_metal_backend.mm src/native_metal_guest.mm src/native_metal_color_ops.mm src/native_metal_present.cpp src/native_metal_classifier.mm)
+    target_include_directories(cosmic_native_metal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(cosmic_native_metal PRIVATE -fobjc-arc)
+    target_include_directories(cosmic_native_metal PRIVATE
+        "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(cosmic_native_metal PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(cosmic_native_metal PRIVATE cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface
+        "-framework Metal" "-framework AppKit" "-framework QuartzCore")
+    set_target_properties(cosmic_native_metal PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    target_link_libraries(cosmic_destruct PRIVATE cosmic_native_metal)
+    add_executable(native_metal_draw_test EXCLUDE_FROM_ALL tools/native-metal-draw-test.mm)
+    target_compile_options(native_metal_draw_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_draw_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_draw_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_draw_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_timing_test EXCLUDE_FROM_ALL tools/native-metal-timing-test.cpp)
+    target_include_directories(native_metal_timing_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(native_metal_timing_test PRIVATE cxx_std_23)
+    add_executable(native_metal_edram_test EXCLUDE_FROM_ALL tools/native-metal-edram-test.cpp)
+    target_include_directories(native_metal_edram_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(native_metal_edram_test PRIVATE cxx_std_23)
+    add_executable(native_metal_gpu_census_test EXCLUDE_FROM_ALL tools/native-metal-gpu-census-test.mm)
+    target_compile_options(native_metal_gpu_census_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_gpu_census_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_compile_definitions(native_metal_gpu_census_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_gpu_census_test PRIVATE cosmic_native_metal native_x_renderer
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_gpu_census_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_texture_replay_test EXCLUDE_FROM_ALL tools/native-metal-texture-replay-test.mm)
+    target_compile_options(native_metal_texture_replay_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_texture_replay_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_texture_replay_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_texture_replay_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_scene_coverage_test EXCLUDE_FROM_ALL tools/native-metal-scene-coverage-test.mm)
+    target_compile_options(native_metal_scene_coverage_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_scene_coverage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_scene_coverage_test PRIVATE cosmic_native_metal native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_scene_coverage_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_index_test EXCLUDE_FROM_ALL tools/native-metal-index-test.mm)
+    target_compile_options(native_metal_index_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_index_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_index_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_index_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_rgba8_guest_test EXCLUDE_FROM_ALL tools/native-metal-rgba8-guest-test.mm)
+    target_compile_options(native_metal_rgba8_guest_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_rgba8_guest_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_rgba8_guest_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_rgba8_guest_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_state_test EXCLUDE_FROM_ALL tools/native-metal-state-test.mm)
+    target_compile_options(native_metal_state_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_state_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_state_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_state_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_topology_binding_test EXCLUDE_FROM_ALL tools/native-metal-topology-binding-test.mm)
+    target_compile_options(native_metal_topology_binding_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_topology_binding_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_topology_binding_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_topology_binding_test PRIVATE cosmic_metal_shader cosmic_native_metal native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_topology_binding_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_query_test EXCLUDE_FROM_ALL tools/native-metal-query-test.mm)
+    target_compile_options(native_metal_query_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_query_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_query_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_query_test PRIVATE cosmic_metal_shader cosmic_native_metal native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_query_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_color_test EXCLUDE_FROM_ALL tools/native-metal-color-test.mm)
+    target_compile_options(native_metal_color_test PRIVATE -fobjc-arc)
+    target_link_libraries(native_metal_color_test PRIVATE cosmic_native_metal "-framework Metal")
+    set_target_properties(native_metal_color_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_color_vulkan_oracle EXCLUDE_FROM_ALL tools/native-color-vulkan-oracle.cpp)
+    add_executable(native_stencil_vulkan_oracle EXCLUDE_FROM_ALL tools/native-stencil-vulkan-oracle.cpp)
+    target_include_directories(native_stencil_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include" "${REXSDK_DIR}/thirdparty/glslang")
+    target_link_libraries(native_stencil_vulkan_oracle PRIVATE native_x_renderer xxHash::xxhash
+        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
+        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
+    add_executable(native_coverage_vulkan_oracle EXCLUDE_FROM_ALL tools/native-coverage-vulkan-oracle.cpp)
+    target_include_directories(native_coverage_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include" "${REXSDK_DIR}/thirdparty/glslang")
+    target_link_libraries(native_coverage_vulkan_oracle PRIVATE native_x_renderer xxHash::xxhash
+        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
+        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
+    add_executable(native_present_vulkan_oracle EXCLUDE_FROM_ALL tools/native-present-vulkan-oracle.cpp)
+    target_include_directories(native_present_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_link_libraries(native_present_vulkan_oracle PRIVATE native_x_renderer
+        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
+        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
+    target_include_directories(native_color_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_link_libraries(native_color_vulkan_oracle PRIVATE native_x_renderer
+        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
+        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
+    add_executable(native_depth_vulkan_oracle EXCLUDE_FROM_ALL tools/native-depth-vulkan-oracle.cpp)
+    target_include_directories(native_depth_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_link_libraries(native_depth_vulkan_oracle PRIVATE native_x_renderer
+        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
+        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
+    add_executable(native_metal_guest_test EXCLUDE_FROM_ALL tools/native-metal-guest-test.mm)
+    add_executable(native_metal_draw_replay_test EXCLUDE_FROM_ALL tools/native-metal-draw-replay-test.mm)
+    add_executable(native_metal_stencil_test EXCLUDE_FROM_ALL tools/native-metal-stencil-test.mm)
+    target_compile_options(native_metal_stencil_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_stencil_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_stencil_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_stencil_test PRIVATE cosmic_native_metal native_x_renderer
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_stencil_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    target_compile_options(native_metal_draw_replay_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_draw_replay_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_draw_replay_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_draw_replay_test PRIVATE cosmic_native_metal native_x_renderer
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_draw_replay_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_present_test EXCLUDE_FROM_ALL tools/native-metal-present-test.cpp)
+    target_include_directories(native_metal_present_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_compile_definitions(native_metal_present_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_present_test PRIVATE cosmic_native_metal native_x_renderer
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface)
+    target_include_directories(native_metal_guest_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_compile_options(native_metal_guest_test PRIVATE -fobjc-arc)
+    target_compile_definitions(native_metal_guest_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_guest_test PRIVATE cosmic_native_metal native_x_renderer
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_guest_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_backend_test EXCLUDE_FROM_ALL tools/native-metal-backend-test.mm)
+    target_compile_options(native_metal_backend_test PRIVATE -fobjc-arc)
+    target_link_libraries(native_metal_backend_test PRIVATE cosmic_native_metal "-framework AppKit")
+    set_target_properties(native_metal_backend_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_preflight_test EXCLUDE_FROM_ALL tools/native-metal-preflight-test.mm)
+    target_compile_options(native_metal_preflight_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_preflight_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_preflight_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_preflight_test PRIVATE cosmic_native_metal native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_preflight_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_multislot_classifier_test EXCLUDE_FROM_ALL tools/native-metal-multislot-classifier-test.mm)
+    target_compile_options(native_metal_multislot_classifier_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_multislot_classifier_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_multislot_classifier_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_multislot_classifier_test PRIVATE cosmic_native_metal native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_multislot_classifier_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_write_watch_test EXCLUDE_FROM_ALL tools/native-metal-write-watch-test.mm)
+    target_compile_options(native_metal_write_watch_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_write_watch_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_write_watch_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_write_watch_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_write_watch_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_resolve_sampling_test EXCLUDE_FROM_ALL tools/native-metal-resolve-sampling-test.mm)
+    target_compile_options(native_metal_resolve_sampling_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_resolve_sampling_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_resolve_sampling_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_resolve_sampling_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_resolve_sampling_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_depth_texture_test EXCLUDE_FROM_ALL tools/native-metal-depth-texture-test.mm)
+    target_compile_options(native_metal_depth_texture_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_depth_texture_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_depth_texture_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_depth_texture_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_depth_texture_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_partial_clear_depth_test EXCLUDE_FROM_ALL tools/native-metal-partial-clear-depth-test.mm)
+    target_compile_options(native_metal_partial_clear_depth_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_partial_clear_depth_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_partial_clear_depth_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_partial_clear_depth_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_partial_clear_depth_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    add_executable(native_metal_title_background_test EXCLUDE_FROM_ALL tools/native-metal-title-background-test.mm)
+    target_compile_options(native_metal_title_background_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_title_background_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_compile_definitions(native_metal_title_background_test PRIVATE PLATFORM_MACOS=1)
+    target_link_libraries(native_metal_title_background_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer native_x_renderer_sdk
+        Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface "-framework Metal")
+    set_target_properties(native_metal_title_background_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+endif()
+target_include_directories(cosmic_destruct PRIVATE
+    "${NATIVEX_ROOT}/NativeXRenderer/src"
+    "${REXSDK_DIR}/thirdparty/inja/third_party/include")
 
 # Product preferences are independent of UI/runtime lifetimes. No integration
 # side effects until the launcher/in-game panel explicitly constructs a store.
@@ -133,6 +328,7 @@ target_include_directories(native_vertex_request_test PRIVATE "${NATIVEX_ROOT}/N
 target_compile_features(native_vertex_request_test PRIVATE cxx_std_17)
 add_executable(native_dynamic_state_test EXCLUDE_FROM_ALL tools/native-dynamic-state-test.cpp)
 target_include_directories(native_dynamic_state_test PRIVATE
+    "${NATIVEX_ROOT}/NativeXRenderer/src"
     $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,INCLUDE_DIRECTORIES>)
 target_compile_definitions(native_dynamic_state_test PRIVATE
     $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,COMPILE_DEFINITIONS>)
@@ -164,6 +360,11 @@ if(APPLE)
 endif()
 
 add_executable(native_shader_memory_test "${CMAKE_CURRENT_LIST_DIR}/tools/native-shader-memory-test.cpp")
+add_executable(face_lod_shader_test EXCLUDE_FROM_ALL tools/face-lod-shader-test.cpp
+    "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
+target_include_directories(face_lod_shader_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+target_link_libraries(face_lod_shader_test PRIVATE native_x_renderer_sdk rex::runtime)
+target_link_options(face_lod_shader_test PRIVATE -Wl,-dead_strip)
 target_include_directories(native_shader_memory_test PRIVATE
     "${NATIVEX_ROOT}/NativeXRenderer/src")
 target_link_libraries(native_shader_memory_test PRIVATE native_x_renderer rex::runtime

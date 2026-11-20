@@ -1,0 +1,1074 @@
+#include "native_metal_backend.h"
+#include "native_metal_census.h"
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
+
+#include <array>
+#include <condition_variable>
+#include <exception>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <sstream>
+#include <utility>
+#include <cstring>
+#include <algorithm>
+
+#if !__has_feature(objc_arc)
+#error "native_metal_backend.mm requires target-local ARC"
+#endif
+
+namespace cosmic::metal {
+namespace {
+
+constexpr size_t kSlotCount = 3;
+// Depth of the GPU presentation queue for the guest path. Two frames in flight
+// keeps the CPU/GPU overlap that the guest needs while bounding the timestamp
+// envelope Metal reports as "GPU" to roughly one interval instead of two.
+constexpr uint32_t kPacingDepth = 2;
+constexpr uint32_t kHardDimensionLimit = 16384;
+constexpr size_t kRowAlignment = 256;
+
+bool OnMainThread(std::string& error) {
+  error.clear();
+  if ([NSThread isMainThread]) return true;
+  error = "Native Metal backend must be called on the AppKit main thread";
+  return false;
+}
+
+std::string Text(NSString* text) {
+  const char* utf8 = text.UTF8String;
+  return utf8 ? utf8 : "";
+}
+
+// Callbacks retain bookkeeping, never backend resources.
+struct Bookkeeping {
+  struct Record {
+    uint64_t frame = 0;
+    bool done = false;
+  };
+  std::mutex mutex;
+  std::condition_variable cv;
+  uint64_t generation = 0;
+  bool active = false;
+  uint32_t pending_callbacks = 0;
+  Stats stats;
+  std::array<Record, kSlotCount> records{};
+  // Ring of displayed presentedTime samples (seconds). Fixed size so callbacks
+  // never allocate; the consumer copies under the lock and sorts off-lock.
+  static constexpr size_t kPresentedRing = 256;
+  std::array<double, kPresentedRing> presented_times{};
+  size_t presented_next = 0;
+  size_t presented_count = 0;
+  // Guest-path CPU pacing: at most kPacingDepth presentation command buffers
+  // may be outstanding before nextDrawable is acquired.
+  uint32_t pacing_in_flight = 0;
+};
+
+bool Layout(id<MTLDevice> device, uint32_t width, uint32_t height,
+            size_t& row_bytes, size_t& byte_count, std::string& error) {
+  // Metal exposes family limits rather than a maximum 2D texture dimension.
+  const uint32_t device_limit =
+      [device supportsFamily:MTLGPUFamilyApple3] ? kHardDimensionLimit : 8192;
+  if (width > kHardDimensionLimit || height > kHardDimensionLimit ||
+      width > device_limit || height > device_limit) {
+    error = "Native Metal dimensions exceed the device/backend 2D texture limit (" +
+            std::to_string(device_limit) + ")";
+    return false;
+  }
+  row_bytes = byte_count = 0;
+  // Validate both dimensions before treating a zero dimension as suspension.
+  if (width == 0 || height == 0) return true;
+  constexpr size_t max_size = std::numeric_limits<size_t>::max();
+  if (static_cast<uint64_t>(width) > (max_size - (kRowAlignment - 1)) / 4) {
+    error = "Native Metal readback row size overflows";
+    return false;
+  }
+  row_bytes = (static_cast<size_t>(width) * 4 + kRowAlignment - 1) &
+              ~(kRowAlignment - 1);
+  if (height > max_size / row_bytes) {
+    error = "Native Metal readback allocation size overflows";
+    return false;
+  }
+  byte_count = row_bytes * height;
+  if (byte_count > std::numeric_limits<NSUInteger>::max() ||
+      byte_count > device.maxBufferLength) {
+    error = "Native Metal readback exceeds the device buffer allocation limit";
+    return false;
+  }
+  return true;
+}
+
+std::array<uint8_t, 4> BGRA(uint32_t rgba) {
+  return {static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba >> 16),
+          static_cast<uint8_t>(rgba >> 24), static_cast<uint8_t>(rgba)};
+}
+
+bool WritePPM(const std::filesystem::path& path, const uint8_t* pixels,
+              uint32_t width, uint32_t height, size_t row_bytes,
+              std::string& error) {
+  if (path.empty()) return true;
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    error = "Native Metal capture could not open: " + path.string();
+    return false;
+  }
+  out << "P6\n" << width << ' ' << height << "\n255\n";
+  std::vector<uint8_t> rgb(static_cast<size_t>(width) * 3);
+  for (uint32_t y = 0; y < height && out; ++y) {
+    const uint8_t* row = pixels + static_cast<size_t>(y) * row_bytes;
+    for (uint32_t x = 0; x < width; ++x) {
+      const size_t source = static_cast<size_t>(x) * 4;
+      const size_t target = static_cast<size_t>(x) * 3;
+      rgb[target] = row[source + 2];
+      rgb[target + 1] = row[source + 1];
+      rgb[target + 2] = row[source];
+    }
+    out.write(reinterpret_cast<const char*>(rgb.data()),
+              static_cast<std::streamsize>(rgb.size()));
+  }
+  out.close();
+  if (!out) {
+    error = "Native Metal capture write failed: " + path.string();
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+struct Backend::Impl {
+  struct Slot {
+    // ARC references retire after completion accounting; callbacks never own slots.
+    id<CAMetalDrawable> drawable = nil;
+    id<MTLCommandBuffer> command = nil;
+    id<MTLBuffer> readback = nil;
+    uint64_t frame = 0;
+    uint32_t width = 0, height = 0, rgba = 0;
+    size_t row_bytes = 0;
+    uint8_t comparison_tolerance = 0;
+    std::filesystem::path capture;
+    std::vector<uint8_t> expected;
+  };
+
+  id<MTLDevice> device = nil;
+  id<MTLCommandQueue> queue = nil;
+  NSView* child = nil;
+  CAMetalLayer* layer = nil;
+  bool initialized = false;
+  uint32_t width = 0, height = 0;
+  size_t row_bytes = 0, byte_count = 0;
+  uint64_t next_frame = 1;
+  std::mutex slot_mutex;  // Serializes PresentQuad (consumer thread) with Poll/Resize/Shutdown (main thread).
+  std::shared_ptr<Bookkeeping> book = std::make_shared<Bookkeeping>();
+  std::array<Slot, kSlotCount> slots{};
+  std::array<id<MTLTexture>, kSlotCount> present_sources{};
+  std::array<id<MTLBuffer>, kSlotCount> present_raw{};
+  std::array<uint32_t,256> last_gamma{};
+  std::array<uint32_t,1024> gamma_lut{};
+  bool gamma_valid=false;
+  std::vector<Completion> ready;
+
+  // Retire in submission order even when callbacks arrive out of order.
+  std::string Retire() {
+    std::string first_error;
+    for (;;) {
+      size_t index = kSlotCount;
+      for (size_t i = 0; i < kSlotCount; ++i) {
+        if (slots[i].frame &&
+            (index == kSlotCount || slots[i].frame < slots[index].frame))
+          index = i;
+      }
+      if (index == kSlotCount) break;
+      Slot& slot = slots[index];
+      {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (book->records[index].frame != slot.frame ||
+            !book->records[index].done)
+          break;
+      }
+      Completion result{slot.frame, slot.width, slot.height, false, {}};
+      if (slot.command.status != MTLCommandBufferStatusCompleted) {
+        result.error = "Native Metal command buffer failed: " +
+                       Text(slot.command.error.localizedDescription);
+        if (!slot.command.error)
+          result.error += "unexpected status " +
+                          std::to_string(static_cast<unsigned>(slot.command.status));
+      } else if (!slot.capture.empty()) {
+        const auto* pixels = static_cast<const uint8_t*>(slot.readback.contents);
+        if (!pixels) {
+          result.error = "Native Metal completed readback has no shared contents";
+        } else {
+          const auto expected = BGRA(slot.rgba);
+          result.pixels_match = true;
+          for (uint32_t y = 0; y < slot.height && result.pixels_match; ++y) {
+            const uint8_t* row = pixels + static_cast<size_t>(y) * slot.row_bytes;
+            if (slot.expected.empty()) {
+              for (uint32_t x = 0; x < slot.width; ++x) {
+                if (std::memcmp(row + size_t(x)*4, expected.data(), 4) != 0) {
+                  result.pixels_match = false;
+                  result.error = "Native Metal exact BGRA mismatch at row " + std::to_string(y);
+                  break;
+                }
+              }
+            } else {
+              const uint8_t* wanted_row = slot.expected.data() + size_t(y) * slot.width * 4;
+              bool mismatch=false;
+              for(size_t i=0;i<size_t(slot.width)*4;++i)
+                if(std::abs(int(row[i])-int(wanted_row[i]))>slot.comparison_tolerance){mismatch=true;break;}
+              if (mismatch) {
+                result.pixels_match = false;
+                result.error = "Native Metal BGRA reference mismatch at row " + std::to_string(y) + " (tolerance " + std::to_string(slot.comparison_tolerance) + ")";
+                break;
+              }
+            }
+          }
+          // A GPU-successful mismatch may still be captured for diagnosis.
+          std::string capture_error;
+          if (!WritePPM(slot.capture, pixels, slot.width, slot.height,
+                        slot.row_bytes, capture_error)) {
+            if (!result.error.empty()) result.error += "; ";
+            result.error += capture_error;
+          }
+          if(!slot.expected.empty() && !slot.capture.empty()) {
+            auto path=slot.capture;path.replace_extension("bgra");
+            std::ofstream raw(path,std::ios::binary);
+            for(uint32_t y=0;y<slot.height;++y)
+              raw.write(reinterpret_cast<const char*>(pixels)+size_t(y)*slot.row_bytes,slot.width*4);
+            raw.close();if(!raw)result.error+="Native Metal guest BGRA evidence write failed";
+            if(!result.pixels_match){path=slot.capture;path.replace_extension(".expected.bgra");std::ofstream reference(path,std::ios::binary);reference.write(reinterpret_cast<const char*>(slot.expected.data()),slot.expected.size());}
+          }
+        }
+      } else {
+        result.pixels_match = true;
+      }
+      if (first_error.empty()) first_error = result.error;
+      ready.push_back(std::move(result));
+      {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        book->records[index] = {};
+        --book->stats.in_flight;
+      }
+      // Release command first, then drawable/readback; all GPU work is finished.
+      slot.command = nil;
+      slot.drawable = nil;
+      slot.readback = nil;
+      slot = Slot{};
+    }
+    return first_error;
+  }
+
+  // Reserve one presentation slot in the paced queue. Returns false only when
+  // the backend is shutting down; a timeout proceeds unreserved (and is
+  // counted) rather than deadlocking the guest on a late completion callback.
+  bool AcquirePacing(bool& reserved, std::string& error) {
+    reserved = false;
+    std::unique_lock<std::mutex> lock(book->mutex);
+    const bool ready = book->cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
+      return !book->active || book->pacing_in_flight < kPacingDepth;
+    });
+    if (!book->active) {
+      error = "Native Metal backend is shutting down";
+      return false;
+    }
+    if (!ready) {
+      ++book->stats.pacing_timeouts;
+      return true;
+    }
+    ++book->pacing_in_flight;
+    reserved = true;
+    return true;
+  }
+  void ReleasePacing() {
+    std::lock_guard<std::mutex> lock(book->mutex);
+    if (book->pacing_in_flight) --book->pacing_in_flight;
+    book->cv.notify_all();
+  }
+};
+
+Backend::Backend() : impl_(std::make_unique<Impl>()) {}
+
+Backend::~Backend() {
+  std::string error;
+  Shutdown(error);
+}
+
+bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
+                         std::string& error, bool inject_device_failure) {
+  if (!OnMainThread(error)) return false;
+  @autoreleasepool {
+    if (impl_->initialized) {
+      error = "Native Metal backend is already initialized; call Shutdown first";
+      return false;
+    }
+    if (!borrowed_nsview) {
+      error = "Native Metal Initialize requires a non-null borrowed NSView";
+      return false;
+    }
+    NSView* parent = (__bridge NSView*)borrowed_nsview;
+    if (![parent isKindOfClass:[NSView class]]) {
+      error = "Native Metal Initialize borrowed object is not an NSView";
+      return false;
+    }
+    if (@available(macOS 10.15.4, *)) {
+      // Required for positive presentedTime accounting without UI dispatch.
+    } else {
+      error = "Native Metal lifecycle backend requires macOS 10.15.4 or later";
+      return false;
+    }
+    id<MTLDevice> device = inject_device_failure ? nil : MTLCreateSystemDefaultDevice();
+    if (!device) {
+      error = inject_device_failure ? "Native Metal device failure (injected)"
+                                    : "Native Metal has no system default device";
+      return false;
+    }
+    size_t row_bytes = 0, byte_count = 0;
+    if (!Layout(device, width, height, row_bytes, byte_count, error)) return false;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!queue) {
+      error = "Native Metal could not allocate a command queue";
+      return false;
+    }
+    NSView* child = [[NSView alloc] initWithFrame:parent.bounds];
+    CAMetalLayer* layer = [CAMetalLayer layer];
+    if (!child || !layer) {
+      error = "Native Metal could not allocate its child NSView/CAMetalLayer";
+      return false;
+    }
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = NO;
+    layer.maximumDrawableCount = kSlotCount;
+    layer.allowsNextDrawableTimeout = NO;  // Non-blocking acquisition; drops frame rather than stalling under slot_mutex.
+    layer.presentsWithTransaction = NO;
+    layer.displaySyncEnabled = NO;
+    layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
+    layer.opaque = YES;
+    layer.colorspace = nullptr;
+    layer.drawableSize = (width && height) ? CGSizeMake(width, height)
+                                           : CGSizeMake(1, 1);
+    child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    child.wantsLayer = YES;
+    child.layer = layer;
+    layer.frame = child.bounds;
+    child.hidden = (width == 0 || height == 0);
+    // No assignment to parent.wantsLayer, parent.layer, or the parent's frame.
+    [parent addSubview:child];
+    [CATransaction flush];
+    impl_->device = device;
+    impl_->queue = queue;
+    impl_->child = child;
+    impl_->layer = layer;
+    impl_->width = width;
+    impl_->height = height;
+    impl_->row_bytes = row_bytes;
+    impl_->byte_count = byte_count;
+    {
+      std::lock_guard<std::mutex> lock(impl_->book->mutex);
+      ++impl_->book->generation;
+      impl_->book->active = true;
+      impl_->book->stats = {};
+      impl_->book->records = {};
+      impl_->book->pending_callbacks = 0;
+      impl_->book->presented_next = 0;
+      impl_->book->presented_count = 0;
+      impl_->book->pacing_in_flight = 0;
+    }
+    impl_->initialized = true;
+    return true;
+  }
+}
+
+bool Backend::Resize(uint32_t width, uint32_t height, std::string& error) {
+  if (!OnMainThread(error)) return false;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+    if (!impl_->initialized) {
+      error = "Native Metal Resize requires Initialize";
+      return false;
+    }
+    if (impl_->width == width && impl_->height == height) return true;
+    if (!impl_->child.superview || impl_->child.layer != impl_->layer) {
+      error = "Native Metal owned child view/layer is detached or replaced";
+      return false;
+    }
+    size_t row_bytes = 0, byte_count = 0;
+    if (!Layout(impl_->device, width, height, row_bytes, byte_count, error)) return false;
+    // Existing slots retain their own drawable, dimensions and aligned buffer.
+    if (width && height) impl_->layer.drawableSize = CGSizeMake(width, height);
+    impl_->layer.contentsScale = impl_->child.window ? impl_->child.window.backingScaleFactor : 1.0;
+    impl_->child.hidden = (width == 0 || height == 0);
+    impl_->layer.frame = impl_->child.bounds;
+    impl_->width = width;
+    impl_->height = height;
+    impl_->row_bytes = row_bytes;
+    impl_->byte_count = byte_count;
+    return true;
+  }
+}
+
+SubmitResult Backend::ClearPresent(uint32_t rgba,
+                                   const std::filesystem::path& capture,
+                                   std::string& error) {
+  return Submit(rgba, {}, capture, error);
+}
+
+SubmitResult Backend::PresentPixels(std::span<const uint8_t> bgra,
+                                   const std::filesystem::path& capture,
+                                   std::string& error) {
+  if (bgra.empty() || bgra.size()!=size_t(impl_->width)*impl_->height*4) {
+    error="Native Metal guest composition size differs from drawable";
+    return SubmitResult::error;
+  }
+  return Submit(0,bgra,capture,error);
+}
+
+SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source_width,
+                                  uint32_t source_height, uint32_t swizzle,
+                                  const std::array<uint32_t,256>& gamma,
+                                  std::span<const float> letterbox_rect,
+                                  std::span<const uint8_t> expected_bgra,
+                                  const std::filesystem::path& capture, std::string& error,
+                                  const FrontBuffer* raw_front,
+                                  void* front_texture) {
+  if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
+      letterbox_rect.size()!=4 || (!capture.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
+    error="Native Metal PresentQuad invalid source or capture reference";
+    return SubmitResult::error;
+  }
+  if(!front_texture && raw_front){
+    FrontBuffer relative=*raw_front;relative.physical_address=0;
+    std::vector<uint32_t> checked;
+    if(relative.width!=source_width || relative.height!=source_height ||
+       !FrontBufferAddresses(relative,rgba.size(),checked,error)) {
+      if(error.empty())error="Presentation raw layout differs from source dimensions";
+      return SubmitResult::error;
+    }
+  }
+  // GPU-resident front_texture presentation uses CAMetalLayer with
+  // presentsWithTransaction = NO, which is thread-safe off the AppKit thread
+  // and avoids blocking Main XThread on a main-thread dispatch_sync.
+  if (!front_texture && ![NSThread isMainThread]) {
+    __block SubmitResult dispatched_res = SubmitResult::error;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      dispatched_res = this->PresentQuad(rgba, source_width, source_height, swizzle, gamma,
+                                         letterbox_rect, expected_bgra, capture, error,
+                                         raw_front, front_texture);
+    });
+    return dispatched_res;
+  }
+  @autoreleasepool {
+    std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+    if (!impl_->initialized) {
+      error = "Native Metal PresentQuad requires Initialize";
+      return SubmitResult::error;
+    }
+    if (impl_->width == 0 || impl_->height == 0) return SubmitResult::suspended;
+    impl_->Retire();
+    size_t index = 0;
+    while (index < kSlotCount && impl_->slots[index].frame) ++index;
+    if (index == kSlotCount) {
+      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_busy_slots; }
+      error = "Native Metal busy: three in-flight slots; call Poll to retire them";
+      return SubmitResult::busy;
+    }
+    // Guest-path CPU pacing: bound outstanding presentation command buffers
+    // before acquiring a drawable, so Metal's GPUStart..GPUEnd envelope tracks
+    // one interval instead of a two-frame backlog. Main-thread diagnostic
+    // submits are not paced; they must never block AppKit.
+    const bool paced_present = front_texture != nullptr;
+    bool pacing_reserved = false;
+    if (paced_present && !impl_->AcquirePacing(pacing_reserved, error))
+      return SubmitResult::error;
+    struct PacingGuard {
+      Impl* impl;
+      bool& reserved;
+      ~PacingGuard() { if (reserved) impl->ReleasePacing(); }
+    } pacing_guard{impl_.get(), pacing_reserved};
+    id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
+    if (!drawable) {
+      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_no_drawable; }
+      error = "Native Metal nextDrawable unavailable; pump AppKit and retry";
+      return SubmitResult::busy;
+    }
+    id<MTLTexture> target_tex = drawable.texture;
+    id<MTLTexture> src_tex = nil;
+    if (front_texture) {
+      src_tex = (__bridge id<MTLTexture>)front_texture;
+      if (src_tex.width < source_width || src_tex.height < source_height ||
+          src_tex.pixelFormat != MTLPixelFormatRGBA8Unorm) {
+        error = "Native Metal presentation source texture invalid";
+        return SubmitResult::error;
+      }
+    } else {
+      src_tex = impl_->present_sources[index];
+      if (!src_tex || src_tex.width!=source_width || src_tex.height!=source_height) {
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:source_width height:source_height mipmapped:NO];
+        td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
+        src_tex=[impl_->device newTextureWithDescriptor:td];
+        if(!src_tex){error="Native Metal presentation source allocation failed";return SubmitResult::error;}
+        impl_->present_sources[index]=src_tex;
+      }
+      auto raw_buffer=impl_->present_raw[index];
+      if(!raw_buffer || raw_buffer.length<rgba.size()) {
+        raw_buffer=[impl_->device newBufferWithLength:rgba.size() options:MTLResourceStorageModeShared];
+        impl_->present_raw[index]=raw_buffer;
+      }
+      if(!raw_buffer){error="Presentation staging allocation failed";return SubmitResult::error;}
+      std::memcpy(raw_buffer.contents,rgba.data(),rgba.size());
+    }
+
+    static id<MTLRenderPipelineState> s_quad_pso = nil;
+    static id<MTLComputePipelineState> s_decode_pso = nil;
+    if (!s_quad_pso) {
+      NSString* src = @R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void decode(device const uint* source [[buffer(0)]],constant uint4& p [[buffer(1)]],
+                           texture2d<float,access::write> target [[texture(0)]],uint2 xy [[thread_position_in_grid]]) {
+          if(xy.x>=target.get_width() || xy.y>=target.get_height())return;
+          uint x=xy.x,y=xy.y,offset;
+          if(p.y) {
+            uint pitch=(p.x+31)&~31u;
+            uint macro=((x>>5)+(y>>5)*(pitch>>5))<<9;
+            uint micro=((x&7)+((y&14)<<2))<<2;
+            uint o=macro+((micro&~15u)<<1)+(micro&15)+((y&1)<<4);
+            offset=((o&~511u)<<3)+((y&16)<<7)+((o&448)<<2)+(((((y&8)>>2)+(x>>3))&3)<<6)+(o&63);
+          } else offset=(y*p.x+x)*4;
+          if(offset/4>=p.w)return;
+          uint v=source[offset/4];
+          if(p.z==1)v=((v<<8)&0xff00ff00u)|((v>>8)&0x00ff00ffu);
+          else if(p.z==2)v=((v&255)<<24)|((v&65280)<<8)|((v>>8)&65280)|(v>>24);
+          else if(p.z==3)v=(v>>16)|(v<<16);
+          target.write(float4(v&255,(v>>8)&255,(v>>16)&255,v>>24)/255.0f,xy);
+        }
+        struct VertexOut { float4 pos [[position]]; float2 uv; };
+        vertex VertexOut vs(uint vid [[vertex_id]]) {
+          float2 pos[4] = { float2(-1, 1), float2(1, 1), float2(-1, -1), float2(1, -1) };
+          float2 uv[4]  = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+          VertexOut out;
+          out.pos = float4(pos[vid], 0, 1);
+          out.uv = uv[vid];
+          return out;
+        }
+        fragment float4 ps(VertexOut in [[stage_in]], texture2d<float,access::sample> tex [[texture(0)]],
+                           constant uint* lut [[buffer(0)]], constant uint& sw [[buffer(1)]]) {
+          constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+          float4 c=tex.sample(s,in.uv);
+          uint3 index;
+          for(uint i=0;i<3;i++) { uint ch=(sw>>(3*i))&7; index[i]=ch<4 ? uint(round(c[ch]*255.0f)) : ((ch&1)*255); }
+          return float4(float(lut[index.x*4])/255.0f,float(lut[index.y*4+1])/255.0f,float(lut[index.z*4+2])/255.0f,1);
+        }
+      )";
+      NSError* n = nil;
+      auto opt = [MTLCompileOptions new];
+      if (@available(macOS 15.0, *)) {
+        opt.mathMode = MTLMathModeFast;
+      } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opt.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+      }
+      auto lib = [impl_->device newLibraryWithSource:src options:opt error:&n];
+      if (!lib) { error = "Quad presentation library compilation failed: " + Text(n.localizedDescription); return SubmitResult::error; }
+      s_decode_pso=[impl_->device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"decode"] error:&n];
+      if(!s_decode_pso){error="Presentation decode pipeline failed: "+Text(n.localizedDescription);return SubmitResult::error;}
+      auto pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+      pd.fragmentFunction = [lib newFunctionWithName:@"ps"];
+      pd.colorAttachments[0].pixelFormat = target_tex.pixelFormat;
+      s_quad_pso = [impl_->device newRenderPipelineStateWithDescriptor:pd error:&n];
+      if (!s_quad_pso) { error = "Quad presentation PSO creation failed: " + Text(n.localizedDescription); return SubmitResult::error; }
+    }
+
+    id<MTLCommandBuffer> command = [impl_->queue commandBuffer];
+    if (!front_texture) {
+      auto compute=[command computeCommandEncoder];
+      [compute setComputePipelineState:s_decode_pso];
+      uint32_t decode_params[4]={raw_front?raw_front->pitch:source_width,raw_front?uint32_t(raw_front->tiled):0,raw_front?raw_front->endian:0,uint32_t(rgba.size()/4)};
+      [compute setBuffer:impl_->present_raw[index] offset:0 atIndex:0];
+      [compute setBytes:decode_params length:sizeof(decode_params) atIndex:1];
+      [compute setTexture:src_tex atIndex:0];
+      [compute dispatchThreads:MTLSizeMake(source_width,source_height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+      [compute endEncoding];
+    }
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target_tex;
+    const bool full_drawable = letterbox_rect.size() >= 4 &&
+        letterbox_rect[0] <= 0.0f && letterbox_rect[1] <= 0.0f &&
+        letterbox_rect[2] >= float(impl_->width) && letterbox_rect[3] >= float(impl_->height);
+    pass.colorAttachments[0].loadAction = full_drawable ? MTLLoadActionDontCare : MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    auto enc = [command renderCommandEncoderWithDescriptor:pass];
+    enc.label = @"Present.ScaleGamma";
+    [enc setRenderPipelineState:s_quad_pso];
+    if (letterbox_rect.size() >= 4) {
+      [enc setViewport:{letterbox_rect[0], letterbox_rect[1], letterbox_rect[2], letterbox_rect[3], 0.0, 1.0}];
+    }
+    [enc setFragmentTexture:src_tex atIndex:0];
+    if(!impl_->gamma_valid || impl_->last_gamma!=gamma){
+    for(unsigned v=0;v<256;++v)for(unsigned c=0;c<3;++c){
+      float half_value=float(_Float16(float((gamma[v]>>(20-10*c))&1023)/1023.0f));
+      impl_->gamma_lut[v*4+c]=uint32_t(std::clamp(int(half_value*255.0f+0.5f),0,255));
+    }
+    impl_->last_gamma=gamma;impl_->gamma_valid=true;
+    }
+    [enc setFragmentBytes:impl_->gamma_lut.data() length:sizeof(impl_->gamma_lut) atIndex:0];
+    [enc setFragmentBytes:&swizzle length:sizeof(swizzle) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+
+    id<MTLBuffer> readback = nil;
+    if (!capture.empty()) {
+      static id<MTLBuffer> s_readback_buffers[kSlotCount] = {nil, nil};
+      if (!s_readback_buffers[index]) s_readback_buffers[index] = [impl_->device newBufferWithLength:impl_->byte_count options:MTLResourceStorageModeShared];
+      readback = s_readback_buffers[index];
+      auto blit = [command blitCommandEncoder];
+      [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                 sourceSize:MTLSizeMake(impl_->width, impl_->height, 1) toBuffer:readback destinationOffset:0
+     destinationBytesPerRow:impl_->row_bytes destinationBytesPerImage:impl_->byte_count];
+      [blit endEncoding];
+    }
+
+    Impl::Slot& slot = impl_->slots[index];
+    slot.capture = capture;
+    slot.drawable = drawable;
+    slot.command = command;
+    slot.readback = readback;
+    slot.width = impl_->width;
+    slot.height = impl_->height;
+    slot.rgba = 0;
+    slot.expected.assign(expected_bgra.begin(),expected_bgra.end());
+    // GPU interpolation and UNORM conversion can differ from CPU float
+    // evaluation by one quantization step. Other paths remain exact.
+    slot.comparison_tolerance=1;
+    slot.row_bytes = impl_->row_bytes;
+    slot.frame = impl_->next_frame++;
+    const uint64_t frame = slot.frame;
+    const std::shared_ptr<Bookkeeping> book = impl_->book;
+    // The completion callback owns the pacing reservation from here on.
+    const bool paced = pacing_reserved;
+    pacing_reserved = false;
+    uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lock(book->mutex);
+      generation = book->generation;
+      book->records[index] = {frame, false};
+      ++book->pending_callbacks;
+      ++book->stats.submitted;
+      ++book->stats.in_flight;
+    }
+    auto census = MetalGpuCensus::GetGlobalInstance();
+    std::shared_ptr<GpuSubmissionRecord> pres_record = nullptr;
+    if (census && census->IsEnabled()) {
+      pres_record = census->AllocateSubmissionRecord(frame, frame, true, 0);
+      if ([command respondsToSelector:@selector(setLabel:)]) {
+        command.label = @"Presentation";
+      }
+    }
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+      if (paced) {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (book->pacing_in_flight) --book->pacing_in_flight;
+        book->cv.notify_all();
+      }
+      if (pres_record) {
+        uint64_t start_ns = 0;
+        uint64_t end_ns = 0;
+        if (completed.status == MTLCommandBufferStatusCompleted) {
+          const CFTimeInterval start_s = completed.GPUStartTime;
+          const CFTimeInterval end_s = completed.GPUEndTime;
+          if (start_s > 0.0) start_ns = static_cast<uint64_t>(start_s * 1e9);
+          if (end_s > 0.0) end_ns = static_cast<uint64_t>(end_s * 1e9);
+        }
+        auto global_census = MetalGpuCensus::GetGlobalInstance();
+        if (global_census && global_census->IsEnabled()) {
+          global_census->OnSubmissionCompleted(
+              pres_record, start_ns, end_ns,
+              static_cast<uint32_t>(completed.status));
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (!book->active || book->generation != generation) return;
+        for (auto& record : book->records) {
+          if (record.frame == frame && !record.done) {
+            record.done = true;
+            ++book->stats.completed;
+            --book->pending_callbacks;
+            break;
+          }
+        }
+      }
+      book->cv.notify_all();
+    }];
+    const std::weak_ptr<Bookkeeping> weak_book = book;
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+      bool displayed = false;
+      {
+        const auto state = weak_book.lock();
+        if (!state) return;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->active && state->generation == generation) {
+          ++state->stats.presentation_callbacks;
+          if (presented.presentedTime > 0) {
+            // A coalesced present reports 0; only a real display timestamp
+            // updates the ring and the last presented time.
+            state->stats.last_presented_time = presented.presentedTime;
+            ++state->stats.presented;
+            state->presented_times[state->presented_next] = presented.presentedTime;
+            state->presented_next = (state->presented_next + 1) % Bookkeeping::kPresentedRing;
+            if (state->presented_count < Bookkeeping::kPresentedRing)
+              ++state->presented_count;
+            displayed = true;
+          } else {
+            ++state->stats.coalesced_presents;
+          }
+        }
+      }
+      auto global_census = MetalGpuCensus::GetGlobalInstance();
+      if (global_census && global_census->IsEnabled()) {
+        global_census->MarkPresentDisposition(
+            frame, displayed ? PresentDisposition::kDisplayed
+                             : PresentDisposition::kCoalescedMailbox);
+      }
+    }];
+    [command presentDrawable:drawable];
+    [command commit];
+    return SubmitResult::submitted;
+  }
+}
+
+SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
+                            const std::filesystem::path& capture,
+                            std::string& error) {
+  if (!OnMainThread(error)) return SubmitResult::error;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+    if (!impl_->initialized) {
+      error = "Native Metal ClearPresent requires Initialize";
+      return SubmitResult::error;
+    }
+    if (impl_->width == 0 || impl_->height == 0) return SubmitResult::suspended;
+    size_t index = 0;
+    while (index < kSlotCount && impl_->slots[index].frame) ++index;
+    if (index == kSlotCount) {
+      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_busy_slots; }
+      error = "Native Metal busy: three in-flight slots; call Poll to retire them";
+      return SubmitResult::busy;
+    }
+    if (!impl_->child.superview || impl_->child.layer != impl_->layer ||
+        impl_->layer.device != impl_->device ||
+        impl_->layer.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        impl_->layer.framebufferOnly ||
+        impl_->layer.drawableSize.width != impl_->width ||
+        impl_->layer.drawableSize.height != impl_->height) {
+      error = "Native Metal child/layer configuration is detached, replaced, or invalid";
+      return SubmitResult::error;
+    }
+    if (impl_->next_frame == std::numeric_limits<uint64_t>::max()) {
+      error = "Native Metal frame identifiers are exhausted";
+      return SubmitResult::error;
+    }
+    // A nil drawable cannot distinguish occlusion from timeout or resource pressure.
+    id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
+    if (!drawable) {
+      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_no_drawable; }
+      error = "Native Metal nextDrawable unavailable (bounded timeout, occlusion, "
+              "or resource pressure); pump AppKit and retry";
+      return SubmitResult::busy;
+    }
+    id<MTLTexture> texture = drawable.texture;
+    if (!texture || texture.width != impl_->width || texture.height != impl_->height ||
+        texture.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+      error = "Native Metal drawable has a missing or unexpected texture/size/format";
+      return SubmitResult::error;
+    }
+    static id<MTLBuffer> s_readback_buffers[kSlotCount] = {nil, nil};
+    static size_t s_readback_capacity = 0;
+    if (!s_readback_buffers[index] || s_readback_capacity < impl_->byte_count) {
+      s_readback_capacity = std::max(impl_->byte_count, size_t(2560 * 1440 * 4));
+      s_readback_buffers[index] = [impl_->device newBufferWithLength:s_readback_capacity
+                                                             options:MTLResourceStorageModeShared];
+    }
+    id<MTLBuffer> readback = s_readback_buffers[index];
+    if (!readback || !readback.contents) {
+      error = "Native Metal could not allocate shared aligned readback storage";
+      return SubmitResult::error;
+    }
+    id<MTLCommandBuffer> command = [impl_->queue commandBuffer];
+    if (!command) {
+      error = "Native Metal could not allocate a command buffer";
+      return SubmitResult::error;
+    }
+    if (bgra.empty()) {
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassColorAttachmentDescriptor* color = pass.colorAttachments[0];
+    if (!pass || !color) {
+      error = "Native Metal could not allocate a render pass/attachment descriptor";
+      return SubmitResult::error;
+    }
+    color.texture = texture;
+    color.loadAction = MTLLoadActionClear;
+    color.storeAction = MTLStoreActionStore;
+    color.clearColor = MTLClearColorMake(((rgba >> 24) & 255) / 255.0,
+                                        ((rgba >> 16) & 255) / 255.0,
+                                        ((rgba >> 8) & 255) / 255.0,
+                                        (rgba & 255) / 255.0);
+    id<MTLRenderCommandEncoder> render = [command renderCommandEncoderWithDescriptor:pass];
+    if (!render) {
+      error = "Native Metal could not allocate a clear render encoder";
+      return SubmitResult::error;
+    }
+    [render endEncoding];
+    }
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) {
+      error = "Native Metal could not allocate a readback blit encoder";
+      return SubmitResult::error;
+    }
+    if (!bgra.empty()) {
+      static id<MTLBuffer> s_upload_buffer = nil;
+      static size_t s_upload_capacity = 0;
+      if (!s_upload_buffer || s_upload_capacity < impl_->byte_count) {
+        s_upload_capacity = std::max(impl_->byte_count, size_t(2560 * 1440 * 4));
+        s_upload_buffer = [impl_->device newBufferWithLength:s_upload_capacity options:MTLResourceStorageModeShared];
+      }
+      id<MTLBuffer> upload = s_upload_buffer;
+      if(!upload || !upload.contents){error="Native Metal guest upload allocation failed";return SubmitResult::error;}
+      for(uint32_t y=0;y<impl_->height;++y)
+        std::memcpy(static_cast<uint8_t*>(upload.contents)+y*impl_->row_bytes,bgra.data()+size_t(y)*impl_->width*4,impl_->width*4);
+      [blit copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:impl_->row_bytes sourceBytesPerImage:impl_->byte_count
+                sourceSize:MTLSizeMake(impl_->width,impl_->height,1) toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    }
+    if (!capture.empty()) {
+      [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(impl_->width, impl_->height, 1)
+                  toBuffer:readback destinationOffset:0
+     destinationBytesPerRow:impl_->row_bytes
+   destinationBytesPerImage:impl_->byte_count];
+    }
+    [blit endEncoding];
+
+    Impl::Slot& slot = impl_->slots[index];
+    slot.capture = capture;
+    slot.drawable = drawable;
+    slot.command = command;
+    slot.readback = readback;
+    slot.width = impl_->width;
+    slot.height = impl_->height;
+    slot.rgba = rgba;
+    slot.expected.assign(bgra.begin(),bgra.end());
+    slot.row_bytes = impl_->row_bytes;
+    slot.frame = impl_->next_frame++;
+    const uint64_t frame = slot.frame;
+    const std::shared_ptr<Bookkeeping> book = impl_->book;
+    uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lock(book->mutex);
+      generation = book->generation;
+      book->records[index] = {frame, false};
+      ++book->pending_callbacks;
+      ++book->stats.submitted;
+      ++book->stats.in_flight;
+    }
+    auto census = MetalGpuCensus::GetGlobalInstance();
+    std::shared_ptr<GpuSubmissionRecord> pres_record = nullptr;
+    if (census && census->IsEnabled()) {
+      pres_record = census->AllocateSubmissionRecord(frame, frame, true, 0);
+      if ([command respondsToSelector:@selector(setLabel:)]) {
+        command.label = @"Presentation";
+      }
+    }
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+      if (pres_record) {
+        uint64_t start_ns = 0;
+        uint64_t end_ns = 0;
+        if (completed.status == MTLCommandBufferStatusCompleted) {
+          const CFTimeInterval start_s = completed.GPUStartTime;
+          const CFTimeInterval end_s = completed.GPUEndTime;
+          if (start_s > 0.0) start_ns = static_cast<uint64_t>(start_s * 1e9);
+          if (end_s > 0.0) end_ns = static_cast<uint64_t>(end_s * 1e9);
+        }
+        auto global_census = MetalGpuCensus::GetGlobalInstance();
+        if (global_census && global_census->IsEnabled()) {
+          global_census->OnSubmissionCompleted(
+              pres_record, start_ns, end_ns,
+              static_cast<uint32_t>(completed.status));
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (!book->active || book->generation != generation) return;
+        for (auto& record : book->records) {
+          if (record.frame == frame && !record.done) {
+            record.done = true;
+            ++book->stats.completed;
+            --book->pending_callbacks;
+            break;
+          }
+        }
+      }
+      book->cv.notify_all();
+    }];
+    const std::weak_ptr<Bookkeeping> weak_book = book;
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+      // Capturing the drawable would create a retain cycle and exhaust the pool.
+      bool displayed = false;
+      {
+        const auto state = weak_book.lock();
+        if (!state) return;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->active && state->generation == generation) {
+          ++state->stats.presentation_callbacks;
+          if (presented.presentedTime > 0) {
+            // A coalesced present reports 0; only a real display timestamp
+            // updates the ring and the last presented time.
+            state->stats.last_presented_time = presented.presentedTime;
+            ++state->stats.presented;
+            state->presented_times[state->presented_next] = presented.presentedTime;
+            state->presented_next = (state->presented_next + 1) % Bookkeeping::kPresentedRing;
+            if (state->presented_count < Bookkeeping::kPresentedRing)
+              ++state->presented_count;
+            displayed = true;
+          } else {
+            ++state->stats.coalesced_presents;
+          }
+        }
+      }
+      auto global_census = MetalGpuCensus::GetGlobalInstance();
+      if (global_census && global_census->IsEnabled()) {
+        global_census->MarkPresentDisposition(
+            frame, displayed ? PresentDisposition::kDisplayed
+                             : PresentDisposition::kCoalescedMailbox);
+      }
+    }];
+    [command presentDrawable:drawable];
+    [command commit];
+    return SubmitResult::submitted;
+  }
+}
+
+std::vector<Completion> Backend::Poll() {
+  @autoreleasepool {
+    std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+    impl_->Retire();
+    std::vector<Completion> result;
+    result.swap(impl_->ready);
+    return result;
+  }
+}
+
+bool Backend::WaitForPresentation(uint64_t before_callbacks, std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(impl_->book->mutex);
+  return impl_->book->cv.wait_for(lock, timeout, [&] {
+    return impl_->book->stats.presentation_callbacks > before_callbacks || !impl_->book->active;
+  });
+}
+
+Stats Backend::statistics() const {
+  std::lock_guard<std::mutex> lock(impl_->book->mutex);
+  return impl_->book->stats;
+}
+
+DisplayMetrics Backend::displayMetrics(double window_seconds) const {
+  DisplayMetrics out;
+  std::vector<double> times;
+  {
+    std::lock_guard<std::mutex> lock(impl_->book->mutex);
+    out.presented = impl_->book->stats.presented;
+    out.coalesced = impl_->book->stats.coalesced_presents;
+    out.last_presented_time = impl_->book->stats.last_presented_time;
+    const auto& ring = impl_->book->presented_times;
+    const size_t count = impl_->book->presented_count;
+    const size_t start = (impl_->book->presented_next + ring.size() - count) % ring.size();
+    times.reserve(count);
+    for (size_t i = 0; i < count; ++i) times.push_back(ring[(start + i) % ring.size()]);
+  }
+  if (times.size() < 2) return out;
+  out.last_interval_ms = (times.back() - times[times.size() - 2]) * 1000.0;
+  // Ring is chronological; keep only samples inside the window ending at the
+  // most recent displayed frame.
+  const double cutoff = times.back() - std::max(0.0, window_seconds);
+  size_t first = 0;
+  while (first + 1 < times.size() && times[first] < cutoff) ++first;
+  std::vector<double> deltas_ms;
+  deltas_ms.reserve(times.size() - first);
+  for (size_t i = first + 1; i < times.size(); ++i) {
+    const double delta = (times[i] - times[i - 1]) * 1000.0;
+    if (delta > 0.0) deltas_ms.push_back(delta);
+  }
+  if (deltas_ms.empty()) return out;
+  double sum = 0.0;
+  for (double d : deltas_ms) sum += d;
+  out.samples = deltas_ms.size();
+  out.frame_time_ms = sum / double(deltas_ms.size());
+  out.fps = out.frame_time_ms > 0.0 ? 1000.0 / out.frame_time_ms : 0.0;
+  std::sort(deltas_ms.begin(), deltas_ms.end());
+  out.median_ms = deltas_ms[deltas_ms.size() / 2];
+  out.p99_ms = deltas_ms[size_t(0.99 * double(deltas_ms.size() - 1))];
+  return out;
+}
+
+uint32_t Backend::width() const { return impl_->width; }
+uint32_t Backend::height() const { return impl_->height; }
+
+void* Backend::borrowed_device() const { return (__bridge void*)impl_->device; }
+void* Backend::borrowed_queue() const { return (__bridge void*)impl_->queue; }
+uint32_t Backend::window_number() const { return uint32_t(impl_->child.window.windowNumber); }
+std::string Backend::surface_description() const {
+  return Text([NSString stringWithFormat:@"window=%@ visible=%d occlusion=%lu\nchild=%@ hidden=%d bounds=%@\nparent=%@\nparent children=%@\nparent layer=%@ sublayers=%@\nowned layer=%@ sublayers=%@\n",
+      impl_->child.window,impl_->child.window.visible,(unsigned long)impl_->child.window.occlusionState,
+      impl_->child,impl_->child.hidden,NSStringFromRect(impl_->child.bounds),impl_->child.superview,
+      impl_->child.superview.subviews,impl_->child.superview.layer,impl_->child.superview.layer.sublayers,
+      impl_->layer,impl_->layer.sublayers]) + "layer frame=" + Text(NSStringFromRect(NSRectFromCGRect(impl_->layer.frame))) +
+      " bounds=" + Text(NSStringFromRect(NSRectFromCGRect(impl_->layer.bounds))) +
+      "\nwindow frame=" + Text(NSStringFromRect(impl_->child.window.frame)) +
+      " screen frame=" + Text(NSStringFromRect(impl_->child.window.screen.frame)) + "\n";
+}
+
+std::string Backend::device_name() const {
+  return Text(impl_->device.name);
+}
+
+bool Backend::Shutdown(std::string& error) {
+  if (!OnMainThread(error)) return false;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+    if (!impl_->initialized) return true;
+    // GPU execution completion alone does not prove the accounting callback ran.
+    for (auto& slot : impl_->slots)
+      if (slot.command) [slot.command waitUntilCompleted];
+    {
+      std::unique_lock<std::mutex> lock(impl_->book->mutex);
+      impl_->book->cv.wait(lock, [&] { return impl_->book->pending_callbacks == 0; });
+    }
+    error = impl_->Retire();  // Check/capture and release slots before detaching.
+    {
+      std::lock_guard<std::mutex> lock(impl_->book->mutex);
+      impl_->book->active = false;
+      ++impl_->book->generation;
+    }
+    impl_->book->cv.notify_all();
+    // Skipped drawables may never present; late callbacks use weak generation checks.
+    [impl_->child removeFromSuperview];
+    impl_->child.layer = nil;
+    impl_->layer.device = nil;
+    impl_->child = nil;
+    impl_->layer = nil;
+    impl_->queue = nil;
+    impl_->device = nil;
+    impl_->width = impl_->height = 0;
+    impl_->row_bytes = impl_->byte_count = 0;
+    impl_->initialized = false;
+    return error.empty();
+  }
+}
+
+}  // namespace cosmic::metal

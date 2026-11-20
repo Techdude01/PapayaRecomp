@@ -1,0 +1,334 @@
+#pragma once
+#import <Metal/Metal.h>
+#include "native_metal_timing.h"
+#include "native_metal_census.h"
+#include <string>
+#include <array>
+#include <vector>
+
+namespace cosmic::metal {
+// Owned by the guest executor. Resource-retaining command buffers keep encoded
+// attachments alive until the dependency boundary completes.
+struct SubmissionBatch {
+  // Persists across asynchronous commits. CPU fallback must also wait for
+  // submitted writers, not merely flush the currently open command buffer.
+  std::vector<std::pair<uint64_t,uint64_t>> guest_writes;
+  void MarkGuestWrite(uint64_t base,uint64_t size){
+    for(auto& r:guest_writes)if(r.first==base){r.second=std::max(r.second,base+size);return;}
+    guest_writes.emplace_back(base,base+size);
+  }
+  bool EnsureGuestMemoryReady(uint64_t base,uint64_t size,std::string& error){
+    for(const auto& r:guest_writes)if(base<r.second && base+size>r.first){
+      if(timing::active)++timing::active->counters.pending_gpu_fallback_syncs;
+      return Drain(error);
+    }
+    return true;
+  }
+  id<MTLCommandBuffer> command=nil;
+  id<MTLCommandQueue> queue=nil;
+  uint64_t batch_id=1;
+  id<MTLRenderCommandEncoder> render_encoder=nil;
+  id<MTLComputeCommandEncoder> compute_encoder=nil;
+  id<MTLTexture> current_render_target=nil;
+  id<MTLTexture> current_depth_target=nil;
+  id<MTLTexture> current_resolve_target=nil;
+  MTLStoreAction pending_color_store_action=MTLStoreActionStore;
+  bool depth_written=false;
+  bool stencil_written=false;
+  bool dedup_residency=true;
+
+  struct DeclaredResidency {
+    static constexpr size_t kCapacity = 256;
+    static constexpr size_t kMaxTracked = 128;
+    static_assert((kCapacity & (kCapacity - 1)) == 0, "Capacity must be power of two");
+
+    struct Entry {
+      void* resource_ptr = nullptr;
+      MTLResourceUsage usage = 0;
+      MTLRenderStages stages = 0;
+    };
+
+    struct TestResult {
+      bool already_covered = false;
+      bool saturated = false;
+      MTLResourceUsage declare_usage = 0;
+      MTLRenderStages declare_stages = 0;
+    };
+
+    std::array<Entry, kCapacity> table{};
+    size_t count = 0;
+    size_t saturation_count = 0;
+
+    void Reset() {
+      table.fill(Entry{});
+      count = 0;
+      saturation_count = 0;
+    }
+
+    static inline size_t HashPtr(void* ptr) noexcept {
+      uintptr_t u = reinterpret_cast<uintptr_t>(ptr);
+      return static_cast<size_t>((static_cast<uint32_t>(u >> 4) * 0x9e3779b9u) & (kCapacity - 1));
+    }
+
+    TestResult TestAndRecord(id<MTLResource> res, MTLResourceUsage usage, MTLRenderStages stages) {
+      if (!res) return {true, false, 0, 0};
+      void* ptr = (__bridge void*)res;
+      size_t idx = HashPtr(ptr);
+
+      for (size_t probe = 0; probe < kCapacity; ++probe) {
+        Entry& e = table[idx];
+        if (!e.resource_ptr) {
+          if (count >= kMaxTracked) {
+            ++saturation_count;
+            return {false, true, usage, stages};
+          }
+          e.resource_ptr = ptr;
+          e.usage = usage;
+          e.stages = stages;
+          ++count;
+          return {false, false, usage, stages};
+        }
+        if (e.resource_ptr == ptr) {
+          if ((e.usage & usage) == usage && (e.stages & stages) == stages) {
+            return {true, false, 0, 0};
+          }
+          e.usage |= usage;
+          e.stages |= stages;
+          return {false, false, e.usage, e.stages};
+        }
+        idx = (idx + 1) & (kCapacity - 1);
+      }
+      ++saturation_count;
+      return {false, true, usage, stages};
+    }
+
+    bool IsCovered(id<MTLResource> res, MTLResourceUsage usage, MTLRenderStages stages) const {
+      if (!res) return true;
+      void* ptr = (__bridge void*)res;
+      size_t idx = HashPtr(ptr);
+      for (size_t probe = 0; probe < kCapacity; ++probe) {
+        const Entry& e = table[idx];
+        if (!e.resource_ptr) return false;
+        if (e.resource_ptr == ptr) {
+          return (e.usage & usage) == usage && (e.stages & stages) == stages;
+        }
+        idx = (idx + 1) & (kCapacity - 1);
+      }
+      return false;
+    }
+
+    void Record(id<MTLResource> res, MTLResourceUsage usage, MTLRenderStages stages) {
+      TestAndRecord(res, usage, stages);
+    }
+  };
+
+  struct EncoderState {
+    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLDepthStencilState> dss = nil;
+    bool has_dss = false;
+    uint32_t stencil_ref_front = UINT32_MAX;
+    uint32_t stencil_ref_back = UINT32_MAX;
+    MTLViewport viewport{};
+    bool has_viewport = false;
+    MTLScissorRect scissor{};
+    bool has_scissor = false;
+    MTLWinding winding = MTLWindingClockwise;
+    bool has_winding = false;
+    MTLCullMode cull_mode = MTLCullModeNone;
+    bool has_cull_mode = false;
+    struct BlendColor { float r, g, b, a; } blend_color{};
+    bool has_blend_color = false;
+    struct DepthBias { float bias, slope, clamp; } depth_bias{};
+    bool has_depth_bias = false;
+    MTLTriangleFillMode fill_mode = MTLTriangleFillModeFill;
+    bool has_fill_mode = false;
+    id<MTLBuffer> bound_root = nil;
+    size_t bound_root_offset = SIZE_MAX;
+    id<MTLBuffer> bound_views = nil;
+    id<MTLBuffer> bound_samplers = nil;
+    bool has_base_resources = false;
+    id<MTLBuffer> bound_base_shared = nil;
+    id<MTLBuffer> bound_base_constants = nil;
+    size_t bound_views_offset = SIZE_MAX;
+    size_t bound_samplers_offset = SIZE_MAX;
+
+    DeclaredResidency residency;
+
+    void Reset() {
+      pipeline = nil;
+      dss = nil;
+      has_dss = false;
+      stencil_ref_front = UINT32_MAX;
+      stencil_ref_back = UINT32_MAX;
+      has_viewport = false;
+      has_scissor = false;
+      has_winding = false;
+      has_cull_mode = false;
+      has_blend_color = false;
+      has_depth_bias = false;
+      has_fill_mode = false;
+      bound_root = nil;
+      bound_root_offset = SIZE_MAX;
+      bound_views = nil;
+      bound_samplers = nil;
+      has_base_resources = false;
+      bound_base_shared = nil;
+      bound_base_constants = nil;
+      bound_views_offset = SIZE_MAX;
+      bound_samplers_offset = SIZE_MAX;
+      residency.Reset();
+    }
+  };
+
+  EncoderState encoder_state;
+
+  static constexpr size_t kFrames=32;
+  static constexpr size_t kIndexRingBytes = 4u << 20;
+  static constexpr size_t kConstantRingBytes = 16u << 20;
+  std::array<id<MTLCommandBuffer>,kFrames> pending{};
+  std::array<id<MTLBuffer>,kFrames> vertices{};
+  size_t vertex_offset=0;
+  std::array<id<MTLBuffer>,kFrames> indices{};
+  size_t index_offset=0;
+  std::array<id<MTLBuffer>,kFrames> constants{};
+  size_t constant_offset=0;
+  dispatch_semaphore_t in_flight=dispatch_semaphore_create(kFrames);
+
+  struct ConstantSlice {
+    id<MTLBuffer> buffer = nil;
+    size_t offset = 0;
+    uint8_t* cpu = nullptr;
+    uint64_t gpu = 0;
+  };
+  ConstantSlice AllocConstants(id<MTLDevice> d, size_t bytes, size_t align = 256) {
+    auto& ring = constants[batch_id % kFrames];
+    if (!ring) ring = [d newBufferWithLength:kConstantRingBytes options:MTLResourceStorageModeShared];
+    const size_t start = (constant_offset + (align - 1)) & ~(align - 1);
+    if (ring && start + bytes <= ring.length) {
+      constant_offset = start + bytes;
+      return {ring, start, static_cast<uint8_t*>(ring.contents) + start, ring.gpuAddress + start};
+    }
+    auto overflow = [d newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!overflow) return {};
+    return {overflow, 0, static_cast<uint8_t*>(overflow.contents), overflow.gpuAddress};
+  }
+  void EndCompute() {
+    if(compute_encoder)[compute_encoder endEncoding];
+    compute_encoder=nil;
+  }
+  void EndRender() {
+    if(render_encoder){
+      if(current_render_target && current_render_target.sampleCount > 1){
+        [render_encoder setColorStoreAction:pending_color_store_action atIndex:0];
+      }
+      if(current_depth_target){
+        [render_encoder setDepthStoreAction:depth_written ? MTLStoreActionStore : MTLStoreActionDontCare];
+        [render_encoder setStencilStoreAction:stencil_written ? MTLStoreActionStore : MTLStoreActionDontCare];
+      }
+      [render_encoder endEncoding];
+    }
+    render_encoder=nil;current_render_target=nil;current_depth_target=nil;current_resolve_target=nil;
+    pending_color_store_action=MTLStoreActionStore;
+    depth_written=false;stencil_written=false;
+    encoder_state.Reset();
+  }
+  bool Prepare(std::string& error) {
+    auto& old=pending[batch_id%kFrames];
+    if(old){
+      timing::Scope wait(timing::GpuWait);[old waitUntilCompleted];
+      if(old.status!=MTLCommandBufferStatusCompleted){error="Metal asynchronous batch failed: "+std::string(old.error.localizedDescription.UTF8String?:"unknown");return false;}
+      timing::Gpu(old.GPUStartTime,old.GPUEndTime);old=nil;
+    }
+    return true;
+  }
+  bool Flush(std::string& error,bool async=false) {
+    EndRender();
+    EndCompute();
+    if(!command)return true;
+    auto submitted=command;command=nil;queue=nil;
+    auto census = MetalGpuCensus::GetGlobalInstance();
+    std::shared_ptr<GpuSubmissionRecord> record = nullptr;
+    if (census && census->IsEnabled()) {
+      record = census->AllocateSubmissionRecord(MetalGpuCensus::encoding_frame_id, 0, false, 0);
+      if ([submitted respondsToSelector:@selector(setLabel:)]) {
+        submitted.label = @"GuestExecutor";
+      }
+    }
+    if(async){
+      if(timing::active)++timing::active->flushes_async;
+      dispatch_semaphore_wait(in_flight,DISPATCH_TIME_FOREVER);
+      auto semaphore=in_flight;
+      [submitted addCompletedHandler:^(id<MTLCommandBuffer> completed_cb){
+        if (record) {
+          uint64_t start_ns = 0, end_ns = 0;
+          if (completed_cb.status == MTLCommandBufferStatusCompleted) {
+            const CFTimeInterval start_s = completed_cb.GPUStartTime;
+            const CFTimeInterval end_s = completed_cb.GPUEndTime;
+            if (start_s > 0.0) start_ns = static_cast<uint64_t>(start_s * 1e9);
+            if (end_s > 0.0) end_ns = static_cast<uint64_t>(end_s * 1e9);
+          }
+          auto global_census = MetalGpuCensus::GetGlobalInstance();
+          if (global_census && global_census->IsEnabled()) {
+            global_census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(completed_cb.status));
+          }
+        }
+        dispatch_semaphore_signal(semaphore);
+      }];
+      pending[batch_id%kFrames]=submitted;[submitted commit];
+      ++batch_id;vertex_offset=0;index_offset=0;constant_offset=0;return true;
+    }
+    if(timing::active)++timing::active->flushes_sync;
+    timing::Scope wait(timing::GpuWait);
+    [submitted commit];[submitted waitUntilCompleted];wait.Stop();
+    if(submitted.status!=MTLCommandBufferStatusCompleted){error="Metal batched execution failed: "+std::string(submitted.error.localizedDescription.UTF8String?:"unknown");return false;}
+    timing::Gpu(submitted.GPUStartTime,submitted.GPUEndTime);
+    if (record) {
+      uint64_t start_ns = 0, end_ns = 0;
+      const CFTimeInterval start_s = submitted.GPUStartTime;
+      const CFTimeInterval end_s = submitted.GPUEndTime;
+      if (start_s > 0.0) start_ns = static_cast<uint64_t>(start_s * 1e9);
+      if (end_s > 0.0) end_ns = static_cast<uint64_t>(end_s * 1e9);
+      census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(submitted.status));
+    }
+    guest_writes.clear(); // This queue's older submissions are also complete.
+    ++batch_id;vertex_offset=0;index_offset=0;constant_offset=0;
+    return true;
+  }
+  bool Drain(std::string& error) {
+    bool ok=Flush(error);
+    for(auto& old:pending)if(old){
+      timing::Scope wait(timing::GpuWait);[old waitUntilCompleted];wait.Stop();
+      if(old.status!=MTLCommandBufferStatusCompleted){ok=false;error="Metal asynchronous batch failed";}
+      else timing::Gpu(old.GPUStartTime,old.GPUEndTime);
+      old=nil;
+    }
+    if(ok)guest_writes.clear();
+    return ok;
+  }
+};
+inline thread_local SubmissionBatch* active_submission=nullptr;
+struct SubmissionScope {
+  SubmissionBatch* previous;
+  explicit SubmissionScope(SubmissionBatch* batch):previous(active_submission){active_submission=batch;}
+  ~SubmissionScope(){active_submission=previous;}
+};
+inline id<MTLCommandBuffer> BatchCommand(id<MTLCommandQueue> queue,bool keep_render=false,bool keep_compute=false){
+  if(!active_submission)return [queue commandBuffer];
+  if(!keep_render)active_submission->EndRender();
+  if(!keep_compute)active_submission->EndCompute();
+  if(active_submission->command && active_submission->queue!=queue)return nil;
+  if(!active_submission->command){active_submission->queue=queue;active_submission->command=[queue commandBuffer];}
+  return active_submission->command;
+}
+inline bool FinishBatchCommand(id<MTLCommandBuffer> command,std::string& error,bool defer=false){
+  if(!command){error="Metal command allocation or batch queue mismatch";return false;}
+  if(active_submission && command==active_submission->command){
+    return defer || active_submission->Flush(error);
+  }
+  timing::Scope wait(timing::GpuWait);
+  if(timing::active)++timing::active->flushes_sync;
+  [command commit];[command waitUntilCompleted];wait.Stop();
+  if(command.status!=MTLCommandBufferStatusCompleted){error="Metal command failed";return false;}
+  timing::Gpu(command.GPUStartTime,command.GPUEndTime);return true;
+}
+}
