@@ -339,17 +339,6 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::xe_gpu_texture_
      levels = it->second.levels;
      return true;
    }
-   if (it->second.last_verified_batch != UINT64_MAX &&
-       it->second.head_probe == head_probe &&
-       it->second.tail_probe == tail_probe) {
-     it->second.last_verified_batch = current_batch;
-     timing::CountTextureVerificationHit();
-     timing::CountTextureHit();
-     timing::RecordTextureIdentity(uint32_t(fetch.base_address << 12), uint32_t(fetch.format), w, h);
-     out = it->second.texture;
-     levels = it->second.levels;
-     return true;
-   }
  }
 
  // Memory hash over all audited mip levels using streaming XXH3
