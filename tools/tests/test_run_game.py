@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import sys
 import subprocess
+import struct
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOL = Path(__file__).resolve().parents[1] / "run-game"
 runner = types.ModuleType("run_game")
@@ -19,6 +20,97 @@ importlib.machinery.SourceFileLoader("run_game", str(TOOL)).exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def test_native_metal_diagnostic_trigger_requires_stable_gameplay(self):
+        heavy = {"complete_present": True, "calls": {"draw": 280}}
+        self.assertFalse(runner.metal_diagnostic_ready([heavy] * 24))
+        self.assertTrue(runner.metal_diagnostic_ready([heavy] * 25))
+        self.assertFalse(runner.metal_diagnostic_ready([heavy] * 24 + [
+            {"complete_present": True, "calls": {"draw": 27}}]))
+        self.assertFalse(runner.metal_diagnostic_ready([heavy] * 24 + [
+            {"complete_present": False, "calls": {"draw": 280}}]))
+        profile = runner.profiles()["metal-regression-combined"]
+        self.assertTrue(profile["metal_combined_capture"])
+        self.assertEqual(profile["metal_trace_instruments"], ["Time Profiler"])
+        self.assertGreater(profile["cpu_sample_seconds"], 0)
+
+    def test_metal_replay_tail_requires_complete_stable_gameplay(self):
+        heavy = {"complete_present": True, "calls": {"draw": 280}}
+        rows = [heavy] * 110
+        self.assertFalse(runner.metal_replay_tail_ready(rows, None, 100))
+        self.assertFalse(runner.metal_replay_tail_ready(rows[:109], 10, 100))
+        self.assertTrue(runner.metal_replay_tail_ready(rows, 10, 100))
+        self.assertFalse(runner.metal_replay_tail_ready(rows[:-1] + [{"complete_present": False}], 10, 100))
+        self.assertFalse(runner.metal_replay_tail_ready(rows[:-1] + [{"complete_present": True, "calls": {"draw": 7}}], 10, 100))
+        profile = runner.profiles()["metal-resolve-verification"]
+        self.assertEqual(profile["metal_replay_tail_presents"], 100)
+        self.assertEqual(profile["metal_timing_presents"], 0)
+        self.assertEqual(profile["cvars"]["native_metal_scene_probe_frame"], 4294967295)
+
+    def test_authentic_metal_is_isolated_from_synthetic_and_defaults(self):
+        profiles = runner.profiles()
+        guest = profiles["metal-guest-startup"]
+        self.assertTrue(guest["metal_guest"])
+        self.assertFalse(guest["cvars"]["native_metal_lifecycle_probe"])
+        self.assertFalse(guest.get("metal_lifecycle_probe", False))
+        self.assertFalse(guest["replay"])
+        self.assertFalse(guest["visible"])
+        self.assertNotIn("native_metal_guest", profiles["play"]["cvars"])
+        self.assertNotIn("native_x_renderer_attribution_dir", guest["cvars"])
+        runner.resolve_diagnostic_paths(guest, Path("/tmp/guest-owned-test"))
+        self.assertEqual(guest["cvars"]["native_metal_guest_dir"], "/tmp/guest-owned-test/diagnostics")
+        regression = profiles["vulkan-default-regression"]
+        self.assertEqual(regression["kind"], "diagnostic")
+        self.assertNotIn("native_x_renderer_backend", regression["cvars"])
+        self.assertTrue(regression["cvars"]["native_x_renderer_aa_scratch_cache"])
+        self.assertTrue(regression["cvars"]["native_x_renderer_batch_vertex_requests"])
+
+    def test_textured_probe_is_bounded_separate_from_verified_replay(self):
+        profile = runner.profiles()["msc-textured-draw-probe"]
+        self.assertTrue(profile["textured_draw_probe"])
+        self.assertFalse(profile.get("single_draw_fixture", False))
+        self.assertFalse(profile["visible"])
+        self.assertEqual(profile["scale"], 1)
+        self.assertGreater(profile["timeout_seconds"], 0)
+        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_textured_probe"])
+        self.assertNotIn("native_x_renderer_offline_draw_textured_probe", runner.profiles()["play"]["cvars"])
+        with tempfile.TemporaryDirectory() as temp:
+            summary = runner.textured_draw_probe_summary(Path(temp), {"status": "captured"})
+            self.assertFalse(summary["valid_capture"])
+            self.assertFalse(summary["textured_replay_verified"])
+
+    def test_textured_fixture_uses_owned_diagnostics_and_does_not_change_play(self):
+        profile = runner.profiles()["msc-textured-draw-fixture"]
+        self.assertTrue(profile["single_draw_fixture"])
+        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_textured"])
+        self.assertFalse(profile["cvars"].get("native_x_renderer_offline_draw_textured_probe", False))
+        directory = Path("/tmp/textured-fixture-test")
+        runner.resolve_diagnostic_paths(profile, directory)
+        self.assertIn("--native_x_renderer_offline_draw_dir=/tmp/textured-fixture-test/diagnostics",
+                      runner.profile_arguments(profile, directory))
+        self.assertNotIn("native_x_renderer_offline_draw_textured", runner.profiles()["play"]["cvars"])
+
+    def test_vertex_fixture_is_bounded_and_does_not_change_play(self):
+        profile = runner.profiles()["msc-vertex-draw-fixture"]
+        self.assertTrue(profile["single_draw_fixture"])
+        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_vertex"])
+        self.assertFalse(profile["visible"])
+        self.assertEqual(profile["scale"], 1)
+        self.assertGreater(profile["timeout_seconds"], 0)
+        self.assertNotIn("native_x_renderer_offline_draw_vertex", runner.profiles()["play"]["cvars"])
+
+    def test_face_probe_uses_owned_artifact_path_in_launch_arguments(self):
+        profile = runner.profiles()["face-lod-720p-probe"]
+        self.assertFalse(profile["visible"])
+        self.assertEqual(profile["scale"], 1)
+        self.assertGreater(profile["timeout_seconds"], 0)
+        self.assertFalse(profile["cvars"]["native_x_renderer_pipeline_storage"])
+        directory = Path("/tmp/face-lod-test-run")
+        runner.resolve_diagnostic_paths(profile, directory)
+        args = runner.profile_arguments(profile, directory)
+        self.assertIn("--native_x_renderer_face_lod_dir=/tmp/face-lod-test-run/diagnostics", args)
+        self.assertFalse(any("{diagnostics}" in arg for arg in args))
+        self.assertNotIn("native_x_renderer_face_lod_dir", runner.profiles()["play"]["cvars"])
+
     def test_accepted_combo_defaults_and_explicit_diagnostic_overrides(self):
         profiles = runner.profiles()
         for flag in ("native_x_renderer_aa_scratch_cache", "native_x_renderer_batch_vertex_requests"):
@@ -498,6 +590,65 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(windows[1]["fully_within_capture"])
         self.assertEqual(windows[1]["phases"]["flush"]["ms_per_present"], 1.57)
 
+    def test_offline_draw_capture_paths_are_run_owned(self):
+        profile = runner.profiles()["msc-draw-fixture"]
+        self.assertFalse(profile["visible"])
+        self.assertTrue(profile["single_draw_fixture"])
+        self.assertGreater(profile["timeout_seconds"], 0)
+        self.assertNotIn("native_x_renderer_attribution_dir", profile["cvars"])
+        runner.resolve_diagnostic_paths(profile, Path("/fixture/run"))
+        self.assertEqual(profile["cvars"]["native_x_renderer_offline_draw_dir"], "/fixture/run/diagnostics")
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "diagnostics").mkdir()
+            (directory / "diagnostics/pixel.spv").touch()
+            summary = runner.single_draw_summary(directory, {"status": "captured"})
+            self.assertFalse(summary["valid_capture"])
+            self.assertIn("pixel.spv", summary["missing"])
+
+    def test_textured_summary_requires_every_declared_mip_and_constant_buffer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            diagnostics = directory / "diagnostics"
+            diagnostics.mkdir()
+            for name in ("vertices.bin", "state.bin", "pixel.spv", "pixel.ucode.le", "system.spirv.bin",
+                         "pixel-floats.bin", "initial.rgba", "reference.rgba"):
+                (diagnostics / name).write_bytes(b"synthetic")
+            runner.write_json(diagnostics / "capture.json", {"version": 2})
+            resources = bytearray(228)
+            struct.pack_into("<4I", resources, 0, 0x5253434D, 1, 2, 1)
+            for binding in range(2):
+                struct.pack_into("<16I", resources, 16 + binding * 64,
+                                 0, 1, binding, 71, 8, 4, 1, 2, 0, 2, 0, 1, 0, 0, 0, 0)
+                for mip, size in ((0, 16), (1, 8)):
+                    (diagnostics / f"texture-{binding}-0-{mip}.bin").write_bytes(bytes(size))
+            (diagnostics / "resources.bin").write_bytes(resources)
+            (diagnostics / "fetch.bin").write_bytes(bytes(768))
+            (diagnostics / "bool-loop.bin").write_bytes(bytes(160))
+            self.assertTrue(runner.single_draw_summary(directory, {"status": "captured"})["valid_capture"])
+            (diagnostics / "texture-1-0-1.bin").write_bytes(bytes(7))
+            result = runner.single_draw_summary(directory, {"status": "captured"})
+            self.assertFalse(result["valid_capture"])
+            self.assertIn("texture-1-0-1.bin", result["missing"])
+            (diagnostics / "texture-1-0-1.bin").write_bytes(bytes(8))
+            (diagnostics / "fetch.bin").write_bytes(bytes(767))
+            self.assertIn("fetch.bin", runner.single_draw_summary(directory, {"status": "captured"})["missing"])
+            (diagnostics / "fetch.bin").write_bytes(bytes(768))
+            runner.write_json(diagnostics / "capture.json", {"version": 3})
+            for name in ("vertex.ucode.le", "vertex.spv", "post-vs.bin"):
+                (diagnostics / name).write_bytes(b"synthetic")
+            (diagnostics / "vertex-floats.bin").write_bytes(bytes(16))
+            inputs = bytearray(120)
+            struct.pack_into("<II", inputs, 0, 0x3356534D, 1)
+            struct.pack_into("<II", inputs, 48, 1, 2)
+            for i in range(2):
+                struct.pack_into("<3I", inputs, 96 + i * 12, 95 - i, 4096 + i * 4096, 16)
+                (diagnostics / f"vertex-range-{i}.bin").write_bytes(bytes(16))
+            (diagnostics / "vertex-inputs.bin").write_bytes(inputs)
+            self.assertTrue(runner.single_draw_summary(directory, {"status": "captured"})["valid_capture"])
+            (diagnostics / "vertex-range-1.bin").write_bytes(bytes(15))
+            self.assertIn("vertex-range-1.bin", runner.single_draw_summary(directory, {"status": "captured"})["missing"])
+
     def test_cleanup_never_signals_unrelated_pid(self):
         with patch.object(runner, "game_processes", return_value={42: "/other/cosmicR.app/Contents/MacOS/cosmicR"}), \
              patch.object(runner.os, "kill") as kill:
@@ -585,6 +736,299 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(runner.read_json(directory / "manifest.json")["status"], "captured" if completes and trace_success else "failed")
                 if not trace_success:
                     self.assertIn("Instruments trace missing or failed; inspect metal-trace-command.log", runner.read_json(directory / "summary.json")["issues"])
+
+
+class MetalLifecycleTests(unittest.TestCase):
+    def artifacts(self, directory, **changes):
+        diagnostics = directory / "diagnostics"
+        diagnostics.mkdir(exist_ok=True)
+        result = {"schema": 1, "backend": "metal", "synthetic": True, "guest_started": False,
+                  "success": True, "cleanup_complete": True, "submitted": 24, "completed": 24,
+                  "presented": 0, "in_flight": 0, "sizes": [[1280, 720], [960, 540], [1280, 720]],
+                  "suspension_verified": True, "error": ""} | changes
+        runner.write_json(diagnostics / "metal-lifecycle.json", result)
+        sizes = ((1280, 720), (960, 540), (1280, 720))
+        (diagnostics / "frames.jsonl").write_text(''.join(json.dumps({
+            "frame": i + 1, "width": sizes[i // 8][0], "height": sizes[i // 8][1],
+            "pixels_match": True, "error": ""}) + '\n' for i in range(24)))
+        for i, (width, height) in enumerate(sizes):
+            color = b"\x00\x00\xff" if i == 1 else b"\x00\xff\x00"
+            (diagnostics / f"capture-{i}.ppm").write_bytes(
+                f"P6\n{width} {height}\n255\n".encode() + color * (width * height))
+
+    def manifest(self):
+        return {"status": "captured", "exit_status": 0, "settings": runner.profiles()["metal-lifecycle"]}
+
+    def package_fixture(self, build):
+        from runtime_identity import package_identity
+        macos = build / "cosmicR.app/Contents/MacOS"
+        macos.mkdir(parents=True)
+        (macos / "logs").mkdir()
+        for name, source in (("cosmicR", build / "cosmic_destruct"),
+                             ("librexruntime.dylib", build / "librexruntime.dylib"),
+                             ("librexgpu-xenos.dylib", build / "librexgpu-xenos.dylib"),
+                             ("libvulkan.1.dylib", build / "vulkan/lib/libvulkan.1.dylib")):
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(name.encode())
+            (macos / name).write_bytes(source.read_bytes())
+        (macos.parent / "Info.plist").write_text("synthetic plist")
+        (macos / "cosmic_destruct.toml").write_text('cosmic_launcher = true\n')
+        entitlements = build / "entitlements.fixture"
+        entitlements.write_text("synthetic entitlements")
+        return macos, package_identity(build, macos, entitlements, runner.ROOT / "tools/package-app")
+
+    def test_profiles_have_only_explicit_metal_cvars_and_preserve_guest_defaults(self):
+        config = runner.tomllib.loads((runner.ROOT / "tools/run-profiles.toml").read_text())
+        config["defaults"]["cvars"]["gpu_plugin"] = "poisoned guest default"
+        with patch.object(runner.tomllib, "loads", return_value=config):
+            profiles = runner.profiles()
+        for name in ("metal-lifecycle", "metal-lifecycle-visible"):
+            profile = profiles[name]
+            self.assertEqual(profile["cvars"], config["profiles"][name]["cvars"])
+            self.assertFalse(profile["replay"])
+            self.assertEqual(profile["trace"], "")
+            self.assertEqual(profile["cooldown_seconds"], 0)
+            self.assertEqual(profile["frames"], 0 if profile["visible"] else 24)
+            self.assertEqual(profile["timeout_seconds"], 0 if profile["visible"] else 60)
+        self.assertEqual(profiles["play"]["cvars"]["gpu_plugin"], "poisoned guest default")
+        self.assertNotIn("native_metal_lifecycle_probe", profiles["play"]["cvars"])
+
+    def test_validation_rejects_guest_flags_and_visible_timer(self):
+        for key, value in (("gpu_plugin", "xenos"), ("input_replay_path", "/trace"),
+                           ("native_x_renderer_backend", "vulkan"), ("cosmic_launcher", True)):
+            profile = runner.profiles()["metal-lifecycle"]
+            profile["cvars"][key] = value
+            with self.assertRaises(ValueError):
+                runner.validate_metal_profile("test", profile)
+        profile = runner.profiles()["metal-lifecycle-visible"]
+        profile["timeout_seconds"] = 60
+        with self.assertRaises(ValueError):
+            runner.validate_metal_profile("test", profile)
+        profile = runner.profiles()["metal-lifecycle"]
+        profile["cvars"]["native_metal_probe_device_failure"] = True
+        runner.validate_metal_profile("test-failure", profile)
+
+    def test_argv_is_no_guest_and_diagnostics_are_owned(self):
+        profile = runner.profiles()["metal-lifecycle"]
+        runner.resolve_diagnostic_paths(profile, Path("/tmp/metal run"))
+        argv = runner.profile_arguments(profile, Path("/tmp/metal run"))
+        self.assertIn("--native_metal_probe_dir=/tmp/metal run/diagnostics", argv)
+        self.assertIn("--native_metal_probe_frames=24", argv)
+        self.assertIn("--cosmic_launcher=false", argv)
+        self.assertFalse(any(any(word in arg for word in ("gpu_plugin", "vulkan", "input_replay", "bench", "game_data")) for arg in argv))
+        self.assertEqual(len(argv), len(set(arg.split("=", 1)[0] for arg in argv)))
+
+    def test_environment_and_packaging_exclude_global_launch_controls(self):
+        inherited = {"NXR_STOP_FRAME": "1", "SDL_AUDIODRIVER": "dummy", "EXTRA_ARGS": "--guest=true",
+                     "VK_LAYER_PATH": "/wrong", "VULKAN_SDK": "/wrong", "MVK_CONFIG_TRACE_VULKAN_CALLS": "1",
+                     "MTL_HUD_ENABLED": "1", "MTL_CAPTURE_ENABLED": "1", "DYLD_LIBRARY_PATH": "/wrong",
+                     "KOSMICKRISP_LIB": "/wrong", "PACKAGE_IDENTITY_PATH": "/wrong"}
+        with patch.dict(runner.os.environ, inherited, clear=True):
+            self.assertEqual(runner.metal_environment(), {"MTL_HUD_ENABLED": "0"})
+        command = runner.metal_package_command()
+        self.assertEqual(command[:2], ["/bin/bash", "-c"])
+        self.assertEqual(command[3], str(runner.ROOT / "tools/package-app"))
+        self.assertIn('"$ROOT/tools/runtime_identity.py"', command[2])
+        self.assertNotIn("ln -sfn", command[2])
+        self.assertNotIn("MOVED_TO_cosmicR.txt", command[2])
+        with patch.object(Path, "read_text", return_value="changed recipe without local boundary"):
+            with self.assertRaisesRegex(ValueError, "boundary changed"):
+                runner.metal_package_command()
+        moved = 'ln -sfn "$APP" /Applications/cosmicR.app\n# /Applications links for Launch Services / Game Mode discovery\n'
+        with patch.object(Path, "read_text", return_value=moved):
+            with self.assertRaisesRegex(ValueError, "shared-path operations"):
+                runner.metal_package_command()
+
+    def test_success_offscreen_reports_no_display_presentation_without_failing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.artifacts(directory)
+            summary = runner.inspect_capture(directory, self.manifest())
+            self.assertTrue(summary["valid_capture"], summary["issues"])
+            self.assertFalse(summary["display_presented"])
+            self.assertFalse(summary["guest_started"])
+            self.assertFalse(summary["benchmark"])
+            self.artifacts(directory, presented=7)
+            self.assertTrue(runner.metal_lifecycle_summary(directory, self.manifest())["display_presented"])
+
+    def test_result_requires_success_cleanup_drain_suspension_sizes_and_normal_exit(self):
+        for changes in ({"success": False, "error": "device initialization failed", "submitted": 0, "completed": 0},
+                        {"cleanup_complete": False}, {"guest_started": True}, {"in_flight": 1},
+                        {"completed": 23}, {"submitted": 0, "completed": 0}, {"submitted": 25, "completed": 25},
+                        {"presented": 25}, {"suspension_verified": False}, {"sizes": [[1280, 720]]},
+                        {"error": "pixel mismatch"}, {"backend": "vulkan"}, {"schema": 2}, {"completed": True}):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                self.artifacts(directory, **changes)
+                summary = runner.metal_lifecycle_summary(directory, self.manifest())
+                self.assertFalse(summary["valid_capture"])
+                self.assertTrue(summary["issues"])
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.artifacts(directory)
+            for code in (None, -15, 1):
+                manifest = self.manifest() | {"exit_status": code}
+                self.assertFalse(runner.metal_lifecycle_summary(directory, manifest)["valid_capture"])
+
+    def test_missing_malformed_result_frames_and_pixel_payload_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.assertFalse(runner.metal_lifecycle_summary(directory, self.manifest())["valid_capture"])
+            for name, invalid in (("metal-lifecycle.json", b"{"), ("metal-lifecycle.json", b"[]"),
+                                  ("frames.jsonl", b""), ("frames.jsonl", b"{bad}\n"),
+                                  ("capture-0.ppm", b"P6\n1280 720\n255\n\x00"),
+                                  ("capture-1.ppm", b"P6\n1 1\n255\n\x00\x00\x00")):
+                self.artifacts(directory)
+                (directory / "diagnostics" / name).write_bytes(invalid)
+                self.assertFalse(runner.metal_lifecycle_summary(directory, self.manifest())["valid_capture"], name)
+            self.artifacts(directory)
+            (directory / "diagnostics/capture-2.ppm").unlink()
+            self.assertFalse(runner.metal_lifecycle_summary(directory, self.manifest())["valid_capture"])
+
+    def test_false_pixel_attestation_missing_frame_and_wrong_clear_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for mutation in ("failed", "missing", "wrong_color"):
+                self.artifacts(directory)
+                diagnostics = directory / "diagnostics"
+                if mutation == "wrong_color":
+                    path = diagnostics / "capture-0.ppm"
+                    payload = bytearray(path.read_bytes())
+                    payload[-1] ^= 1
+                    path.write_bytes(payload)
+                else:
+                    path = diagnostics / "frames.jsonl"
+                    frames = [json.loads(line) for line in path.read_text().splitlines()]
+                    if mutation == "missing":
+                        frames.pop()
+                    else:
+                        frames[0]["pixels_match"] = False
+                    path.write_text(''.join(json.dumps(frame) + '\n' for frame in frames))
+                self.assertFalse(runner.metal_lifecycle_summary(directory, self.manifest())["valid_capture"], mutation)
+
+    def test_build_identity_is_exact_verified_inputs_and_source_delta_is_retained(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            build, directory = root / "build", root / "run"
+            directory.mkdir()
+            macos, identity = self.package_fixture(build)
+            runner.write_json(directory / "build-identity.json", identity)
+            self.assertEqual(runner.metal_build_identity(build, macos, directory), identity)
+            (build / "cosmic_destruct").write_bytes(b"changed code")
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                runner.metal_build_identity(build, macos, directory)
+            (root / "src").mkdir()
+            for name in ("native_metal_backend.mm", "native_metal_backend.h", "cosmic_destruct_app.h", "main.cpp"):
+                (root / "src" / name).write_text(name)
+            (build / "CMakeCache.txt").write_text("build options")
+            with patch.object(runner, "ROOT", root):
+                first = runner.metal_source_identity(build)
+                (root / "src/native_metal_backend.mm").write_text("candidate source change")
+                second = runner.metal_source_identity(build)
+            self.assertIn("src/cosmic_destruct_app.h", first["source_hashes"])
+            self.assertIn("src/native_metal_backend.h", first["source_hashes"])
+            self.assertNotEqual(first["source_hashes"], second["source_hashes"])
+            self.assertEqual(first["build_input_hashes"]["CMakeCache.txt"], runner.digest(build / "CMakeCache.txt"))
+
+    def test_managed_route_never_verifies_game_waits_for_shutdown_and_owns_cleanup(self):
+        for mode in ("hidden", "nonzero", "timeout", "visible"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                build, runs = root / "build", root / "runs"
+                macos, identity = self.package_fixture(build)
+                process = Mock(pid=42, returncode=None)
+                process.poll.side_effect = lambda: process.returncode
+                args = types.SimpleNamespace(build_dir=build)  # No trace/game_data exists or is accessed.
+                profile = runner.profiles()["metal-lifecycle-visible" if mode == "visible" else "metal-lifecycle"]
+
+                def execute(command, **kwargs):
+                    if command[:2] == ["/bin/bash", "-c"]:
+                        env = kwargs["env"]
+                        self.assertEqual(env["LAUNCH_MANAGED"], "1")
+                        runner.write_json(Path(env["PACKAGE_IDENTITY_PATH"]), identity)
+                    elif command[0] == "/usr/bin/open":
+                        self.assertEqual(kwargs["cwd"], macos)
+                        self.assertNotIn("timeout", kwargs)
+                        self.assertNotIn("-W", command)
+                        self.assertEqual(command[2], str(build / "cosmicR.app"))
+                    else:
+                        self.assertEqual(command[0], "/usr/bin/codesign")
+                    return subprocess.CompletedProcess(command, 0, stdout="fixture signature", stderr="")
+
+                def wait(timeout):
+                    if mode == "timeout" and timeout == 60:
+                        raise subprocess.TimeoutExpired("owned child", timeout)
+                    process.returncode = -15 if mode == "timeout" else 1 if mode == "nonzero" else 0
+                    directory = Path(runner.read_json(runs / "latest.json")["directory"])
+                    self.artifacts(directory)
+                    return process.returncode
+                process.wait.side_effect = wait
+                with patch.object(runner, "RUNS", runs), patch.object(runner, "power_state", return_value="AC Power"), \
+                     patch.object(runner, "game_processes", return_value={}), patch.object(runner, "current_driver_pin") as pin, \
+                     patch.object(runner.subprocess, "run", side_effect=execute), patch.object(runner.subprocess, "Popen", return_value=process) as popen, \
+                     patch.object(runner, "stop_owned_process") as guest_stop, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = runner.run_profile("metal-lifecycle-visible" if mode == "visible" else "metal-lifecycle", profile, args)
+                    self.assertEqual(code, 0 if mode in ("hidden", "visible") else 1)
+                    pin.assert_not_called()
+                    guest_stop.assert_not_called()
+                    if mode == "visible":
+                        popen.assert_not_called()
+                        process.wait.assert_not_called()
+                        process.terminate.assert_not_called()
+                    else:
+                        self.assertEqual(popen.call_args.kwargs["cwd"], macos)
+                        self.assertEqual(popen.call_args.args[0][0], str(macos / "cosmicR"))
+                        self.assertEqual(popen.call_args.kwargs["stdout"].name, str(Path(runner.read_json(runs / "latest.json")["directory"]) / "process.log"))
+                        process.wait.assert_any_call(timeout=60)
+                        if mode == "timeout":
+                            process.terminate.assert_called_once()
+                            process.wait.assert_any_call(timeout=3)
+                        else:
+                            process.terminate.assert_not_called()
+                directory = Path(runner.read_json(runs / "latest.json")["directory"])
+                manifest = runner.read_json(directory / "manifest.json")
+                self.assertEqual(manifest["build_identity"], identity)
+                self.assertIn("package_signature", manifest)
+                self.assertEqual(manifest["driver_identity"]["provider"], "Apple")
+                self.assertNotIn("driver_pin", manifest)
+                self.assertNotIn("game_sha256", manifest)
+                self.assertFalse((directory / "verify-game.txt").exists())
+                self.assertFalse(manifest["guest_started"])
+                summary = runner.read_json(directory / "summary.json")
+                if mode == "visible":
+                    self.assertEqual(manifest["status"], "interactive-launched")
+                    self.assertFalse(summary["valid_capture"])
+                    self.assertFalse(summary["capture_expected"])
+                    self.assertTrue((directory / "launch.json").is_file())
+                else:
+                    self.assertEqual(summary["valid_capture"], mode == "hidden")
+
+    def test_metal_summary_cli_uses_lifecycle_result_not_replay_benchmark_metrics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.artifacts(directory)
+            runner.write_json(directory / "manifest.json", self.manifest() | {"profile": "metal-lifecycle"})
+            output = io.StringIO()
+            with patch.object(sys, "argv", [str(TOOL), "summary", str(directory)]), contextlib.redirect_stdout(output):
+                self.assertEqual(runner.main(), 0)
+            summary = json.loads(output.getvalue())["summary"]
+            self.assertTrue(summary["valid_capture"])
+            self.assertFalse(summary["benchmark"])
+            self.assertNotIn("mean_ms", summary)
+
+    def test_metal_plan_is_no_guest_and_does_not_launch(self):
+        output = io.StringIO()
+        with patch.object(sys, "argv", [str(TOOL), "plan", "metal-lifecycle"]), \
+             patch.object(runner, "run_profile") as launch, patch.object(runner, "power_state") as power, contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(), 0)
+        plan = json.loads(output.getvalue())
+        self.assertIsNone(plan["game_data"])
+        self.assertIsNone(plan["trace"])
+        self.assertFalse(plan["game_verification"])
+        self.assertFalse(plan["guest_started"])
+        self.assertFalse(plan["benchmark"])
+        launch.assert_not_called()
+        power.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Summarize managed Metal diagnostic wall/GPU timings, never benchmark them."""
+import argparse
+import json
+import statistics
+from pathlib import Path
+
+
+def envelope_stats(records):
+    """Elapsed buffer envelopes, never GPU busy time or display FPS."""
+    spans = sorted((r["gpu_start_ns"], r["gpu_end_ns"]) for r in records)
+    if not spans:
+        return {"buffer_count": 0, "mean_completion_spacing_ms": None}
+    union = 0
+    last_end = 0
+    for start, end in spans:
+        union += max(0, end - max(start, last_end))
+        last_end = max(last_end, end)
+    ends = sorted(end for _, end in spans)
+    total = sum(end - start for start, end in spans) / 1e6
+    return {
+        "buffer_count": len(spans), "sum_envelopes_ms": total,
+        "mean_envelope_ms": total / len(spans), "envelope_union_ms": union / 1e6,
+        "mean_completion_spacing_ms": (ends[-1] - ends[0]) / (len(ends) - 1) / 1e6 if len(ends) > 1 else None,
+        "overlapping_adjacent_pairs": sum(a[1] > b[0] for a, b in zip(spans, spans[1:])),
+        "adjacent_pairs": len(spans) - 1,
+    }
+
+
+def gpu_streams(diagnostics, selected):
+    path = diagnostics / "gpu-census.jsonl"
+    if not path.exists():
+        return {"available": False, "reason": "gpu-census.jsonl absent"}
+    ids = {r["frame"] for r, _ in selected if "frame" in r}
+    executor, presentation = [], []
+    invalid = 0
+    with path.open() as census:
+        for line in census:
+            record = json.loads(line)
+            if record.get("type") != "submission":
+                continue
+            start, end = record.get("gpu_start_ns", 0), record.get("gpu_end_ns", 0)
+            if start <= 0 or end < start:
+                invalid += 1
+                continue
+            if record.get("presentation") is False and record.get("frame") in ids:
+                executor.append(record)
+            elif record.get("presentation") is True:
+                presentation.append(record)
+    if executor:
+        start = min(r["gpu_start_ns"] for r in executor)
+        end = max(r["gpu_end_ns"] for r in executor)
+        # Presentation IDs are NOT guest frame IDs. Select by timestamp overlap.
+        presentation = [r for r in presentation if r["gpu_start_ns"] < end and r["gpu_end_ns"] > start]
+    else:
+        presentation = []
+    return {"available": True, "executor": envelope_stats(executor),
+            "presentation": envelope_stats(presentation), "invalid_timestamp_records": invalid,
+            "executor_selected_by": "original guest frame IDs, not ring-reclaim observation frame",
+            "presentation_selected_by": "timestamp overlap with executor window; independent ID namespace",
+            "note": "Envelope union is not GPU busy time; completion spacing is not displayed FPS."}
+
+
+def summarize(run: Path, skip: int, tail: int = 0):
+    diagnostics = run / "diagnostics"
+    rows = [json.loads(line) for line in (diagnostics / "frame-timing.jsonl").read_text().splitlines()]
+    completed = [row for row in rows if row["complete_present"]]
+    selected = []
+    captures = 0
+    for row in completed[skip:]:
+        p = diagnostics / f"present-{row['last_sequence']}" / "present-timing.json"
+        present = json.loads(p.read_text()) if p.exists() else {}
+        if present.get("window_capture_wait_ms", 0) > 0:
+            captures += 1
+            continue
+        selected.append((row, present))
+    if not selected:
+        raise ValueError("no complete intervals after skip/capture exclusions")
+    if tail:
+        selected = selected[-tail:]
+
+    def stats(values):
+        values = list(values)
+        return {"mean": statistics.mean(values), "median": statistics.median(values), "max": max(values)}
+
+    intervals = [r["interval_ms"] for r, _ in selected]
+    wall = {key: stats(r["cpu_wall_ms_inclusive"].get(key, 0) for r, _ in selected)
+            for key in selected[0][0]["cpu_wall_ms_inclusive"]}
+    present_keys = {k for _, p in selected for k in p if k.endswith("_ms")}
+    return {
+        "run": str(run), "diagnostic_not_benchmark": True,
+        "completed_presents": len(completed), "selected_intervals": len(selected),
+        "skipped_initial_presents": skip, "excluded_window_captures": captures,
+        "incomplete_records": len(rows) - len(completed),
+        "interval_ms": stats(intervals), "aggregate_guest_present_fps": 1000 / statistics.mean(intervals),
+        "cpu_wall_ms_inclusive": wall,
+        "outside_executor_ms": stats(r["outside_executor_ms"] for r, _ in selected),
+        "snapshot_mib_per_frame": stats(r["snapshot_bytes"] / (1024 * 1024) for r, _ in selected),
+        "executor_gpu_execution_ms": stats(r["gpu_execution_ms"] for r, _ in selected),
+        "executor_command_buffer_envelope_ms": stats(r.get("executor_command_buffer_envelope_ms", r["gpu_execution_ms"]) for r, _ in selected),
+        "gpu_timestamped_buffers": sum(r["gpu_timestamped_buffers"] for r, _ in selected),
+        "gpu_completed_buffers": sum(r["gpu_completed_buffers"] for r, _ in selected),
+        "gpu_submission_streams": gpu_streams(diagnostics, selected),
+        "present_cpu_ms": {key: stats(p[key] for _, p in selected if key in p) for key in sorted(present_keys)},
+        "cautions": ["Inclusive child scopes overlap parents; do not sum all metrics.",
+                     "GPU time overlaps CPU waits and excludes drawable GPU work on the UI thread.",
+                     "GPU timestamp absence is recorded separately, not inferred as zero cost.",
+                     "FPS is guest Present cadence, not positive drawable/display refresh rate.",
+                     "Readbacks, synchronous snapshots, compilation and diagnostic I/O perturb timings."],
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--skip", type=int, default=5, help="exclude initial complete Presents (default 5)")
+    parser.add_argument("--tail", type=int, default=0, help="select final N eligible intervals (default all)")
+    args = parser.parse_args()
+    if args.skip < 0 or args.tail < 0:
+        parser.error("--skip and --tail must be nonnegative")
+    print(json.dumps(summarize(args.run, args.skip, args.tail), indent=2))

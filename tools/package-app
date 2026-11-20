@@ -66,6 +66,13 @@ chmod +x "$MACOS/cosmicR"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
 cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
+# Experimental live Metal: retain the already-pinned milestone-1 converter
+# libraries required by the executable. No download or dependency update.
+if otool -L "$MACOS/cosmicR" | grep -q '@rpath/libdxilconv.dylib'; then
+  MSC_ROOT="$ROOT/out/research/macXenos/third_party"
+  cp "$MSC_ROOT/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib" "$MACOS/libdxilconv.dylib"
+  cp "$MSC_ROOT/metal-shader-converter/lib/libmetalirconverter.dylib" "$MACOS/libmetalirconverter.dylib"
+fi
 
 # Ship a self-contained ICD that points at Astris (absolute path already in trial-icd)
 cp "$ICD" "$MACOS/kosmickrisp_icd.json"
@@ -111,7 +118,9 @@ ensure("vulkan_driver", '"kosmickrisp"')
 ensure("native_x_renderer", "true")
 ensure("cosmic_launcher", "true")
 ensure("native_x_renderer_resolution_scale", os.environ.get("NATIVE_X_SCALE", "1"))
-ensure("native_x_renderer_specialize_texture_constants", "true")
+ensure("native_x_renderer_specialize_texture_constants", "false")
+ensure("native_metal_defer_full_clears", "true")
+ensure("native_metal_dedup_residency", "true")
 ensure("native_x_renderer_retain_unused_color", "true")
 ensure("native_x_renderer_early_z_with_alpha", "false")
 ensure("vulkan_elide_intermediate_depth_transfers", "false")

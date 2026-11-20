@@ -15,6 +15,7 @@ import shutil
 import signal
 import shlex
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -61,7 +62,9 @@ def read_json(path: Path) -> dict:
 
 
 def write_json(path: Path, value: dict | list) -> None:
-    path.write_text(json.dumps(value, indent=2) + "\n")
+    temp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    temp.write_text(json.dumps(value, indent=2) + "\n")
+    temp.replace(path)
 
 
 def digest(path: Path) -> str:
@@ -75,6 +78,24 @@ def profiles() -> dict:
     for name, overrides in config["profiles"].items():
         merged = config["defaults"] | overrides
         merged["cvars"] = config["defaults"]["cvars"] | overrides.get("cvars", {})
+        if merged.get("metal_lifecycle_probe", False):
+            # Metal probes have no guest renderer, replay, or benchmark defaults.
+            merged["cvars"] = dict(overrides.get("cvars", {}))
+            validate_metal_profile(name, merged)
+            result[name] = merged
+            continue
+        if merged.get("metal_guest", False):
+            required = {"native_x_renderer_backend": "metal", "native_metal_guest": True,
+                        "native_metal_lifecycle_probe": False, "cosmic_launcher": False}
+            allows_replay = (merged["kind"] == "diagnostic" and not merged["visible"] and bool(merged["timeout_seconds"]) and bool(merged["frames"])) or \
+                            (merged["kind"] == "interactive" and merged["visible"] and merged["timeout_seconds"] == 0)
+            if (merged["kind"] != ("interactive" if merged["visible"] else "diagnostic") or
+                    (merged["replay"] and not allows_replay) or
+                    any(merged["cvars"].get(k) != v for k, v in required.items()) or
+                    merged["cvars"].get("native_metal_guest_dir") != "{diagnostics}"):
+                raise ValueError(f"{name}: authentic Metal must be an isolated fail-closed guest diagnostic")
+            if merged["cvars"].get("native_x_renderer_attribution_dir") == "":
+                merged["cvars"].pop("native_x_renderer_attribution_dir")
         if merged.get("launcher_ui", False):
             if not merged["visible"] or merged["replay"] or merged["kind"] != "interactive":
                 raise ValueError(f"{name}: launcher UI must be visible, interactive and without replay")
@@ -98,7 +119,8 @@ def profiles() -> dict:
         if sample_seconds and (merged["visible"] or merged["kind"] != "diagnostic" or not 1 <= sample_seconds <= 10):
             raise ValueError(f"{name}: CPU sampling must be a bounded hidden diagnostic")
         metal_seconds = merged.get("metal_trace_seconds", 0)
-        if metal_seconds and (merged["visible"] or merged["kind"] != "diagnostic" or not 1 <= metal_seconds <= 15 or sample_seconds):
+        if metal_seconds and (merged["visible"] or merged["kind"] != "diagnostic" or not 1 <= metal_seconds <= 15 or
+                              (sample_seconds and not merged.get("metal_combined_capture"))):
             raise ValueError(f"{name}: Metal tracing must be a bounded hidden diagnostic without a CPU sampler")
         instruments = merged.get("metal_trace_instruments", [])
         if not isinstance(instruments, list) or any(value != "Time Profiler" for value in instruments) or (instruments and not metal_seconds):
@@ -107,7 +129,7 @@ def profiles() -> dict:
             raise ValueError(f"{name}: unsupported Metal profiling template")
         if not 30 <= merged.get("metal_trace_save_seconds", 90) <= 600:
             raise ValueError(f"{name}: trace saving must be bounded to 30..600 seconds")
-        if merged.get("startup_capture") and merged["cvars"].get("native_x_renderer_attribution_dir") == "":
+        if (merged.get("startup_capture") or merged.get("single_draw_fixture")) and merged["cvars"].get("native_x_renderer_attribution_dir") == "":
             merged["cvars"].pop("native_x_renderer_attribution_dir")
         if name == PINK_PROFILE:
             # SDK's --name= parser consumes the next flag. Omit only this
@@ -124,6 +146,32 @@ def profiles() -> dict:
     return result
 
 
+def validate_metal_profile(name: str, profile: dict) -> None:
+    visible = profile["visible"]
+    required = {"native_x_renderer_backend": "metal", "native_metal_lifecycle_probe": True,
+                "native_metal_probe_frames": 0 if visible else 24,
+                "cosmic_launcher": False, "hidden_window": not visible, "fullscreen": False,
+                "show_fps": False, "window_width": 1280, "window_height": 720}
+    cvars = profile["cvars"]
+    allowed = required.keys() | {"native_metal_probe_dir", "native_metal_probe_device_failure"}
+    if (not profile.get("metal_lifecycle_probe") or type(visible) is not bool or
+            profile["kind"] != ("interactive" if visible else "diagnostic") or
+            profile["replay"] or profile.get("record") or profile.get("launcher_ui") or
+            profile["fullscreen"] or profile["trace"] or profile.get("capture_ppm") or
+            profile["frames"] != (0 if visible else 24) or
+            profile["timeout_seconds"] != (0 if visible else 60) or
+            profile["settle_frames"] != 0 or profile["cooldown_seconds"] != 0 or
+            profile.get("cpu_sample_seconds") or profile.get("metal_trace_seconds") or
+            profile.get("metal_trace_instruments") or profile.get("startup_capture") or
+            profile.get("single_draw_fixture") or profile.get("textured_draw_probe")):
+        raise ValueError(f"{name}: Metal lifecycle probes must be isolated, hidden/bounded or visible/unlimited")
+    if (cvars.keys() - allowed or any(type(cvars.get(k)) is not type(v) or cvars[k] != v
+                                    for k, v in required.items()) or
+            not isinstance(cvars.get("native_metal_probe_dir"), str) or not cvars["native_metal_probe_dir"] or
+            type(cvars.get("native_metal_probe_device_failure", False)) is not bool):
+        raise ValueError(f"{name}: invalid or guest-related Metal lifecycle cvars")
+
+
 def cvar_args(cvars: dict) -> list[str]:
     return [f"--{key}={str(value).lower() if isinstance(value, bool) else value}" for key, value in sorted(cvars.items())]
 
@@ -133,6 +181,14 @@ def profile_arguments(profile: dict, directory: Path) -> list[str]:
     if profile.get("capture_ppm", False):
         args.append(f"--native_x_renderer_capture_ppm={directory / 'frame.ppm'}")
     return args
+
+
+def resolve_diagnostic_paths(profile: dict, directory: Path) -> None:
+    for key in ("native_x_renderer_attribution_dir", "native_x_renderer_startup_capture_dir",
+                "native_x_renderer_face_lod_dir", "native_x_renderer_offline_draw_dir",
+                "native_metal_probe_dir", "native_metal_guest_dir"):
+        if profile["cvars"].get(key) == "{diagnostics}":
+            profile["cvars"][key] = str(directory / "diagnostics")
 
 
 def launch_environment(profile: dict, directory: Path, trace: Path, game: Path, build: Path) -> dict:
@@ -300,6 +356,13 @@ def power_state() -> str:
     return subprocess.check_output(["pmset", "-g", "batt"], text=True).strip()
 
 
+def metal_diagnostic_ready(records: list) -> bool:
+    """Use native Metal's actual progress, not NativeX's absent intervals.csv."""
+    return len(records) >= 25 and all(
+        r.get("complete_present") and r.get("calls", {}).get("draw", 0) >= 230
+        for r in records[-25:])
+
+
 def start_cpu_sample(pid: int, seconds: int, directory: Path):
     command = ["/usr/bin/sample", str(pid), str(seconds), "1", "-file", str(directory / "cpu-sample.txt")]
     with (directory / "cpu-sample-command.log").open("w") as output:
@@ -388,6 +451,8 @@ def presentation_windows(text: str, first_frame: int, last_frame: int) -> list[d
 
 
 def inspect_capture(directory: Path, manifest: dict) -> dict:
+    if manifest["settings"].get("metal_lifecycle_probe", False):
+        return metal_lifecycle_summary(directory, manifest)
     if manifest["settings"]["visible"]:
         return {"valid_capture": False, "capture_expected": False, "issues": [], "mode": "interactive"}
     issues = []
@@ -413,7 +478,7 @@ def inspect_capture(directory: Path, manifest: dict) -> dict:
             issues.append("pinned KosmicKrisp binary/revision not confirmed")
     if "driverName: KosmicKrisp" not in text or "falling back to MoltenVK" in text:
         issues.append("KosmicKrisp driver not confirmed")
-    if "[NX_ATTR] initialized" in text:
+    if "[NX_ATTR] initialized" in text and profile["kind"] == "benchmark":
         issues.append("full attribution was enabled")
     if "Input trace replay complete" not in text:
         issues.append("replay completion not confirmed")
@@ -513,6 +578,12 @@ def inspect_capture(directory: Path, manifest: dict) -> dict:
                       "presentation_phases": [line for window in windows if window["fully_within_capture"] for line in window["lines"]]}
 
 
+def metal_replay_tail_ready(records: list, start: int | None, tail: int, min_draws: int = 230) -> bool:
+    completed = [r for r in records if r.get("complete_present")]
+    return bool(start is not None and tail > 0 and len(completed) >= start + tail and
+                all(r.get("calls", {}).get("draw", 0) >= min_draws for r in completed[-tail:]))
+
+
 def input_trace_error(text: str) -> str | None:
     # Match an actual input error on the same line. Other lines in this read may
     # legitimately contain words such as "invalidated" in texture-cache statistics.
@@ -531,24 +602,30 @@ class ReplayObserver:
         if self.stem is None:
             marker = f"Input trace: mode=replay path='{self.trace}'"
             for path in self.logs.glob("cosmic_destruct_*.log"):
-                with path.open(errors="replace") as stream:
-                    if marker in stream.read(256_000):
-                        self.stem = path.name.split(".", 1)[0]
-                        break
+                try:
+                    with path.open(errors="replace") as stream:
+                        if marker in stream.read(256_000):
+                            self.stem = path.name.split(".", 1)[0]
+                            break
+                except OSError:
+                    continue
         chunks = []
         for path in self.paths():
-            info = path.stat()
-            offset = self.offsets.get(info.st_ino, 0)
-            if info.st_size < offset:
-                offset = 0
-            with path.open("rb") as stream:
-                stream.seek(offset)
-                text = self.partial.get(info.st_ino, "") + stream.read().decode(errors="replace")
-                end = text.rfind("\n") + 1
-                if end:
-                    chunks.append(text[:end])
-                self.partial[info.st_ino] = text[end:]
-                self.offsets[info.st_ino] = stream.tell()
+            try:
+                info = path.stat()
+                offset = self.offsets.get(info.st_ino, 0)
+                if info.st_size < offset:
+                    offset = 0
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    text = self.partial.get(info.st_ino, "") + stream.read().decode(errors="replace")
+                    end = text.rfind("\n") + 1
+                    if end:
+                        chunks.append(text[:end])
+                    self.partial[info.st_ino] = text[end:]
+                    self.offsets[info.st_ino] = stream.tell()
+            except OSError:
+                continue
         return "\n".join(chunks)
 
     def paths(self) -> list[Path]:
@@ -556,7 +633,251 @@ class ReplayObserver:
                       if self.stem and path.name.split(".", 1)[0] == self.stem)
 
 
+def metal_environment() -> dict:
+    return {key: value for key, value in os.environ.items()
+            if key not in LAUNCH_ENV and key not in ("SDL_AUDIODRIVER", "PINK_CAPTURE_PROFILE")
+            and not key.startswith(("NXR_", "VK_", "VULKAN_", "MVK_", "MTL_", "DYLD_"))} | {"MTL_HUD_ENABLED": "0"}
+
+
+def metal_package_command() -> list[str]:
+    # This recipe currently ignores LAUNCH_MANAGED for its global symlinks and
+    # legacy note. Execute only its local prefix, with the original $0 so ROOT
+    # and runtime_identity.py's recipe hash still refer to the actual recipe.
+    recipe = ROOT / "tools/package-app"
+    text = recipe.read_text()
+    boundary = "# /Applications links for Launch Services / Game Mode discovery\n"
+    if text.count(boundary) != 1:
+        raise ValueError("package-app local boundary changed; review before managed Metal packaging")
+    local, _ = text.split(boundary)
+    if any(("/Applications/" in line or '"$LEGACY/' in line) and not line.lstrip().startswith("#")
+           for line in local.splitlines()):
+        raise ValueError("package-app shared-path operations moved before the local boundary")
+    return ["/bin/bash", "-c", local, str(recipe)]
+
+
+def metal_build_identity(build: Path, macos: Path, directory: Path) -> dict:
+    identity = read_json(directory / "build-identity.json")
+    sources = {"cosmicR": build / "cosmic_destruct", "librexruntime.dylib": build / "librexruntime.dylib",
+               "librexgpu-xenos.dylib": build / "librexgpu-xenos.dylib",
+               "libvulkan.1.dylib": build / "vulkan/lib/libvulkan.1.dylib"}
+    if (identity.get("schema") != 1 or identity.get("binary_inputs") != {k: digest(p) for k, p in sources.items()} or
+            identity.get("packaging_inputs", {}).get("package-app") != digest(ROOT / "tools/package-app") or
+            identity.get("packaging_inputs", {}).get("Info.plist") != digest(macos.parent / "Info.plist") or
+            not re.fullmatch(r"[0-9a-f]{64}", identity.get("packaging_inputs", {}).get("entitlements", ""))):
+        raise ValueError("missing or mismatched verified package identity")
+    return identity
+
+
+def metal_source_identity(build: Path) -> dict:
+    files = {ROOT / "src/cosmic_destruct_app.h", ROOT / "src/main.cpp", ROOT / "CMakeLists.txt",
+             ROOT / "CMakePresets.json", ROOT / "cmake/rexglue.cmake",
+             ROOT / "tools/run-game", ROOT / "tools/run-profiles.toml", ROOT / "tools/runtime_identity.py"}
+    files.update(p for p in (ROOT / "src").rglob("*") if p.is_file()
+                 and any(part.startswith("native_metal") for part in p.relative_to(ROOT / "src").parts))
+    source_hashes = {str(p.relative_to(ROOT)): digest(p) for p in sorted(files) if p.is_file()}
+    inputs = {name: digest(build / name) for name in ("CMakeCache.txt", "build.ninja", "compile_commands.json")
+              if (build / name).is_file()}
+    return {"source_hashes": source_hashes, "build_input_hashes": inputs,
+            "note": "Contemporaneous source snapshot, not proof all source changes were rebuilt."}
+
+
+def stop_metal_process(process) -> None:
+    # Popen owns/reaps this child; no PID searches, global kills, or polling.
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+
+
+def metal_lifecycle_summary(directory: Path, manifest: dict) -> dict:
+    diagnostics = directory / "diagnostics"
+    result_path = diagnostics / "metal-lifecycle.json"
+    summary = {"valid_capture": False, "diagnostic_only": True, "backend": "metal",
+               "synthetic": True, "guest_started": False, "benchmark": False,
+               "display_presented": False, "issues": []}
+    if manifest["settings"]["visible"] and not result_path.exists() and manifest["status"] == "interactive-launched":
+        return summary | {"capture_expected": False, "mode": "interactive", "launch": manifest.get("launch"),
+                          "note": "Unlimited launch receipt only; shutdown/completion not yet verified."}
+    issues = summary["issues"]
+    if manifest.get("error"):
+        issues.append(manifest["error"])
+    if type(manifest.get("exit_status")) is not int or manifest["exit_status"] != 0:
+        issues.append("normal process exit 0 not confirmed")
+    try:
+        result = read_json(result_path)
+        if not isinstance(result, dict):
+            raise ValueError("result must be an object")
+    except (OSError, ValueError) as error:
+        issues.append(f"metal-lifecycle.json: {error}")
+        return summary
+    summary["result"] = result
+    required = {"schema": 1, "backend": "metal", "synthetic": True, "guest_started": False,
+                "success": True, "cleanup_complete": True, "in_flight": 0,
+                "suspension_verified": True, "sizes": [[1280, 720], [960, 540], [1280, 720]], "error": ""}
+    for key, expected in required.items():
+        if type(result.get(key)) is not type(expected) or result[key] != expected:
+            issues.append(f"Metal lifecycle {key}: expected {expected!r}, got {result.get(key)!r}")
+    counts = [result.get(key) for key in ("submitted", "completed", "presented")]
+    if any(type(value) is not int or value < 0 for value in counts):
+        issues.append("invalid submitted/completed/presented counters")
+    else:
+        submitted, completed, presented = counts
+        summary["display_presented"] = presented > 0
+        if submitted <= 0 or submitted != completed or presented > completed:
+            issues.append("GPU completion/drain counters do not match")
+        if not manifest["settings"]["visible"] and submitted != manifest["settings"]["frames"]:
+            issues.append("hidden probe did not submit the requested frame count")
+    try:
+        records = [json.loads(line) for line in (diagnostics / "frames.jsonl").read_text().splitlines()]
+        if not records or any(not isinstance(record, dict) for record in records):
+            raise ValueError("empty or invalid frame records")
+        if len(records) != result.get("completed") or any(
+                record.get("frame") != index or record.get("pixels_match") is not True or
+                record.get("error") != "" or
+                [record.get("width"), record.get("height")] not in required["sizes"]
+                for index, record in enumerate(records, 1)):
+            raise ValueError("missing, mismatched or failed GPU frame evidence")
+        summary["frame_records"] = len(records)
+    except (OSError, ValueError) as error:
+        issues.append(f"frames.jsonl: {error}")
+    for index, (width, height) in enumerate(required["sizes"]):
+        path = diagnostics / f"capture-{index}.ppm"
+        try:
+            with path.open("rb") as image:
+                if image.readline() != b"P6\n" or image.readline().split() != [str(width).encode(), str(height).encode()] or image.readline() != b"255\n":
+                    raise ValueError("invalid P6 header or lifecycle size")
+                payload = image.read()
+                if len(payload) != width * height * 3:
+                    raise ValueError("incomplete pixel payload")
+                color = b"\x00\x00\xff" if index == 1 else b"\x00\xff\x00"
+                if payload != color * (width * height):
+                    raise ValueError("clear pixel payload does not match submitted color")
+        except (OSError, ValueError) as error:
+            issues.append(f"{path.name}: {error}")
+    summary["valid_capture"] = not issues
+    summary["pixel_verification"] = ("GPU frame records and all captured clear pixels verified exactly."
+                                     if not issues else "Not verified; inspect lifecycle issues.")
+    return summary
+
+
+def run_metal_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
+    validate_metal_profile(name, profile)
+    RUNS.mkdir(parents=True, exist_ok=True)
+    with (RUNS / ".runner.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another managed run is active")
+        if game_processes():
+            raise ValueError("cosmicR is already running; close it first (no existing process was stopped)")
+        if not (args.build_dir / "cosmic_destruct").is_file():
+            raise ValueError("build cosmic_destruct first; Metal probes never build or start a guest")
+        power = power_state()
+        if not profile["visible"] and "AC Power" not in power:
+            raise ValueError("hidden captures require AC power")
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + name + "-" + uuid4().hex[:6]
+        directory = RUNS / run_id
+        directory.mkdir()
+        (directory / "diagnostics").mkdir()
+        resolve_diagnostic_paths(profile, directory)
+        if profile["cvars"]["native_metal_probe_dir"] != str(directory / "diagnostics"):
+            raise ValueError("Metal diagnostics must belong to this run")
+        argv = profile_arguments(profile, directory)
+        write_json(directory / "profile-args.json", argv)
+        manifest = {"schema": 1, "id": run_id, "profile": name, "settings": profile,
+                    "status": "preparing", "backend": "metal", "synthetic": True,
+                    "guest_started": False, "benchmark": False,
+                    "driver_identity": {"provider": "Apple", "backend": "native Metal", "os": os.uname().release},
+                    "power_before": power, "build_dir": str(args.build_dir),
+                    "started_at": time.time(), **metal_source_identity(args.build_dir)}
+        write_json(directory / "manifest.json", manifest)
+        write_json(RUNS / "latest.json", {"directory": str(directory)})
+        print(f"Artifacts: {directory}", flush=True)
+        process = None
+        try:
+            env = metal_environment()
+            package_env = env | {"PRESET": "mac-arm64-release", "BUILD_DIR": str(args.build_dir),
+                                 "LAUNCH_MANAGED": "1", "PACKAGE_IDENTITY_PATH": str(directory / "build-identity.json")}
+            packaged = subprocess.run(metal_package_command(), env=package_env, capture_output=True, text=True, timeout=45)
+            (directory / "package.log").write_text(packaged.stdout + packaged.stderr)
+            if packaged.returncode:
+                raise ValueError("local packaging failed; see package.log")
+            app = args.build_dir / "cosmicR.app"
+            macos = app / "Contents/MacOS"
+            executable = macos / "cosmicR"
+            manifest["build_identity"] = metal_build_identity(args.build_dir, macos, directory)
+            manifest["binary_hashes"] = {p.name: digest(p) for p in
+                                         (executable, macos / "librexruntime.dylib", macos / "librexgpu-xenos.dylib", macos / "libvulkan.1.dylib")}
+            shutil.copyfile(macos / "cosmic_destruct.toml", directory / "runtime-config.toml")
+            manifest["config_sha256"] = digest(directory / "runtime-config.toml")
+            signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", str(app)],
+                                       env=env, capture_output=True, text=True, timeout=10)
+            (directory / "signature.log").write_text(signature.stdout + signature.stderr)
+            if signature.returncode:
+                raise ValueError("package signature identity unavailable; see signature.log")
+            manifest["package_signature"] = {"details": signature.stdout + signature.stderr,
+                                              "signed_binary_hashes": manifest["binary_hashes"]}
+            old_logs = {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in (macos / "logs").glob("*.log")}
+            receipt = {"schema": 1, "executable": str(executable), "argv": argv,
+                       "cwd": str(macos), "mode": "app" if profile["visible"] else "process",
+                       "launched_at": time.time(), "guest_started": False, "benchmark": False}
+            if profile["visible"]:
+                # Launch Services uses the local bundle, never /Applications. No
+                # -W, finite duration, process wait, or watchdog for visible runs.
+                command = ["/usr/bin/open", "-n", str(app), "--args", *argv]
+                launched = subprocess.run(command, cwd=macos, env=env, capture_output=True, text=True)
+                (directory / "launcher.log").write_text(launched.stdout + launched.stderr)
+                if launched.returncode:
+                    raise ValueError("visible Metal bundle launch failed; see launcher.log")
+                receipt.update(command=command, pid=None)
+                manifest["status"] = "interactive-launched"
+            else:
+                command = [str(executable), *argv]
+                with (directory / "process.log").open("w") as output:
+                    process = subprocess.Popen(command, cwd=macos, env=env, stdout=output, stderr=subprocess.STDOUT)
+                receipt.update(command=command, pid=process.pid)
+            manifest["launch"] = receipt
+            write_json(directory / "launch.json", receipt)
+            write_json(directory / "manifest.json", manifest)
+            if process is not None:
+                # OnShutdown writes the final result only after draining. Await
+                # normal process exit, not a capture marker, within this bound.
+                manifest["exit_status"] = process.wait(timeout=profile["timeout_seconds"])
+                manifest["status"] = "captured" if manifest["exit_status"] == 0 else "failed"
+            else:
+                print("Visible Metal probe launched; no timer. Close the window when finished.")
+        except (Exception, KeyboardInterrupt) as error:
+            manifest["status"], manifest["error"] = "failed", str(error) or "interrupted"
+            print(f"Run failed: {manifest['error']}", file=sys.stderr)
+        finally:
+            if process is not None:
+                stop_metal_process(process)
+                manifest["exit_status"] = process.returncode
+                (directory / "logs").mkdir(exist_ok=True)
+                for path in (macos / "logs").glob("*.log"):
+                    if old_logs.get(path) != (path.stat().st_mtime_ns, path.stat().st_size):
+                        if path.is_file():
+                            shutil.copy2(path, directory / "logs" / path.name)
+            manifest["power_after"] = power_state()
+            manifest["ended_at"] = time.time()
+            summary = metal_lifecycle_summary(directory, manifest)
+            if manifest["status"] == "captured" and not summary["valid_capture"]:
+                manifest["status"] = "failed"
+            write_json(directory / "manifest.json", manifest)
+            write_json(directory / "summary.json", summary)
+            if not profile["visible"]:
+                write_json(RUNS / "last-completed.json", {"ended_at": manifest["ended_at"]})
+        print(json.dumps(summary, indent=2))
+        return 0 if manifest["status"] == "interactive-launched" or summary["valid_capture"] else 1
+
+
 def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
+    if profile.get("metal_lifecycle_probe", False):
+        return run_metal_profile(name, profile, args)
     if profile["cvars"].get("native_x_renderer_kosmickrisp_fence_pool"):
         raise ValueError("fence pooling targets the old Mesa 26.2 driver; incompatible with the Metal 4 pin")
     pin = current_driver_pin()
@@ -586,9 +907,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
         trace = directory / "input.trace"
         if profile["replay"]:
             shutil.copyfile(args.trace, trace)
-        for key in ("native_x_renderer_attribution_dir", "native_x_renderer_startup_capture_dir"):
-            if profile["cvars"].get(key) == "{diagnostics}":
-                profile["cvars"][key] = str(directory / "diagnostics")
+        resolve_diagnostic_paths(profile, directory)
         write_json(directory / "profile-args.json", profile_arguments(profile, directory))
         manifest = {"schema": 1, "id": run_id, "profile": name, "settings": profile,
                     "driver_pin": pin,
@@ -651,12 +970,107 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             observer = ReplayObserver(macos / "logs", trace)
             deadline = time.monotonic() + max(0, profile["timeout_seconds"] - (time.time() - manifest["started_at"]))
             marker, last_progress = directory / "diagnostics/replay-complete.marker", 0
+            records = []
+            phase_captures = {}
+            heavy_start = None
             while time.monotonic() < deadline:
+                if profile.get("metal_guest"):
+                    target_presents = profile.get("metal_timing_presents", 0)
+                    tail_presents = profile.get("metal_replay_tail_presents", 0)
+                    if target_presents or tail_presents:
+                        timing_path = directory / "diagnostics/frame-timing.jsonl"
+                        if timing_path.exists():
+                            lines = timing_path.read_text().splitlines()
+                            records = []
+                            for line in lines:
+                                try:
+                                    records.append(json.loads(line))
+                                except json.JSONDecodeError:
+                                    break  # Writer may be finishing the last line.
+                            if any(not r.get("complete_present") for r in records):
+                                raise ValueError("Metal guest command failed; inspect frame-timing.jsonl")
+                            if target_presents and not tail_presents and len(records) >= target_presents:
+                                manifest["status"] = "captured"
+                                break
+                    if profile.get("metal_phase_captures") and records:
+                        count = len(records)
+                        draws = records[-1].get("calls", {}).get("draw", 0)
+                        if heavy_start is None and len(records) >= 10 and all(r.get("calls", {}).get("draw", 0) >= 230 for r in records[-10:]):
+                            heavy_start = count
+                        phase = ("gameplay-later" if heavy_start is not None and count >= heavy_start + 60 else
+                                 "gameplay-first" if heavy_start is not None else
+                                 "title-menu" if count > 1000 and 20 <= draws < 100 else None)
+                        ready = directory / "diagnostics/metal-present-ready.json"
+                        if phase and phase not in phase_captures and ready.exists():
+                            present = read_json(ready)
+                            target = directory / f"diagnostics/{phase}.png"
+                            for _ in range(5):
+                                capture = subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(present["window_number"]), str(target)], capture_output=True, text=True, timeout=5)
+                                if capture.returncode == 0 and target.exists():
+                                    break
+                                time.sleep(0.1)
+                            phase_captures[phase] = {"present_count": count, "draws": draws, "returncode": capture.returncode, "exists": target.exists(), "phase_is_workload_proxy": True}
+                            write_json(directory / "diagnostics/phase-captures.json", phase_captures)
+                    if profile.get("metal_combined_capture"):
+                        if sampler is None and metal_diagnostic_ready(records):
+                            sampler, manifest["cpu_sample"] = start_cpu_sample(pid, profile["cpu_sample_seconds"], directory)
+                            tracer, manifest["metal_trace"] = start_metal_trace(
+                                pid, profile["metal_trace_seconds"], directory,
+                                profile.get("metal_trace_instruments", []))
+                            manifest["diagnostic_capture"] = {"started_at": time.time(),
+                                "start_frame": records[-1]["frame"], "diagnostic_only": True}
+                            write_json(directory / "manifest.json", manifest)
+                            print("Collecting one combined heavy-gameplay CPU/GPU capture.", flush=True)
+                        if sampler is not None:
+                            if sampler.poll() is not None:
+                                manifest["cpu_sample"]["returncode"] = sampler.returncode
+                            if tracer.poll() is not None:
+                                manifest["metal_trace"]["returncode"] = tracer.returncode
+                            elapsed = time.time() - manifest["diagnostic_capture"]["started_at"]
+                            manifest["diagnostic_recording_complete"] = (
+                                sampler.poll() is not None and elapsed >= max(
+                                    profile["cpu_sample_seconds"], profile["metal_trace_seconds"]) + 2)
+                            if manifest["diagnostic_recording_complete"]:
+                                manifest["diagnostic_capture"]["end_frame"] = records[-1]["frame"]
+                    if (profile.get("metal_replay_tail_presents") and
+                            (not profile.get("metal_combined_capture") or manifest.get("diagnostic_recording_complete")) and
+                            metal_replay_tail_ready(records, manifest.get("replay_completed_at_present"), profile["metal_replay_tail_presents"])):
+                        manifest["status"] = "captured"
+                        manifest["replay_tail_complete"] = True
+                        break
+                    for suffix in ("", "positive-", "content-", "video-", "title-"):
+                        ready = directory / f"diagnostics/metal-{suffix}present-ready.json"
+                        receipt_path = directory / f"diagnostics/metal-{suffix}window-capture.json"
+                        if ready.exists() and not receipt_path.exists():
+                            present = read_json(ready)
+                            target = Path(present["directory"]) / ("window-title.png" if suffix == "title-" else "window-video.png" if suffix == "video-" else "window-content.png" if suffix == "content-" else "window-positive.png" if suffix else "window.png")
+                            command = ["/usr/sbin/screencapture", "-x", "-o", "-l", str(present["window_number"]), str(target)]
+                            for _ in range(15):
+                                capture = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                                if capture.returncode == 0 and target.exists():
+                                    break
+                                time.sleep(0.1)
+                            write_json(receipt_path, {"command": command, "returncode": capture.returncode,
+                                                    "stderr": capture.stderr, "exists": target.exists()})
                 process_log = directory / "process.log"
                 if process_log.exists() and "cvar: CLI11  parse error:" in process_log.read_text(errors="replace"):
                     raise ValueError("runtime rejected command-line settings; inspect process.log")
                 if name == PINK_PROFILE:
                     manifest["storage_current"] = storage_check(update_investigation())
+                if profile.get("textured_draw_probe"):
+                    failed = directory / "diagnostics/offline-draw-failed.marker"
+                    if failed.exists():
+                        raise ValueError(f"draw eligibility probe failed: {failed.read_text()}")
+                    if (directory / "diagnostics/offline-probe-complete.marker").exists():
+                        manifest["status"] = "captured"
+                        break
+                if profile.get("single_draw_fixture"):
+                    failed = directory / "diagnostics/offline-draw-failed.marker"
+                    if failed.exists():
+                        raise ValueError(f"draw fixture failed: {failed.read_text()}")
+                    if (directory / "diagnostics/offline-draw-complete.marker").exists():
+                        manifest["status"] = "captured"
+                        break
                 if profile.get("startup_capture", False):
                     if (directory / "diagnostics/capture-incomplete.marker").exists():
                         raise ValueError("startup capture incomplete: required boundary coverage missing; inspect capture.jsonl")
@@ -669,9 +1083,13 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                 text = observer.poll()
                 if "Input trace replay complete" in text and not marker.exists():
                     marker.touch()
+                    manifest["replay_completed_at_present"] = len(records)
                     print("Replay complete; recording the settled scene.", flush=True)
                 if error := input_trace_error(text):
                     raise ValueError(f"input trace failed: {error}")
+                if profile.get("metal_guest") and marker.exists() and not profile.get("metal_replay_tail_presents"):
+                    manifest["status"] = "captured"
+                    break
                 capture = directory / "intervals.csv"
                 if capture.exists():
                     try:
@@ -756,14 +1174,46 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             if observer:
                 observer.poll()
                 (directory / "logs").mkdir(exist_ok=True)
-                for path in observer.paths():
-                    shutil.copy2(path, directory / "logs" / path.name)
+                owned_logs = set(observer.paths()) | (set((macos / "logs").glob("cosmic_destruct_*.log")) - old_logs)
+                for path in owned_logs:
+                    if path.is_file():
+                        shutil.copy2(path, directory / "logs" / path.name)
             manifest["power_after"] = power_state()
             manifest["ended_at"] = time.time()
             write_json(directory / "manifest.json", manifest)
             if not profile["visible"]:
                 write_json(RUNS / "last-completed.json", {"ended_at": manifest["ended_at"]})
-        if profile.get("startup_capture", False):
+        if profile.get("metal_guest"):
+            result = directory / "diagnostics/metal-guest.json"
+            timing_file = directory / "diagnostics/frame-timing.jsonl"
+            timing_summary = None
+            if timing_file.exists():
+                try:
+                    tool = ROOT / "tools/metal-timing-summary"
+                    if tool.exists():
+                        proc = subprocess.run([str(tool), str(directory), "--skip", "5"],
+                                              capture_output=True, text=True, timeout=5)
+                        if proc.returncode == 0:
+                            timing_summary = json.loads(proc.stdout)
+                except Exception:
+                    pass
+            valid_timing = bool(profile.get("metal_timing_presents") and manifest["status"] == "captured" and timing_summary and timing_summary["completed_presents"] >= profile["metal_timing_presents"])
+            if tail := profile.get("metal_replay_tail_presents"):
+                valid_timing = bool(manifest.get("replay_tail_complete") and manifest["status"] == "captured" and
+                                    marker.exists() and result.exists() and read_json(result).get("success") and
+                                    not read_json(result).get("first_unsupported") and
+                                    all(v.get("exists") and v.get("returncode") == 0 for v in phase_captures.values()) and
+                                    (not profile.get("metal_phase_captures") or len(phase_captures) == 3))
+            summary = {"valid_capture": valid_timing, "diagnostic_only": True, "milestone_complete": False,
+                       "authentic_guest": True, "synthetic": False,
+                       "result": read_json(result) if result.exists() else None,
+                       "timing": timing_summary,
+                       "error": manifest.get("error")}
+        elif profile.get("textured_draw_probe"):
+            summary = textured_draw_probe_summary(directory, manifest)
+        elif profile.get("single_draw_fixture"):
+            summary = single_draw_summary(directory, manifest)
+        elif profile.get("startup_capture", False):
             summary = startup_summary(directory, manifest)
         else:
             summary = inspect_capture(directory, manifest)
@@ -778,6 +1228,75 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                     cleanup_complete=not receipt or receipt.get("pid") not in game_processes())
         print(json.dumps(summary, indent=2))
         return 0 if manifest["status"] == "captured" and summary["valid_capture"] else 1
+
+
+def textured_draw_probe_summary(directory: Path, manifest: dict) -> dict:
+    diagnostics = directory / "diagnostics"
+    candidates = sorted(diagnostics.glob("candidate-*/eligibility.json"))
+    required = ("vertices.bin", "state.bin", "pixel.spv", "pixel.ucode.le", "initial.rgba", "reference.rgba")
+    complete = len(candidates) == 8 and all(
+        all((path.parent / name).is_file() and (path.parent / name).stat().st_size for name in required)
+        for path in candidates)
+    return {"valid_capture": manifest["status"] == "captured" and complete,
+            "diagnostic_only": True, "scope": "eligibility only; not a textured replay fixture",
+            "candidate_count": len(candidates),
+            "candidates_with_destination_changes": sum(read_json(path).get("destination_changed", False) for path in candidates),
+            "textured_replay_verified": False}
+
+
+def single_draw_summary(directory: Path, manifest: dict) -> dict:
+    required = ("capture.json", "vertices.bin", "state.bin", "pixel.spv", "pixel.ucode.le",
+                "system.spirv.bin", "pixel-floats.bin", "initial.rgba", "reference.rgba")
+    diagnostics = directory / "diagnostics"
+    missing = [name for name in required if not (diagnostics / name).is_file()
+               or not (diagnostics / name).stat().st_size]
+    capture = read_json(diagnostics / "capture.json") if "capture.json" not in missing else {}
+    if capture.get("version") in (2, 3):
+        for name, size in (("resources.bin", 228), ("fetch.bin", 768), ("bool-loop.bin", 160)):
+            path = diagnostics / name
+            if not path.is_file() or path.stat().st_size != size:
+                missing.append(name)
+        if "resources.bin" not in missing:
+            resources = (diagnostics / "resources.bin").read_bytes()
+            if struct.unpack_from("<4I", resources) != (0x5253434D, 1, 2, 1):
+                missing.append("valid resource ABI")
+            else:
+                for binding in range(2):
+                    t = struct.unpack_from("<16I", resources, 16 + binding * 64)
+                    if not (0 < t[4] <= 16384 and 0 < t[5] <= 16384 and 0 < t[6] <= 16 and 0 < t[7] <= 15):
+                        missing.append("bounded texture dimensions")
+                        continue
+                    for slice_index in range(t[6]):
+                        for mip in range(t[7]):
+                            path = diagnostics / f"texture-{binding}-{slice_index}-{mip}.bin"
+                            size = ((max(1, t[4] >> mip) + 3) // 4) * 8 * ((max(1, t[5] >> mip) + 3) // 4)
+                            if not path.is_file() or path.stat().st_size != size:
+                                missing.append(path.name)
+    if capture.get("version") == 3:
+        for name in ("vertex.ucode.le", "vertex.spv", "vertex-floats.bin", "post-vs.bin"):
+            path = diagnostics / name
+            if not path.is_file() or not path.stat().st_size:
+                missing.append(name)
+        path = diagnostics / "vertex-inputs.bin"
+        if not path.is_file() or path.stat().st_size != 120:
+            missing.append("vertex-inputs.bin")
+        else:
+            data = path.read_bytes()
+            header = struct.unpack_from("<IIQ4Q10IQ", data)
+            if header[:2] != (0x3356534D, 1) or header[8] != 2 or not (0 < header[7] <= 256):
+                missing.append("valid vertex input ABI")
+            elif "vertex-floats.bin" not in missing and (diagnostics / "vertex-floats.bin").stat().st_size != header[7] * 16:
+                missing.append("complete vertex constants")
+            for i in range(2):
+                slot, address, size = struct.unpack_from("<3I", data, 96 + i * 12)
+                payload = diagnostics / f"vertex-range-{i}.bin"
+                if slot != 95 - i or not (0 < size <= 32 * 1024 * 1024) or address + size > 512 * 1024 * 1024 or not payload.is_file() or payload.stat().st_size != size:
+                    missing.append(f"vertex-range-{i}.bin")
+    result = {"valid_capture": manifest["status"] == "captured" and not missing,
+              "diagnostic_only": True, "missing": missing, "fixture_version": capture.get("version")}
+    if (diagnostics / "comparison.json").is_file():
+        result["offline_comparison"] = read_json(diagnostics / "comparison.json")
+    return result
 
 
 def startup_summary(directory: Path, manifest: dict) -> dict:
@@ -906,20 +1425,29 @@ def main() -> int:
                 print(f"{name:18} {profile['description']}")
         elif args.command in ("plan", "run"):
             profile = profiles()[args.profile]
-            if args.trace is None:
+            metal_probe = profile.get("metal_lifecycle_probe", False)
+            if args.trace is None and not metal_probe:
                 args.trace = (ROOT / profile["trace"]).resolve()
-            print(json.dumps({"profile": args.profile, "settings": profile, "trace": str(args.trace) if profile["replay"] else None,
-                              "game_data": str(args.game_data), "build_dir": str(args.build_dir),
-                              "artifact_root": str(RUNS),
-                              "capture_start": "frame 0" if profile.get("startup_capture") else ("30 frames after replay completes" if profile["frames"] else "none (interactive)"),
-                              "cvar_args": cvar_args(profile["cvars"])}, indent=2), flush=True)
+            plan = {"profile": args.profile, "settings": profile, "trace": str(args.trace) if profile["replay"] else None,
+                    "game_data": None if metal_probe else str(args.game_data), "build_dir": str(args.build_dir),
+                    "artifact_root": str(RUNS),
+                    "capture_start": "synthetic Metal lifecycle (no guest)" if metal_probe else
+                        "first eligible draw with destination writes" if profile.get("single_draw_fixture") else
+                        ("frame 0" if profile.get("startup_capture") else ("30 frames after replay completes" if profile["frames"] else "none (interactive)")),
+                    "cvar_args": cvar_args(profile["cvars"])}
+            if metal_probe:
+                plan.update(guest_started=False, benchmark=False, driver_identity={"provider": "Apple", "backend": "native Metal"},
+                            launch_route="local bundle open (unlimited)" if profile["visible"] else "direct bundled executable (bounded wait through shutdown)",
+                            game_verification=False)
+            print(json.dumps(plan, indent=2), flush=True)
             if args.command == "run":
                 return run_profile(args.profile, profile, args)
         elif args.command == "summary":
             directory = resolve_directory(args.directory)
             manifest = read_json(directory / "manifest.json")
             print(json.dumps({"profile": manifest["profile"], "status": manifest["status"],
-                              "summary": inspect_capture(directory, manifest)}, indent=2))
+                              "summary": textured_draw_probe_summary(directory, manifest) if manifest["settings"].get("textured_draw_probe") else
+                              single_draw_summary(directory, manifest) if manifest["settings"].get("single_draw_fixture") else inspect_capture(directory, manifest)}, indent=2))
         else:
             result = compare(resolve_directory(args.control), resolve_directory(args.candidate))
             print(json.dumps(result, indent=2))

@@ -55,7 +55,7 @@ def fmt(n: int) -> str:
     return f"{n:.1f}T"
 
 
-def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int) -> list[Path]:
+def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int, *, include_bridge: bool = True) -> list[Path]:
     targets: list[Path] = []
 
     # One-off toolchain trees from Oct gpu-work labeling (not the live Astris driver).
@@ -83,7 +83,10 @@ def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int) -> list[Path]
 
     # Instruments captures: keep JSON/CSV exports; drop raw .trace
     for trace in ROOT.glob("out/**/*.trace"):
-        targets.append(trace)
+        # Instruments stores a directory bundle. Replay inputs use the same
+        # suffix, but are irreplaceable files and must never be GC candidates.
+        if trace.is_dir() and not trace.is_symlink():
+            targets.append(trace)
 
     # Probe runtime logs: keep newest N cosmic_destruct_*.log
     log_dir = ROOT / "out" / "cosmic-compat-probe" / "build" / "logs"
@@ -108,7 +111,7 @@ def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int) -> list[Path]
             targets.append(smoke)
 
     # gpu-bridge jobs / route-runs
-    if RUNNER_BRIDGE.is_dir():
+    if include_bridge and RUNNER_BRIDGE.is_dir():
         for sub, keep in (("jobs", keep_jobs), ("route-runs", keep_routes)):
             d = RUNNER_BRIDGE / sub
             if not d.is_dir():
@@ -135,12 +138,13 @@ def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int) -> list[Path]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--apply", action="store_true", help="Actually delete")
+    ap.add_argument("--repo-only", action="store_true", help="Leave sibling gpu-runner jobs and routes untouched")
     ap.add_argument("--keep-logs", type=int, default=15)
     ap.add_argument("--keep-jobs", type=int, default=20)
     ap.add_argument("--keep-routes", type=int, default=10)
     args = ap.parse_args()
 
-    targets = plan_deletes(args.keep_logs, args.keep_jobs, args.keep_routes)
+    targets = plan_deletes(args.keep_logs, args.keep_jobs, args.keep_routes, include_bridge=not args.repo_only)
     total = sum(du_bytes(t) for t in targets)
     mode = "APPLY" if args.apply else "DRY-RUN"
     print(f"[{mode}] {len(targets)} paths, ~{fmt(total)}")
