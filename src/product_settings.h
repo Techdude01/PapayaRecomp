@@ -12,8 +12,9 @@ namespace cosmic::settings {
 enum class RenderResolution { Native720, Native1080, Native1440, Automatic };
 enum class Antialiasing { Off, Fxaa, Smaa };
 enum class FrameRateMode { Fps30, Fps60, Fps120, Uncapped240 };
+enum class GraphicsBackend { Diligent, Metal };
 enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
-                   FrameRateMode, Vsync, MetalHud, GameDataRoot };
+                   FrameRateMode, Vsync, MetalHud, GameDataRoot, GraphicsBackend };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -22,7 +23,7 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 8>& Definitions();
+const std::array<Definition, 9>& Definitions();
 
 // These value initializers are not applied to the app. Construction requires the
 // caller's baseline; integration must preserve the existing configured defaults.
@@ -34,6 +35,7 @@ struct Values {
   FrameRateMode frame_rate_mode = FrameRateMode::Fps60;
   bool vsync = true, metal_hud = false;
   std::filesystem::path game_data_root;
+  GraphicsBackend graphics_backend = GraphicsBackend::Diligent;
   bool operator==(const Values&) const = default;
 };
 

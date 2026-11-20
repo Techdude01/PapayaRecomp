@@ -58,6 +58,14 @@ void Video(const View& view, Model& model) {
   if (!ImGui::BeginTable("video-settings",2)) return;
   ImGui::TableSetupColumn("Setting",ImGuiTableColumnFlags_WidthFixed,180);
   ImGui::TableSetupColumn("Value");
+  if (!Override(model, Field::GraphicsBackend, "Graphics backend")) {
+    int backend = int(draft.graphics_backend);
+    const char* names[] = {"Diligent (Normal)", "Metal (Native / High FPS)"};
+    if (ImGui::Combo("##backend", &backend, names, 2)) draft.graphics_backend = GraphicsBackend(backend);
+    ImGui::PushFont(view.fonts.small, 14);
+    ImGui::TextWrapped("Metal delivers native Apple Silicon rendering with 120+ FPS capability.");
+    ImGui::PopFont();
+  }
   if (!Override(model, Field::RenderResolution, "Internal resolution")) {
     int selected = int(draft.render_resolution);
     const char* names[] = {"1280 x 720", "1920 x 1080", "2560 x 1440", "Automatic (fit display)"};
@@ -169,6 +177,7 @@ Actions Draw(View& view, Model& model) {
         ImGui::TableNextRow(0,32); ImGui::TableNextColumn(); ImGui::TextDisabled("%s",name);
         ImGui::TableNextColumn(); ImGui::TextUnformatted(value.c_str());
       };
+      row("Graphics backend",label(Field::GraphicsBackend,model.Draft().graphics_backend == GraphicsBackend::Metal ? "Metal (Native / High FPS)" : "Diligent (Normal)"));
       row("Render resolution",label(Field::RenderResolution,RenderName(model.Draft().render_resolution)));
       row("Frame-rate mode",label(Field::FrameRateMode,RateName(model.Draft().frame_rate_mode)));
       row("VSync",label(Field::Vsync,model.Draft().vsync ? "On" : "Off"));

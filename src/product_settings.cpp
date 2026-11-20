@@ -17,7 +17,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 8> kDefinitions{{
+constexpr std::array<Definition, 9> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -26,6 +26,7 @@ constexpr std::array<Definition, 8> kDefinitions{{
     {Field::Vsync, "vsync", "VSync", ApplyPolicy::LiveCapable},
     {Field::MetalHud, "metal_hud", "Performance display", ApplyPolicy::RestartApplication},
     {Field::GameDataRoot, "game_data_root", "Game files", ApplyPolicy::RestartApplication},
+    {Field::GraphicsBackend, "graphics_backend", "Graphics backend", ApplyPolicy::RestartGame},
 }};
 
 bool Equal(Field field, const Values& a, const Values& b) {
@@ -38,6 +39,7 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::Vsync: return a.vsync == b.vsync;
     case Field::MetalHud: return a.metal_hud == b.metal_hud;
     case Field::GameDataRoot: return a.game_data_root == b.game_data_root;
+    case Field::GraphicsBackend: return a.graphics_backend == b.graphics_backend;
   }
   return false;
 }
@@ -63,6 +65,13 @@ const char* Resolution(RenderResolution resolution) {
     case RenderResolution::Native1440: return "1440p";
   }
   throw std::invalid_argument("unsupported render resolution");
+}
+const char* BackendName(GraphicsBackend backend) {
+  switch (backend) {
+    case GraphicsBackend::Diligent: return "diligent";
+    case GraphicsBackend::Metal: return "metal";
+  }
+  throw std::invalid_argument("unsupported graphics backend");
 }
 
 std::string ReadFile(const std::filesystem::path& file) {
@@ -146,7 +155,8 @@ std::string Serialize(const Values& v) {
                    {"fullscreen", v.fullscreen},
                    {"antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off"},
                    {"frame_rate_mode", Rate(v.frame_rate_mode)}, {"vsync", v.vsync},
-                   {"metal_hud", v.metal_hud}};
+                   {"metal_hud", v.metal_hud},
+                   {"graphics_backend", BackendName(v.graphics_backend)}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
                    {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
   std::ostringstream text;
@@ -207,6 +217,11 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 30, 60, 120 or 240"});
   get(video, "vsync", candidate.vsync, Field::Vsync);
   get(video, "metal_hud", candidate.metal_hud, Field::MetalHud);
+  std::string backend_str = BackendName(candidate.graphics_backend);
+  get(video, "graphics_backend", backend_str, Field::GraphicsBackend);
+  if (backend_str == "metal") candidate.graphics_backend = GraphicsBackend::Metal;
+  else if (backend_str == "diligent" || backend_str == "vulkan") candidate.graphics_backend = GraphicsBackend::Diligent;
+  else result.errors.push_back({Field::GraphicsBackend, "graphics_backend must be diligent or metal"});
   std::string path = candidate.game_data_root.string();
   get(game, "game_data_root", path, Field::GameDataRoot);
   candidate.game_data_root = path;
@@ -217,7 +232,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
       result.warnings.push_back("Ignoring unknown section/key: " + std::string(key.str()));
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
-      "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud"};
+      "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -228,7 +243,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 8>& Definitions() { return kDefinitions; }
+const std::array<Definition, 9>& Definitions() { return kDefinitions; }
 
 Result Validate(const Values& v) {
   Result r;
@@ -241,6 +256,8 @@ Result Validate(const Values& v) {
     invalid(Field::Antialiasing, "unsupported antialiasing mode");
   if (v.frame_rate_mode != FrameRateMode::Fps30 && v.frame_rate_mode != FrameRateMode::Fps60 &&
       v.frame_rate_mode != FrameRateMode::Fps120 && v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
+  if (v.graphics_backend != GraphicsBackend::Diligent && v.graphics_backend != GraphicsBackend::Metal)
+    invalid(Field::GraphicsBackend, "unsupported graphics backend");
   if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
       v.game_data_root.string().find('\0') != std::string::npos)
     invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
@@ -335,6 +352,21 @@ LaunchPlan Store::BuildLaunchPlan() const {
   add(Field::Antialiasing, "native_x_renderer_antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
   add(Field::FrameRateMode, "video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
   add(Field::Vsync, "native_x_renderer_present_mode", v.vsync ? "vsync" : "mailbox");
+  if (v.graphics_backend == GraphicsBackend::Metal) {
+    add(Field::GraphicsBackend, "native_x_renderer", "true");
+    add(Field::GraphicsBackend, "native_x_renderer_backend", "metal");
+    add(Field::GraphicsBackend, "native_metal_guest", "true");
+    add(Field::GraphicsBackend, "native_metal_fast_path", "true");
+    add(Field::GraphicsBackend, "native_metal_defer_color_resolve", "true");
+    add(Field::GraphicsBackend, "native_metal_direct_single_color_resolve", "true");
+    add(Field::GraphicsBackend, "native_metal_defer_full_clears", "true");
+    add(Field::GraphicsBackend, "native_metal_dedup_residency", "true");
+    add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
+  } else {
+    add(Field::GraphicsBackend, "native_x_renderer", "true");
+    add(Field::GraphicsBackend, "native_x_renderer_backend", "vulkan");
+    add(Field::GraphicsBackend, "native_metal_guest", "false");
+  }
   if (!v.game_data_root.empty()) add(Field::GameDataRoot, "game_data_root", v.game_data_root.string());
   if (!Locked(session_, Field::MetalHud)) plan.metal_hud = v.metal_hud;
   return plan;

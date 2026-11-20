@@ -180,7 +180,18 @@ int main() {
     Check(!Validate(wrong_enum).ok(), "invalid typed enum accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 8, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 9, "product allowlist changed unexpectedly");
+    auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
+    Store metal_store(temp.path / "metal.toml", baseline);
+    Check(metal_store.Apply(metal_mode).ok() && metal_store.Save().ok(), "metal backend was not supported");
+    Store metal_reload(temp.path / "metal.toml", baseline);
+    Check(metal_reload.Load().ok() && metal_reload.Read().desired.graphics_backend == GraphicsBackend::Metal,
+          "metal backend was lost on reload");
+    const auto metal_plan = metal_reload.BuildLaunchPlan();
+    std::map<std::string, std::string> metal_map;
+    for (const auto& item : metal_plan.cvars) metal_map[item.name] = item.value;
+    Check(metal_map.at("native_x_renderer_backend") == "metal" && metal_map.at("native_metal_guest") == "true",
+          "metal launch plan did not configure native Metal guest");
     auto automatic = baseline; automatic.render_resolution = RenderResolution::Automatic;
     Store automatic_store(temp.path / "automatic.toml", baseline);
     Check(automatic_store.Apply(automatic).ok() && automatic_store.Save().ok(), "automatic scale was not supported");

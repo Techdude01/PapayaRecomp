@@ -83,6 +83,8 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     const int rate = Integer("video_mode_refresh_rate", 60);
     baseline.frame_rate_mode = rate == 30 ? FrameRateMode::Fps30 : rate == 120 ? FrameRateMode::Fps120 : rate == 240 ? FrameRateMode::Uncapped240 : FrameRateMode::Fps60;
     baseline.vsync = BaselineValue("native_x_renderer_present_mode") == "vsync";
+    const auto backend_val = BaselineValue("native_x_renderer_backend");
+    baseline.graphics_backend = (backend_val == "metal" || Boolean("native_metal_guest", false)) ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
     baseline.game_data_root = BaselineValue("game_data_root");
     if (!baseline.game_data_root.empty()) baseline.game_data_root = std::filesystem::absolute(baseline.game_data_root);
     auto locks = ExplicitLaunchLocks();
@@ -93,7 +95,7 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::RenderResolution,"native_x_renderer_resolution_scale"}, {Field::OutputSize,"window_width"},
       {Field::Fullscreen,"fullscreen"}, {Field::Antialiasing,"native_x_renderer_antialiasing"},
       {Field::FrameRateMode,"video_mode_refresh_rate"}, {Field::Vsync,"native_x_renderer_present_mode"},
-      {Field::GameDataRoot,"game_data_root"}};
+      {Field::GameDataRoot,"game_data_root"}, {Field::GraphicsBackend,"native_x_renderer_backend"}};
     for (const auto& [field,key] : keys) descriptions[field] = rex::cvar::GetFlagByName(key);
     descriptions[Field::OutputSize] = rex::cvar::GetFlagByName("window_width") + " x " + rex::cvar::GetFlagByName("window_height");
     if (const char* hud = std::getenv("MTL_HUD_ENABLED")) descriptions[Field::MetalHud] = hud;
