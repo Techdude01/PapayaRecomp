@@ -1863,30 +1863,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  float bb=regs.Get<float>(rg::XE_GPU_REG_RB_BLEND_BLUE);
  float ba=regs.Get<float>(rg::XE_GPU_REG_RB_BLEND_ALPHA);
 
- if (blend.color_srcblend == x::BlendFactor::kConstantAlpha ||
-     blend.color_destblend == x::BlendFactor::kConstantAlpha ||
-     blend.color_srcblend == x::BlendFactor::kOneMinusConstantAlpha ||
-     blend.color_destblend == x::BlendFactor::kOneMinusConstantAlpha) {
-   br = bg = bb = ba;
- } else if (blend.color_srcblend == x::BlendFactor::kConstantColor ||
-            blend.color_destblend == x::BlendFactor::kConstantColor ||
-            blend.color_srcblend == x::BlendFactor::kOneMinusConstantColor ||
-            blend.color_destblend == x::BlendFactor::kOneMinusConstantColor) {
-   if (br == 0.0f && bg == 0.0f && bb == 0.0f && ba != 0.0f) {
-     br = bg = bb = ba;
-   }
- }
- if (ba == 0.0f && (br != 0.0f || bg != 0.0f || bb != 0.0f)) {
-   ba = (br + bg + bb) / 3.0f;
- }
- if (!can_dedup || !active_submission->encoder_state.has_blend_color ||
-     active_submission->encoder_state.blend_color.r != br || active_submission->encoder_state.blend_color.g != bg ||
-     active_submission->encoder_state.blend_color.b != bb || active_submission->encoder_state.blend_color.a != ba) {
-   [enc setBlendColorRed:br green:bg blue:bb alpha:ba];
-   if (can_dedup) {
-     active_submission->encoder_state.blend_color = {br, bg, bb, ba};
-     active_submission->encoder_state.has_blend_color = true;
-   }
+ [enc setBlendColorRed:br green:bg blue:bb alpha:ba];
+ if (can_dedup) {
+   active_submission->encoder_state.blend_color = {br, bg, bb, ba};
+   active_submission->encoder_state.has_blend_color = true;
  }
 
  float depth_bias = 0.0f, depth_slope = 0.0f;
