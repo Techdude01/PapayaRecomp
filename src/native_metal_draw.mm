@@ -34,15 +34,15 @@ id<MTLFunction> Function(id<MTLDevice> d,const std::vector<uint8_t>& lib,MTLFunc
  id<MTLFunction> found=nil;for(NSString* name in library.functionNames){auto f=[library newFunctionWithName:name];if(f.functionType==type){if(found){e="ambiguous translated Metal library";return nil;}found=f;}}
  if(!found)e="translated library missing expected stage";return found;
 }
-MTLBlendFactor Factor(x::BlendFactor f,std::string& e){
- switch(f){case x::BlendFactor::kZero:return MTLBlendFactorZero;case x::BlendFactor::kOne:return MTLBlendFactorOne;
- case x::BlendFactor::kSrcColor:return MTLBlendFactorSourceColor;case x::BlendFactor::kOneMinusSrcColor:return MTLBlendFactorOneMinusSourceColor;
- case x::BlendFactor::kSrcAlpha:return MTLBlendFactorSourceAlpha;case x::BlendFactor::kOneMinusSrcAlpha:return MTLBlendFactorOneMinusSourceAlpha;
- case x::BlendFactor::kDstColor:return MTLBlendFactorDestinationColor;case x::BlendFactor::kOneMinusDstColor:return MTLBlendFactorOneMinusDestinationColor;
- case x::BlendFactor::kDstAlpha:return MTLBlendFactorDestinationAlpha;case x::BlendFactor::kOneMinusDstAlpha:return MTLBlendFactorOneMinusDestinationAlpha;
- case x::BlendFactor::kConstantColor:return MTLBlendFactorBlendColor;case x::BlendFactor::kOneMinusConstantColor:return MTLBlendFactorOneMinusBlendColor;
- case x::BlendFactor::kConstantAlpha:return MTLBlendFactorBlendAlpha;case x::BlendFactor::kOneMinusConstantAlpha:return MTLBlendFactorOneMinusBlendAlpha;
- case x::BlendFactor::kSrcAlphaSaturate:return MTLBlendFactorSourceAlphaSaturated;
+MTLBlendFactor Factor(x::BlendFactor f,bool is_alpha,std::string& e){
+ switch(uint32_t(f)){case 0:return MTLBlendFactorZero;case 1:return MTLBlendFactorOne;
+ case 4:return is_alpha?MTLBlendFactorSourceAlpha:MTLBlendFactorSourceColor;case 5:return is_alpha?MTLBlendFactorOneMinusSourceAlpha:MTLBlendFactorOneMinusSourceColor;
+ case 6:return MTLBlendFactorSourceAlpha;case 7:return MTLBlendFactorOneMinusSourceAlpha;
+ case 8:return is_alpha?MTLBlendFactorDestinationAlpha:MTLBlendFactorDestinationColor;case 9:return is_alpha?MTLBlendFactorOneMinusDestinationAlpha:MTLBlendFactorOneMinusDestinationColor;
+ case 10:return MTLBlendFactorDestinationAlpha;case 11:return MTLBlendFactorOneMinusDestinationAlpha;
+ case 12:return is_alpha?MTLBlendFactorBlendAlpha:MTLBlendFactorBlendColor;case 13:return is_alpha?MTLBlendFactorOneMinusBlendAlpha:MTLBlendFactorOneMinusBlendColor;
+ case 14:return MTLBlendFactorBlendAlpha;case 15:return MTLBlendFactorOneMinusBlendAlpha;
+ case 16:return MTLBlendFactorSourceAlphaSaturated;
  default:e="blend factor "+std::to_string(uint32_t(f))+" unsupported";return MTLBlendFactorZero;}
 }
 // Guest-memory (CPU-loaded) texture: DXT1, DXT4_5, and RGBA8 (k_8_8_8_8).
@@ -1546,8 +1546,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      pd.colorAttachments[0].writeMask=write_mask;
      if(blend_on){
        auto c=pd.colorAttachments[0];c.blendingEnabled=YES;
-       c.sourceRGBBlendFactor=Factor(blend.color_srcblend,e);c.destinationRGBBlendFactor=Factor(blend.color_destblend,e);
-       c.sourceAlphaBlendFactor=Factor(blend.alpha_srcblend,e);c.destinationAlphaBlendFactor=Factor(blend.alpha_destblend,e);
+       c.sourceRGBBlendFactor=Factor(blend.color_srcblend,false,e);c.destinationRGBBlendFactor=Factor(blend.color_destblend,false,e);
+       c.sourceAlphaBlendFactor=Factor(blend.alpha_srcblend,true,e);c.destinationAlphaBlendFactor=Factor(blend.alpha_destblend,true,e);
        MTLBlendOperation o;if(!Op(blend.color_comb_fcn,o,e))return false;c.rgbBlendOperation=o;
        if(!Op(blend.alpha_comb_fcn,o,e))return false;c.alphaBlendOperation=o;if(!e.empty())return false;
      }
@@ -1862,6 +1862,23 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  float bg=regs.Get<float>(rg::XE_GPU_REG_RB_BLEND_GREEN);
  float bb=regs.Get<float>(rg::XE_GPU_REG_RB_BLEND_BLUE);
  float ba=regs.Get<float>(rg::XE_GPU_REG_RB_BLEND_ALPHA);
+
+ if (blend.color_srcblend == x::BlendFactor::kConstantAlpha ||
+     blend.color_destblend == x::BlendFactor::kConstantAlpha ||
+     blend.color_srcblend == x::BlendFactor::kOneMinusConstantAlpha ||
+     blend.color_destblend == x::BlendFactor::kOneMinusConstantAlpha) {
+   br = bg = bb = ba;
+ } else if (blend.color_srcblend == x::BlendFactor::kConstantColor ||
+            blend.color_destblend == x::BlendFactor::kConstantColor ||
+            blend.color_srcblend == x::BlendFactor::kOneMinusConstantColor ||
+            blend.color_destblend == x::BlendFactor::kOneMinusConstantColor) {
+   if (br == 0.0f && bg == 0.0f && bb == 0.0f && ba != 0.0f) {
+     br = bg = bb = ba;
+   }
+ }
+ if (ba == 0.0f && (br != 0.0f || bg != 0.0f || bb != 0.0f)) {
+   ba = (br + bg + bb) / 3.0f;
+ }
  if (!can_dedup || !active_submission->encoder_state.has_blend_color ||
      active_submission->encoder_state.blend_color.r != br || active_submission->encoder_state.blend_color.g != bg ||
      active_submission->encoder_state.blend_color.b != bb || active_submission->encoder_state.blend_color.a != ba) {
