@@ -392,7 +392,7 @@ BEN10_NXR_HOOK(82486A88, Swap, g_telemetry.swap, {
 // 18. Present (0x8248B2F0) - calls VdSwap (0x82648594)
 BEN10_NXR_HOOK(8248B2F0, Present, g_telemetry.present, {
   if (count < 5 || (count % 150 == 0)) {
-    REXLOG_INFO("[D3D_HOOK] Present #{} dev={:08X} srcRect={:08X} destRect={:08X}",
+    REXLOG_INFO("[D3D_HOOK] Present #{} dev={:08X} frontTexture={:08X} presentationArgs={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
     if (count % 300 == 0 && count > 0) {
       PrintBen10HookTelemetry();

@@ -9,8 +9,11 @@
 #
 # Deliberately excluded: 75 bare `blr` bodies (indistinguishable from boundary
 # noise) and 26 tail-call fragments that jump forward within their predecessor.
+# 0x8211A5B8 crashed the 120 Hz playthrough at frame ~23100 on 2026-11-10:
+# mr r3,r4; li r4,0; b 0x82132D30. Seed the original indirect-call thunk.
 [functions]
 "0x8210BB88" = { name = "sub_8210BB88" }
+"0x8211A5B8" = { name = "sub_8211A5B8" }
 "0x822006F8" = { name = "sub_822006F8" }
 "0x82200700" = { name = "sub_82200700" }
 "0x82203240" = { name = "sub_82203240" }
