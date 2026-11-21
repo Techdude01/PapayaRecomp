@@ -63,6 +63,40 @@ const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint
  timing::Scope translation_timing(timing::ShaderTranslateCompile);
  if(render_scale!=1&&render_scale!=2){e="unsupported shader render scale";return nullptr;}
 
+ struct PreFastSlot {
+   uint64_t vh = 0, ph = 0;
+   uint32_t scale = 0;
+   bool pbe_empty = true;
+   bool has_ps = false;
+   std::array<uint32_t, 10> regs_sig{};
+   const TranslatedPair* ptr = nullptr;
+ };
+ static thread_local std::array<PreFastSlot, 64> s_pre_tls{};
+ const std::array<uint32_t, 10> cur_sig = {
+   regs[rg::XE_GPU_REG_SQ_PROGRAM_CNTL],
+   regs[rg::XE_GPU_REG_PA_CL_CLIP_CNTL],
+   regs[rg::XE_GPU_REG_RB_SURFACE_INFO],
+   regs[rg::XE_GPU_REG_RB_COLORCONTROL],
+   regs[rg::XE_GPU_REG_SQ_CONTEXT_MISC],
+   regs[rg::XE_GPU_REG_SQ_INTERPOLATOR_CNTL],
+   regs[rg::XE_GPU_REG_VGT_DRAW_INITIATOR],
+   regs[rg::XE_GPU_REG_RB_MODECONTROL],
+   regs[rg::XE_GPU_REG_RB_COLOR_MASK],
+   regs[rg::XE_GPU_REG_RB_BLENDCONTROL0],
+ };
+ const uint64_t pre_hash = vh ^ (pbe.empty() ? 0ull : (ph * 0x9e3779b97f4a7c15ull)) ^
+     (uint64_t(cur_sig[0]) << 3) ^ (uint64_t(cur_sig[7]) << 11) ^ (uint64_t(render_scale) << 17);
+ auto& pre_slot = s_pre_tls[pre_hash & 63];
+ if (!evidence && !vbe.empty() && pre_slot.ptr &&
+     pre_slot.vh == vh && pre_slot.ph == (pbe.empty() ? 0ull : ph) &&
+     pre_slot.pbe_empty == pbe.empty() && pre_slot.scale == render_scale &&
+     pre_slot.regs_sig == cur_sig) {
+   timing::RecordShaderIdentity(vh, pre_slot.has_ps ? ph : 0);
+   timing::CountShaderCache(true);
+   timing::CountShaderCacheBorrowed();
+   return pre_slot.ptr;
+ }
+
  using AnalyzedKey=std::tuple<uint64_t,uint32_t,uint32_t>;
  static std::map<AnalyzedKey, std::shared_ptr<rg::DxbcShader>> s_analyzed_shaders;
  static std::mutex s_analyzed_mutex;
@@ -169,6 +203,7 @@ const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint
  auto& sslot = s_tls_shader[sh_hash & 3];
  if (sslot.ptr && sslot.hash == sh_hash && sslot.vh == vh && sslot.ph == (ps ? ph : 0) &&
      sslot.vm == vm.value && sslot.pm == (ps ? pm.value : 0) && sslot.scale == render_scale) {
+   if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, sslot.ptr};
    timing::CountShaderCache(true);
    timing::CountShaderCacheBorrowed();
    return sslot.ptr;
@@ -181,6 +216,7 @@ const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint
      timing::CountShaderCache(true);
      timing::CountShaderCacheBorrowed();
      sslot = {sh_hash, vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, render_scale, it->second.get()};
+     if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, it->second.get()};
      return it->second.get();
    }
  }

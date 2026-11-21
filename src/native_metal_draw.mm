@@ -1139,18 +1139,24 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
                                     options:MTLResourceStorageModeShared];
  }
 
- uint64_t current_batch_id = active_submission ? active_submission->batch_id : 0;
- if (!defer_draw) {
-   s_current_slot_index = 0;
- } else {
-   if (current_batch_id != s_last_batch_id) {
-     s_last_batch_id = current_batch_id;
+ const bool use_ring_scratch = defer_draw && active_submission;
+ static DrawResourceSlot s_ring_scratch;
+ DrawResourceSlot* pool_slot_ptr = &s_ring_scratch;
+ if (!use_ring_scratch) {
+   uint64_t current_batch_id = active_submission ? active_submission->batch_id : 0;
+   if (!defer_draw) {
      s_current_slot_index = 0;
+   } else {
+     if (current_batch_id != s_last_batch_id) {
+       s_last_batch_id = current_batch_id;
+       s_current_slot_index = 0;
+     }
    }
+   size_t slot_idx = s_current_slot_index++;
+   if (s_draw_pool.size() <= slot_idx) s_draw_pool.resize(slot_idx + 1);
+   pool_slot_ptr = &s_draw_pool[slot_idx];
  }
- size_t slot_idx = s_current_slot_index++;
- if (s_draw_pool.size() <= slot_idx) s_draw_pool.resize(slot_idx + 1);
- auto& pool_slot = s_draw_pool[slot_idx];
+ auto& pool_slot = *pool_slot_ptr;
 
  auto& descriptor_views = pool_slot.descriptor_views; descriptor_views.clear();
  auto& descriptor_samplers = pool_slot.descriptor_samplers; descriptor_samplers.clear();
@@ -1165,8 +1171,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  nlohmann::json guest_texture_json,plane_evidence;
 
  static std::map<void*,id<MTLTexture>> s_null_black;
+ static void* s_last_null_dev = nullptr;
+ static id<MTLTexture> s_last_null_tex = nil;
  auto get_null_black = [&]() -> id<MTLTexture> {
-   auto& tex = s_null_black[(__bridge void*)d];
+   void* dp_raw = (__bridge void*)d;
+   if (dp_raw == s_last_null_dev && s_last_null_tex) return s_last_null_tex;
+   auto& tex = s_null_black[dp_raw];
    if(!tex){
      auto nd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
      nd.textureType=MTLTextureType2DArray;nd.arrayLength=1;nd.storageMode=MTLStorageModeShared;nd.usage=MTLTextureUsageShaderRead;
@@ -1176,6 +1186,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
        [tex replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 slice:0 withBytes:&black bytesPerRow:4 bytesPerImage:4];
      }
    }
+   s_last_null_dev = dp_raw;
+   s_last_null_tex = tex;
    return tex;
  };
  auto null_texture = get_null_black();
@@ -1994,17 +2006,32 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
         active_submission->encoder_state.bound_base_constants = cslice.buffer;
       }
       if (active_submission->dedup_residency) {
-        auto use_single = [&](id<MTLResource> res) {
+        __unsafe_unretained id<MTLResource> batch_res[64];
+        size_t batch_count = 0;
+        auto flush_batch = [&]() {
+          if (batch_count > 0) {
+            [enc useResources:batch_res count:batch_count usage:MTLResourceUsageRead stages:MTLRenderStageVertex|MTLRenderStageFragment];
+            batch_count = 0;
+          }
+        };
+        auto queue_res = [&](__unsafe_unretained id<MTLResource> res) {
           if (!res) return;
           auto action = active_submission->encoder_state.residency.TestAndRecord(res, MTLResourceUsageRead, MTLRenderStageVertex|MTLRenderStageFragment);
           if (!action.already_covered) {
-            [enc useResource:res usage:action.declare_usage stages:action.declare_stages];
+            if (action.declare_usage == MTLResourceUsageRead &&
+                action.declare_stages == (MTLRenderStageVertex|MTLRenderStageFragment)) {
+              if (batch_count == 64) flush_batch();
+              batch_res[batch_count++] = res;
+            } else {
+              [enc useResource:res usage:action.declare_usage stages:action.declare_stages];
+            }
           } else {
             if (timing::active) ++timing::active->counters.residency_skips;
           }
         };
-        for(auto& res:bound_resources) use_single(res);
-        for(auto& view:descriptor_views) use_single(view);
+        for(const auto& res:bound_resources) queue_res(res);
+        for(const auto& view:descriptor_views) queue_res(view);
+        flush_batch();
       } else {
         for(auto& res:bound_resources)[enc useResource:res usage:MTLResourceUsageRead stages:MTLRenderStageVertex|MTLRenderStageFragment];
         for(auto& view:descriptor_views)[enc useResource:view usage:MTLResourceUsageRead stages:MTLRenderStageVertex|MTLRenderStageFragment];
