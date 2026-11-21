@@ -53,13 +53,6 @@ enum class ClearEligibility : uint8_t {
   kAspectSubset = 3,
 };
 
-enum class PresentDisposition : uint8_t {
-  kNotApplicable = 0,
-  kDisplayed = 1,
-  kCoalescedMailbox = 2,
-  kDropped = 3,
-};
-
 enum class ResourceNextUse : uint8_t {
   kUnknown = 0,
   kShaderSampled = 1,
@@ -145,13 +138,21 @@ struct GpuSubmissionRecord {
   uint64_t present_id = 0;
   uint64_t session_epoch = 0;
   bool is_presentation = false;
-  PresentDisposition present_disposition = PresentDisposition::kNotApplicable;
   uint64_t cpu_submit_ns = 0;
   uint64_t gpu_start_ns = 0;
   uint64_t gpu_end_ns = 0;
   uint64_t gpu_duration_ns = 0;
   uint32_t command_buffer_status = 0;
   bool completed = false;
+};
+
+struct PresentEvent {
+  enum class Stage : uint8_t { kGuestAttempt, kDrawableSubmitted, kDrawableCallback };
+  Stage stage = Stage::kGuestAttempt;
+  uint64_t guest_frame_id = 0;
+  uint64_t present_id = 0;
+  uint64_t cpu_time_ns = 0;
+  uint64_t displayed_time_ns = 0;
 };
 
 struct FrameCensusSummary {
@@ -227,8 +228,10 @@ class MetalGpuCensus : public std::enable_shared_from_this<MetalGpuCensus> {
       bool is_presentation,
       uint64_t cpu_submit_ns);
 
-  void MarkPresentDisposition(uint64_t present_id,
-                              PresentDisposition disposition);
+  void RecordPresentAttempt(uint64_t guest_frame_id);
+  void RecordDrawableOutcome(const std::shared_ptr<GpuSubmissionRecord>& record,
+                             double presented_time_seconds);
+  std::vector<PresentEvent> DrainPresentEvents();
 
   void OnSubmissionCompleted(const std::shared_ptr<GpuSubmissionRecord>& record,
                              uint64_t gpu_start_ns,
@@ -266,6 +269,7 @@ class MetalGpuCensus : public std::enable_shared_from_this<MetalGpuCensus> {
   };
 
   FrameCensusSummary* FindActiveFrameLocked(uint64_t guest_frame_id);
+  void AppendPresentEventLocked(PresentEvent event);
   ResourceHistorySlot* LookupOrEvictResourceSlotLocked(uint64_t resource_id);
 
   std::atomic<bool> enabled_{false};
@@ -277,7 +281,7 @@ class MetalGpuCensus : public std::enable_shared_from_this<MetalGpuCensus> {
   std::vector<FrameCensusSummary> frame_ring_;
   size_t frame_ring_head_ = 0;
   std::vector<GpuSubmissionRecord> completed_submissions_;
-  std::vector<std::shared_ptr<GpuSubmissionRecord>> inflight_presents_;
+  std::vector<PresentEvent> present_events_;
   ResourceHistorySlot resource_slots_[kMaxTrackedResourceGenerations]{};
 };
 

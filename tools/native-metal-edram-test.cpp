@@ -42,9 +42,14 @@ int main()try{
   e.Update({0,1280,0,true},0,0,1,1,false);
   Check(!e.Read(single,1280,720,pixels),"overlapping depth write ignored");
   e.Update(msaa,0,0,1280,360,true,0x80402010);
+  uint32_t uniform;
+  Check(e.ReadUniformColor(single,1280,720,uniform)&&uniform==0x80402010,
+        "uniform 2x clear must initialize a complete 1x alias");
   e.Update(single,7,11,1,1,false);
+  Check(!e.ReadUniformColor(single,1280,720,uniform),"uniform alias overlaps an unknown write");
   Check(!e.Read(single,1280,720,pixels),"unknown draw write treated as clear");
   e.Update(single,7,11,1,1,true,0x01020304);
+  Check(!e.ReadUniformColor(single,1280,720,uniform),"uniform alias accepts conflicting clear values");
   Check(e.Read(single,1280,720,pixels)&&pixels[11*1280+7]==0x01020304,"latest writer lost");
   Check(!e.Read({2047,1280,0,false},1280,720,pixels),"overflow transfer accepted");
   Check(ClearedEdram::Word({0,80,0,true},0,0,0)==40,"depth half-tile swap");

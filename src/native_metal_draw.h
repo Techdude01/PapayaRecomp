@@ -29,11 +29,13 @@ struct ResolvedTexture {
   // sampling crop contain render_scale host texels per guest axis.
   uint32_t render_scale=1;
   mutable void* logical_source=nullptr;
-  // Deferred guest-RAM tiled scatter state: GPU consumers read `texture`
-  // directly; guest RAM scatter and write-watch arming materialize on demand.
+  // GPU consumers can read the retained texture while the RAM scatter is pending.
   mutable bool ram_scatter_pending=false;
   mutable uint32_t ram_scatter_bytes=0;
   bool swap_rb=false;
+  uint32_t watched_ram_bytes=0;
+  // Zero means the backing uses the entire guest destination height.
+  uint32_t backing_height=0;
     bool HasCompleteCoverage(uint32_t w,uint32_t h) const {
     return !dirty_by_cpu && covered_min_x==0 && covered_min_y==0 &&
            covered_max_x>=w && covered_max_y>=h;

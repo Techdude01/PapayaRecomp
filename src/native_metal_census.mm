@@ -30,6 +30,7 @@ const char* RolePrefix(EncoderRole role) noexcept {
 MetalGpuCensus::MetalGpuCensus() {
   frame_ring_.reserve(kMaxTrackedCensusFrames);
   completed_submissions_.reserve(kMaxCompletedSubmissions);
+  present_events_.reserve(kMaxCompletedSubmissions);
 }
 
 MetalGpuCensus::~MetalGpuCensus() = default;
@@ -47,7 +48,7 @@ void MetalGpuCensus::Reset() {
   frame_ring_head_ = 0;
   completed_submissions_.clear();
   completed_submissions_.reserve(kMaxCompletedSubmissions);
-  inflight_presents_.clear();
+  present_events_.clear();
   for (auto& slot : resource_slots_) {
     slot = ResourceHistorySlot{};
   }
@@ -274,35 +275,50 @@ std::shared_ptr<GpuSubmissionRecord> MetalGpuCensus::AllocateSubmissionRecord(
   record->guest_frame_id = guest_frame_id;
   record->present_id = present_id;
   record->is_presentation = is_presentation;
-  record->present_disposition = is_presentation ? PresentDisposition::kNotApplicable
-                                                : PresentDisposition::kNotApplicable;
+  if (!cpu_submit_ns)
+    cpu_submit_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
   record->cpu_submit_ns = cpu_submit_ns;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     record->session_epoch = session_epoch_;
-    if (is_presentation) {
-      if (inflight_presents_.size() < kMaxCompletedSubmissions) {
-        inflight_presents_.push_back(record);
-      }
-    }
+    if (is_presentation && guest_frame_id != UINT64_MAX)
+      AppendPresentEventLocked({PresentEvent::Stage::kDrawableSubmitted,
+                                guest_frame_id, present_id, cpu_submit_ns, 0});
   }
   return record;
 }
 
-void MetalGpuCensus::MarkPresentDisposition(uint64_t present_id,
-                                            PresentDisposition disposition) {
+void MetalGpuCensus::RecordPresentAttempt(uint64_t guest_frame_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = inflight_presents_.begin(); it != inflight_presents_.end(); ++it) {
-    if ((*it)->present_id == present_id) {
-      (*it)->present_disposition = disposition;
-      if (disposition == PresentDisposition::kDisplayed ||
-          disposition == PresentDisposition::kDropped ||
-          disposition == PresentDisposition::kCoalescedMailbox) {
-        inflight_presents_.erase(it);
-      }
-      break;
-    }
-  }
+  const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  AppendPresentEventLocked({PresentEvent::Stage::kGuestAttempt, guest_frame_id, 0, uint64_t(ns), 0});
+}
+
+void MetalGpuCensus::RecordDrawableOutcome(const std::shared_ptr<GpuSubmissionRecord>& record,
+                                          double presented_time_seconds) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (record->session_epoch != session_epoch_ || record->guest_frame_id == UINT64_MAX) return;
+  const uint64_t displayed_ns = presented_time_seconds > 0.0
+      ? uint64_t(presented_time_seconds * 1e9) : 0;
+  AppendPresentEventLocked({PresentEvent::Stage::kDrawableCallback, record->guest_frame_id,
+                            record->present_id, 0, displayed_ns});
+}
+
+void MetalGpuCensus::AppendPresentEventLocked(PresentEvent event) {
+  if (present_events_.size() < kMaxCompletedSubmissions)
+    present_events_.push_back(event);
+  else
+    dropped_submissions_.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::vector<PresentEvent> MetalGpuCensus::DrainPresentEvents() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<PresentEvent> events;
+  events.swap(present_events_);
+  present_events_.reserve(kMaxCompletedSubmissions);
+  return events;
 }
 
 void MetalGpuCensus::OnSubmissionCompleted(

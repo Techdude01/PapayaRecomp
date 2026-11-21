@@ -32,6 +32,16 @@ fragment O ps(uint s [[sample_id]]){return O{s==0?float4(16,32,64,128)/255.0:flo
  auto resolved_desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
  resolved_desc.storageMode=MTLStorageModePrivate;resolved_desc.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;
  auto resolved=[d newTextureWithDescriptor:resolved_desc];auto guest=[d newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+ auto second_resolve = [d newTextureWithDescriptor:resolved_desc];
+ Check(HardwareResolveColorPrivate(dp, qp, cp, (__bridge void*)resolved, error, false), error);
+ Check(HardwareResolveColorPrivate(dp, qp, cp, (__bridge void*)second_resolve, error, false), error);
+ std::vector<uint32_t> retained_samples;
+ Check(ReadColor(dp, qp, cp, all, 1, false, retained_samples, error), error);
+ Check(retained_samples == s1, "hardware resolve discarded the multisample source");
+ Check(ReadColor(dp, qp, (__bridge void*)resolved, all, -1, false, retained_samples, error), error);
+ for (auto word : retained_samples) Check(word == 0x90503020, "first hardware resolve destination changed");
+ Check(ReadColor(dp, qp, (__bridge void*)second_resolve, all, -1, false, retained_samples, error), error);
+ for (auto word : retained_samples) Check(word == 0x90503020, "second hardware resolve lost source contents");
  std::vector<uint32_t> offsets(64);for(unsigned i=0;i<64;++i)offsets[i]=(63-i)*4;
  for(bool direct:{false,true})for(int selected:{-1,0,1})for(unsigned endian:{0u,2u})for(bool swap:{false,true}){
    std::memset(guest.contents,0x5a,guest.length);

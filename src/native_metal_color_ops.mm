@@ -334,7 +334,7 @@ bool HardwareResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,std::string
  pass.colorAttachments[0].texture=source;
  pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
  pass.colorAttachments[0].resolveTexture=target;
- pass.colorAttachments[0].storeAction=MTLStoreActionMultisampleResolve;
+ pass.colorAttachments[0].storeAction=MTLStoreActionStoreAndMultisampleResolve;
  auto encoder=[command renderCommandEncoderWithDescriptor:pass];
  if(!encoder){e="Hardware MSAA resolve encoder failed";return false;}
  [encoder endEncoding];

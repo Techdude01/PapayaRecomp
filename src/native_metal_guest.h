@@ -62,7 +62,10 @@ class GuestExecutor {
   std::shared_ptr<MetalGpuCensus> GetCensus() const;
   void InvalidateRange(uint32_t address, uint32_t size);
   using CpuWriteWatch = std::function<void(uint32_t,uint32_t)>;
-  void SetCpuWriteWatch(CpuWriteWatch arm);
+  // Coverage requires notifications for every writer, including host physical
+  // and GPU writes. The SDK's one-shot guest alias watch alone is insufficient.
+  using CpuWriteCoverage = std::function<bool(uint32_t,uint32_t)>;
+  void SetCpuWriteWatch(CpuWriteWatch arm, CpuWriteCoverage covers_all_writes = {});
   // Safe from the SDK physical-memory invalidation callback; applied on the
   // executor thread before its next command. Does not touch Metal or vectors.
   void NotifyCpuWrite(uint32_t address,uint32_t size);

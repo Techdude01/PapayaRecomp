@@ -57,6 +57,10 @@ inline double Milliseconds(Clock::duration d) { return std::chrono::duration<dou
 
 struct FrameCounters {
   uint64_t direct_single_color_resolves = 0;
+  uint64_t resolve_crop_blits = 0;
+  uint64_t resolve_crop_bytes = 0;
+  uint64_t depth_stores_discarded = 0;
+  uint64_t stencil_stores_discarded = 0;
   uint64_t pending_gpu_fallback_syncs=0, resource_table_dropped_entries=0,
            resource_table_dropped_bytes=0;
   uint64_t guest_texture_hits = 0;
@@ -65,6 +69,8 @@ struct FrameCounters {
   uint64_t guest_texture_hashed_bytes = 0;
   uint64_t guest_texture_decode_bytes = 0;
   uint64_t guest_texture_upload_bytes = 0;
+  uint64_t guest_texture_private_uploads = 0;
+  uint64_t constant_ring_overflows = 0;
   uint64_t r8_decode_upload_calls = 0;
   uint64_t r8_decode_bytes = 0;
   uint64_t r8_upload_bytes = 0;

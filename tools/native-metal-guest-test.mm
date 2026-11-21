@@ -1,6 +1,7 @@
 #include "native_metal_guest.h"
 #include "commands.h"
 #include "native_metal_depth_resolve.h"
+#include "native_metal_submission.h"
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/xenos.h>
 #include <cstring>
@@ -90,6 +91,40 @@ fragment Output ps(uint sample [[sample_id]]) { return Output{sample==0?0.25f:0.
     std::vector<uint32_t> w0,w1;Require(cosmic::metal::ReadDepthSample((__bridge void*)device,(__bridge void*)queue,(__bridge void*)texture,0,1,1,w0,error),error);Require(cosmic::metal::ReadDepthSample((__bridge void*)device,(__bridge void*)queue,(__bridge void*)texture,1,1,1,w1,error),error);
     std::cout<<"sample0="<<std::hex<<w0[0]<<" sample1="<<w1[0]<<std::dec<<'\n';
     Require(w0[0]==0x4000005A && w1[0]==0xC000005A,"distinct native sample values not preserved");
+    // Cross a read-only deferred encoder before sampling both attachment aspects.
+    pass.depthAttachment.loadAction=MTLLoadActionLoad;
+    pass.stencilAttachment.loadAction=MTLLoadActionLoad;
+    pass.depthAttachment.storeAction=MTLStoreActionUnknown;
+    pass.stencilAttachment.storeAction=MTLStoreActionUnknown;
+    cmd=[queue commandBuffer];
+    cosmic::metal::SubmissionBatch read_only;
+    read_only.render_encoder=[cmd renderCommandEncoderWithDescriptor:pass];
+    Require(read_only.render_encoder!=nil,"read-only depth/stencil encoder");
+    read_only.current_depth_target=texture;
+    read_only.EndRender();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    Require(cmd.status==MTLCommandBufferStatusCompleted,"read-only depth/stencil pass");
+    std::vector<uint32_t> preserved;
+    Require(cosmic::metal::ReadDepthSample((__bridge void*)device,(__bridge void*)queue,(__bridge void*)texture,1,1,1,preserved,error),error);
+    Require(preserved==w1,"read-only pass discarded depth or stencil");
+    cmd=[queue commandBuffer];
+    read_only.render_encoder=[cmd renderCommandEncoderWithDescriptor:pass];
+    Require(read_only.render_encoder!=nil,"depth discard test encoder");
+    read_only.current_depth_target=texture;
+    read_only.EndRender(true,false);
+    pass.depthAttachment.loadAction=MTLLoadActionClear;
+    pass.depthAttachment.storeAction=MTLStoreActionStore;
+    pass.depthAttachment.clearDepth=0.25f;
+    pass.stencilAttachment.storeAction=MTLStoreActionStore;
+    enc=[cmd renderCommandEncoderWithDescriptor:pass];
+    Require(enc!=nil,"full depth clear after discard");
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    Require(cmd.status==MTLCommandBufferStatusCompleted,"depth discard/clear pass");
+    Require(cosmic::metal::ReadDepthSample((__bridge void*)device,(__bridge void*)queue,(__bridge void*)texture,1,1,1,preserved,error),error);
+    Require(preserved.size()==1&&preserved[0]==0x4000005A,"discard before depth-only clear lost the retained stencil");
     cosmic::metal::GuestExecutor partial;init(partial,"partial");clear.rect[2]=32;
     Require(partial.Execute(clear,error),std::string("partial clear failed: ") + error);
     cosmic::metal::GuestExecutor unknown;init(unknown,"unknown");Command query;query.type=Command::Type::kQuery;

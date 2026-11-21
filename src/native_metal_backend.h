@@ -81,7 +81,8 @@ class Backend {
                            std::span<const uint8_t> expected_bgra,
                            const std::filesystem::path& capture, std::string& error,
                            const FrontBuffer* raw_front=nullptr,
-                           void* front_texture=nullptr);
+                           void* front_texture=nullptr,
+                           uint64_t guest_frame_id=UINT64_MAX);
   bool WaitForPresentation(uint64_t before_callbacks, std::chrono::milliseconds timeout);
   std::vector<Completion> Poll();
   Stats statistics() const;

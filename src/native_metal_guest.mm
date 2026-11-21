@@ -12,6 +12,7 @@
 #include "native_metal_tiling.h"
 #include "native_metal_census.h"
 #include "native_metal_deferred_clear.h"
+#include <rex/graphics/flags.h>
 #include <rex/graphics/register_file.h>
 #include "state.h"
 #include <rex/graphics/pipeline/texture/util.h>
@@ -36,6 +37,21 @@ REXCVAR_DEFINE_UINT32(native_metal_msaa, 0, "NativeMetal",
                      "Override MSAA sample count (0=auto: 1x at scale>=2 in fast_path, 1=force 1x, 2=allow 2x)");
 REXCVAR_DEFINE_BOOL(native_metal_mid_frame_kickoff, false, "Performance",
                    "Mid-frame async GPU kickoff when entering full-screen scene pass");
+REXCVAR_DEFINE_BOOL(native_metal_timing_trace, false, "Diagnostic",
+                   "Enable per-frame JSON timing serialization and periodic disk flush");
+REXCVAR_DEFINE_BOOL(native_metal_compact_resolves, true, "Performance",
+                   "Strip trailing guest tile padding from resolved textures and crop only on demand");
+REXCVAR_DEFINE_BOOL(native_metal_discard_before_full_clear, true, "Performance",
+                   "Discard depth and stencil aspects immediately overwritten by a full clear");
+REXCVAR_DEFINE_BOOL(native_metal_native_small_targets, true, "Performance",
+                   "Keep the observed 320x180 offscreen render targets at guest resolution");
+REXCVAR_DEFINE_BOOL(native_metal_compressed_resolves, true, "Performance",
+                   "Omit MTLTextureUsageShaderWrite on single-sample resolved color textures to preserve Apple Silicon lossless compression");
+REXCVAR_DEFINE_BOOL(native_metal_small_constant_ring, false, "Performance",
+                   "Allocate a 4 MiB constant ring per in-flight Metal submission");
+REXCVAR_DECLARE(bool, native_metal_capture_gameplay_frame);
+REXCVAR_DEFINE_BOOL(native_metal_capture_device, false, "Diagnostic",
+                   "Capture all queues on the Metal device for the gameplay trace");
 
 namespace cosmic::metal {
 namespace rg = rex::graphics;
@@ -82,19 +98,64 @@ struct GuestExecutor::Impl {
   bool direct_single_color_resolve=false;
   timing::ExecutorGapTracker gap_tracker;
   std::atomic<uint64_t> cpu_notification_calls{0};
+  uint32_t capture_steady_presents = 0;
+  bool capture_open = false;
+  bool capture_attempted = false;
+  void AdvanceGpuCapture(bool present_ok, uint32_t draws_in_frame) {
+    auto manager = [MTLCaptureManager sharedCaptureManager];
+    const auto path = directory/"gameplay.gputrace";
+    auto receipt = [&](std::string error) {
+      const auto pending = directory/"gpu-frame-capture.json.tmp";
+      std::ofstream out(pending);
+      out << nlohmann::json{{"success",error.empty()},{"error",error},
+                            {"frame",timing_frame},{"draws",draws_in_frame},
+                            {"capture",path.filename().string()},
+                            {"scope",REXCVAR_GET(native_metal_capture_device) ? "device" : "queue"}}.dump(2) << '\n';
+      out.close();
+      std::error_code ec;
+      if (out) std::filesystem::rename(pending,directory/"gpu-frame-capture.json",ec);
+      if (!out || ec) std::fprintf(stderr,"could not publish Metal capture receipt: %s\n",ec.message().c_str());
+    };
+    if (capture_open) {
+      [manager stopCapture];
+      capture_open = false;
+      if (!present_ok || draws_in_frame < 286 || draws_in_frame > 287)
+        receipt("GPU capture ended outside the steady gameplay workload");
+      else
+        receipt(std::filesystem::exists(path) ? "" : "Metal did not write the GPU trace document");
+      return;
+    }
+    if (capture_attempted || !present_ok) return;
+    if (draws_in_frame < 286 || draws_in_frame > 287) {
+      capture_steady_presents = 0;
+      return;
+    }
+    if (++capture_steady_presents < 25) return;
+    capture_attempted = true;
+    if (![manager supportsDestination:MTLCaptureDestinationGPUTraceDocument]) {
+      receipt("Metal GPU trace documents are unavailable");
+      return;
+    }
+    auto descriptor = [MTLCaptureDescriptor new];
+    descriptor.captureObject = REXCVAR_GET(native_metal_capture_device) ? (id)device : (id)queue;
+    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
+    descriptor.outputURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    NSError* failure = nil;
+    capture_open = [manager startCaptureWithDescriptor:descriptor error:&failure];
+    if (!capture_open) receipt(failure.localizedDescription.UTF8String ?: "Metal capture startup failed");
+  }
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
   uint32_t SurfaceScale(const GuestSurface& s) const {
     if (s.depth && s.width == 1024 && s.height == 1024) return 1;
+    if (fast_path && !retain_all && REXCVAR_GET(native_metal_native_small_targets) &&
+        s.width == 320 && s.height == 180) return 1;
     return render_scale;
   }
   Rect HostRect(Rect guest, uint32_t scale) const {
     Rect host{};
     RenderScale{scale}.Rectangle(guest,host);
     return host; // Invalid/overflowing rectangles stay empty and fail Bounds.
-  }
-  Rect HostRect(Rect guest) const {
-    return HostRect(guest, render_scale);
   }
   MetalDeferredClearTracker deferred_clears;
   uint64_t census_started_frame = UINT64_MAX;
@@ -128,8 +189,16 @@ struct GuestExecutor::Impl {
         {"frame",r.guest_frame_id},{"present",r.present_id},{"session",r.session_epoch},
         {"presentation",r.is_presentation},{"gpu_start_ns",r.gpu_start_ns},{"gpu_end_ns",r.gpu_end_ns},
         {"gpu_duration_ns",r.gpu_duration_ns},{"status",r.command_buffer_status},
-        {"presentation_identity_note","backend present IDs are separate from guest frame IDs"}}).dump() << '\n';
+        {"cpu_submit_ns",r.cpu_submit_ns}}).dump() << '\n';
     }
+    for (const auto& event : census->DrainPresentEvents()) {
+      constexpr const char* stages[] = {"guest_present", "drawable_submit", "drawable_callback"};
+      output << nlohmann::json({{"type",stages[unsigned(event.stage)]},
+        {"frame",event.guest_frame_id},{"present",event.present_id},
+        {"cpu_time_ns",event.cpu_time_ns},{"displayed_time_ns",event.displayed_time_ns}}).dump() << '\n';
+    }
+    output << nlohmann::json({{"type","checkpoint"},
+      {"dropped_records",census->DroppedSubmissionCount()}}).dump() << '\n';
   }
   ~Impl(){
     std::string error=last_error;
@@ -195,6 +264,8 @@ struct GuestExecutor::Impl {
   void WriteTiming(bool complete,const std::string& error) {
     auto ser_start=timing::Clock::now();
     auto now=timing::Clock::now();double interval=timing::Milliseconds(now-frame_start);
+    const bool trace_enabled = REXCVAR_GET(native_metal_timing_trace) || retain_all || !fast_path;
+    if (trace_enabled) {
     nlohmann::json wall=nlohmann::json::object(),calls=nlohmann::json::object();
     for(unsigned i=0;i<timing::Count;++i){wall[std::string(timing::names[i])]=frame_timing.wall_ms[i];calls[std::string(timing::names[i])]=frame_timing.calls[i];}
     double accounted=0;for(unsigned i=timing::Draw;i<=timing::Prune;++i)accounted+=frame_timing.wall_ms[i];
@@ -276,6 +347,10 @@ struct GuestExecutor::Impl {
       {"counters", {
         {"pending_gpu_fallback_syncs",frame_timing.counters.pending_gpu_fallback_syncs},
         {"direct_single_color_resolves",frame_timing.counters.direct_single_color_resolves},
+        {"resolve_crop_blits",frame_timing.counters.resolve_crop_blits},
+        {"resolve_crop_bytes",frame_timing.counters.resolve_crop_bytes},
+        {"depth_stores_discarded",frame_timing.counters.depth_stores_discarded},
+        {"stencil_stores_discarded",frame_timing.counters.stencil_stores_discarded},
         {"resource_table_dropped_entries",frame_timing.counters.resource_table_dropped_entries},
         {"resource_table_dropped_bytes",frame_timing.counters.resource_table_dropped_bytes},
         {"guest_texture_hits", frame_timing.counters.guest_texture_hits},
@@ -284,6 +359,8 @@ struct GuestExecutor::Impl {
         {"guest_texture_hashed_bytes", frame_timing.counters.guest_texture_hashed_bytes},
         {"guest_texture_decode_bytes", frame_timing.counters.guest_texture_decode_bytes},
         {"guest_texture_upload_bytes", frame_timing.counters.guest_texture_upload_bytes},
+        {"guest_texture_private_uploads", frame_timing.counters.guest_texture_private_uploads},
+        {"constant_ring_overflows", frame_timing.counters.constant_ring_overflows},
         {"r8_decode_upload_calls", frame_timing.counters.r8_decode_upload_calls},
         {"r8_decode_bytes", frame_timing.counters.r8_decode_bytes},
         {"r8_upload_bytes", frame_timing.counters.r8_upload_bytes},
@@ -321,6 +398,7 @@ struct GuestExecutor::Impl {
       FlushTiming();
       if(fast_path && complete && timing_frame%120==0)WriteResult(true,{});
     }
+    }
     if(complete){
       ++stats_swap_count;
       if(interval>0.0){
@@ -344,19 +422,23 @@ struct GuestExecutor::Impl {
   bool failed = false, tiled = false;
   uint32_t width = 0, height = 0;
   using Key = std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,bool>;
+  struct TargetKeyHash {
+    size_t operator()(const Key& key) const noexcept {
+      return std::apply([](auto... fields) {
+        size_t hash = 0;
+        ((hash = (hash ^ size_t(fields)) * 1099511628211ull), ...);
+        return hash;
+      }, key);
+    }
+  };
   struct TargetEntry {
     id<MTLTexture> texture = nil;
     id<MTLTexture> stencil_view = nil;
-    uint64_t current_pass_sig = 0;
-    uint64_t last_resolved_pass_sig = 0;
-    uint32_t pass_draw_count = 0;
-    id<MTLTexture> msaa_resolve_scratch = nil;
   };
-  std::map<Key,TargetEntry> targets;
+  std::unordered_map<Key, TargetEntry, TargetKeyHash> targets;
   GuestWriter writer;
   DirectWriter direct_writer;
   const uint8_t* guest_memory=nullptr;
-  id<MTLBuffer> resolve_guest_buffer=nil;
   std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,id<MTLBuffer>> gpu_resolve_offsets;
   std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,bool> resolved_write_coverage;
   rex::graphics::RegisterFile registers{};
@@ -364,19 +446,47 @@ struct GuestExecutor::Impl {
   std::vector<id<MTLTexture>> resolved_owners;
   uint32_t draws=0;
   bool mid_frame_kicked = false;
+  bool mid_frame_kickoff_enabled = false;
+  uint32_t msaa_override = 0;
+  void RefreshFrameSettings() {
+    const uint32_t next_msaa = REXCVAR_GET(native_metal_msaa);
+    if (fast_path && !retain_all && next_msaa != msaa_override) cleared_edram.Reset();
+    msaa_override = next_msaa;
+    track_msaa_clear_aliases = next_msaa == 2u;
+    mid_frame_kickoff_enabled = REXCVAR_GET(native_metal_mid_frame_kickoff);
+    submission.allow_invalid_texture_fetches = REXCVAR_GET(gpu_allow_invalid_fetch_constants);
+  }
   uint32_t presents=0;
   uint32_t present_commands=0;
   AddressTranslator translator;
   Presenter presenter;
   std::vector<bool> color_written;
   ClearedEdram cleared_edram;
+  bool track_msaa_clear_aliases = false;
   static ClearedEdram::Layout EdramLayout(const GuestSurface& s) {
     return {s.edram_base(),s.pitch(),s.msaa(),s.depth};
   }
   bool RecordColorClear(const GuestSurface& s,id<MTLTexture> t,Rect r,const std::array<float,4>& color,std::string& error) {
     // UNORM endpoints have an exact representation, independent of rounding.
-    // In fast mode, compute exact UNORM8 clear value directly without stalling for GPU readback.
-    if(fast_path && !retain_all) return true;
+    if(fast_path && !retain_all) {
+      if (track_msaa_clear_aliases) {
+        uint32_t value = 0;
+        bool exact = true;
+        for (unsigned channel = 0; channel < color.size(); ++channel) {
+          if (!std::isfinite(color[channel])) {
+            exact = false;
+            break;
+          }
+          const float scaled = std::clamp(color[channel], 0.0f, 1.0f) * 255.0f;
+          const uint32_t byte = uint32_t(scaled);
+          exact &= float(byte) == scaled;
+          value |= byte << (channel * 8);
+        }
+        cleared_edram.Update(EdramLayout(EffectiveSurface(s)), r.x, r.y, r.width, r.height,
+                             exact, value);
+      }
+      return true;
+    }
     // Record actual GPU results, not the requested clear value or a black
     // allocation default. Every native sample must agree for this narrow seam.
     std::vector<uint32_t> words;
@@ -412,9 +522,8 @@ struct GuestExecutor::Impl {
 
   uint32_t EffectiveMaxMsaaEnum() const {
     if (!fast_path || retain_all) return 2u;
-    const uint32_t override_val = REXCVAR_GET(native_metal_msaa);
-    if (override_val == 1u) return 0u;  // xenos::MsaaSamples::k1X
-    if (override_val == 2u) return 1u;  // xenos::MsaaSamples::k2X
+    if (msaa_override == 1u) return 0u;  // xenos::MsaaSamples::k1X
+    if (msaa_override == 2u) return 1u;  // xenos::MsaaSamples::k2X
     return render_scale >= 2u ? 0u : 1u;  // Auto: 1x at 1440p+, 2x at 720p
   }
 
@@ -430,10 +539,59 @@ struct GuestExecutor::Impl {
 
   void InvalidateResolvedCpuWrite(uint32_t address, uint32_t size) {
     for(auto& r : resolved) {
-      if(uint64_t(address) < uint64_t(r.address) + uint64_t(r.width) * r.height * 4 && uint64_t(address) + size > r.address) {
+      const uint64_t extent = std::max(uint64_t(r.width) * r.height * 4, uint64_t(r.watched_ram_bytes));
+      if(uint64_t(address) < uint64_t(r.address) + extent && uint64_t(address) + size > r.address) {
         r.dirty_by_cpu = true;
+        r.watched_ram_bytes = 0;
       }
     }
+  }
+  void ArmResolvedWriteWatch(ResolvedTexture& target, uint32_t bytes) {
+    if (cpu_write_watch && target.watched_ram_bytes < bytes) {
+      timing::Scope watch_scope(timing::WriteWatchArming);
+      cpu_write_watch(target.address, bytes);
+      target.watched_ram_bytes = bytes;
+    }
+  }
+  uint32_t InitialResolveBackingHeight(uint32_t pitch, uint32_t height, Rect written) const {
+    if (REXCVAR_GET(native_metal_compact_resolves) && written.x == 0 && written.y == 0 &&
+        written.width == pitch && written.height < height && height - written.height < 32)
+      return written.height;
+    return height;
+  }
+
+  bool GrowResolveBacking(ResolvedTexture& target, uint32_t required_height, std::string& error) {
+    if (!target.backing_height || required_height <= target.backing_height) return true;
+    auto old = (__bridge id<MTLTexture>)target.texture;
+    auto owner = std::find(resolved_owners.begin(), resolved_owners.end(), old);
+    if (owner == resolved_owners.end()) { error = "resolved backing owner missing"; return false; }
+    uint32_t width = 0, height = 0;
+    if (!RenderScale{target.render_scale}.Extent(target.width, target.height, width, height)) {
+      error = "expanded resolve extent unsupported";
+      return false;
+    }
+    auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:old.pixelFormat
+                                                                          width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModePrivate;
+    descriptor.usage = old.usage;
+    auto backing = [device newTextureWithDescriptor:descriptor];
+    if (!backing) { error = "expanded resolve backing allocation failed"; return false; }
+    auto command = BatchCommand(queue);
+    auto blit = [command blitCommandEncoder];
+    if (!blit) { error = "expanded resolve copy command unavailable"; return false; }
+    [blit copyFromTexture:old sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(old.width,old.height,1) toTexture:backing destinationSlice:0
+         destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [blit endEncoding];
+    if (!FinishBatchCommand(command, error, active_submission != nullptr)) return false;
+    timing::CountAllocation();
+    *owner = backing;
+    target.texture = (__bridge void*)backing;
+    target.backing_height = 0;
+    target.logical_texture.reset();
+    target.logical_sequence = UINT64_MAX;
+    target.logical_source = nullptr;
+    return true;
   }
   void Prune(const Command& c,uint64_t seq){
     if(fast_path&&!retain_all)return;
@@ -558,7 +716,7 @@ struct GuestExecutor::Impl {
       for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="stencil-only draw has unsupported color attachments";return false;}
       const auto s=EffectiveSurface(c.surfaces[4]);auto target=Existing(s);
       if(!target){target=Target(s,error);if(!target)return false;}
-      const uint32_t eff_scale = SurfaceScale(s);
+      const uint32_t eff_scale = SurfaceScale(TiledSurface(s));
       std::vector<InlineCopy> copies;
       for(uint32_t i=0;i<c.copy_count;++i)copies.push_back({c.copies[i].address,c.data.data()+c.copies[i].offset,c.copies[i].size});
       DrawResult result;auto dir=fast_path&&!retain_all?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
@@ -577,7 +735,7 @@ struct GuestExecutor::Impl {
             !fast_path||retain_all,need_measure,(__bridge void*)target,0,eff_scale))return false;
       }
       if(result.pending||result.passing_samples){
-        if(!fast_path || retain_all) {
+        if(!fast_path || retain_all || track_msaa_clear_aliases) {
           timing::Scope edram_scope(timing::EdramUpdates);
           cleared_edram.Update(EdramLayout(s),0,0,target.width/eff_scale,target.height/eff_scale,false);
         }
@@ -586,17 +744,30 @@ struct GuestExecutor::Impl {
       ++draws;return true;
     }
     const GuestSurface s0 = EffectiveSurface(c.surfaces[0]);
+    const uint32_t draw_scale = SurfaceScale(TiledSurface(s0));
     auto target=Existing(s0);
     bool undefined = !target;
     if(!target){
       target=Target(s0,error);if(!target)return false;
+      uint32_t known_color;
+      if (track_msaa_clear_aliases &&
+          cleared_edram.ReadUniformColor(EdramLayout(s0), target.width / draw_scale,
+                                        target.height / draw_scale, known_color)) {
+        std::array<float,4> color;
+        for (unsigned i = 0; i < color.size(); ++i)
+          color[i] = float((known_color >> (i * 8)) & 255) / 255.0f;
+        if (!FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)target,
+                      {0,0,uint32_t(target.width),uint32_t(target.height)}, color,
+                      false, 0, false, 0, error)) return false;
+        undefined = false;
+      }
       std::vector<uint32_t> inherited;
-      if((!fast_path || retain_all) && cleared_edram.Read(EdramLayout(s0),target.width/render_scale,target.height/render_scale,inherited)){
-        if(render_scale==2){
+      if((!fast_path || retain_all) && cleared_edram.Read(EdramLayout(s0),target.width/draw_scale,target.height/draw_scale,inherited)){
+        if(draw_scale==2){
           std::vector<uint32_t> host_words(target.width*target.height);
-          const size_t guest_width=target.width/render_scale;
+          const size_t guest_width=target.width/draw_scale;
           for(size_t y=0;y<target.height;++y)for(size_t x=0;x<target.width;++x)
-            host_words[y*target.width+x]=inherited[(y/render_scale)*guest_width+x/render_scale];
+            host_words[y*target.width+x]=inherited[(y/draw_scale)*guest_width+x/draw_scale];
           inherited=std::move(host_words);
         }
         auto upload=[device newBufferWithBytes:inherited.data() length:inherited.size()*4 options:MTLResourceStorageModeShared];
@@ -615,15 +786,6 @@ struct GuestExecutor::Impl {
     }
     // Depth surfaces are created on first use; they ride along with the draw
     // as an extra attachment. Only slot 4 (depth) is permitted alongside slot 0.
-    if (fast_path && !retain_all) {
-      if (target.sampleCount > 1) {
-        auto full_c0 = TiledSurface(s0);
-        auto it_c0 = targets.find(Key{full_c0.surface_info, full_c0.info, full_c0.width, full_c0.height, full_c0.depth});
-        if (it_c0 != targets.end()) submission.current_resolve_target = it_c0->second.msaa_resolve_scratch;
-      } else {
-        submission.current_resolve_target = nil;
-      }
-    }
     id<MTLTexture> depth_tex=nil;
     if(c.surfaces[4]){
       const GuestSurface s4 = EffectiveSurface(c.surfaces[4]);
@@ -648,7 +810,7 @@ struct GuestExecutor::Impl {
     const bool need_measure = undefined || !fast_path || retain_all || query_active;
     setup.Stop();
     if(!ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)target,guest_memory,registers,
-        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)depth_tex,probe,render_scale))return false;
+        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)depth_tex,probe,draw_scale))return false;
     timing::Scope attachment_tracking(timing::DrawAttachmentTracking);
     if(probe){
       std::vector<uint32_t> pixels;
@@ -701,6 +863,16 @@ struct GuestExecutor::Impl {
       timing::Scope edram_scope(timing::EdramUpdates);
       cleared_edram.Update(EdramLayout(c.surfaces[0]),0,0,target.width/render_scale,target.height/render_scale,false);
     }
+    if (track_msaa_clear_aliases) {
+      cleared_edram.Update(EdramLayout(s0), 0, 0, target.width / draw_scale,
+                           target.height / draw_scale, false);
+      if (depth_tex) {
+        const auto ds = EffectiveSurface(c.surfaces[4]);
+        const auto ds_scale = SurfaceScale(TiledSurface(ds));
+        cleared_edram.Update(EdramLayout(ds), 0, 0, depth_tex.width / ds_scale,
+                             depth_tex.height / ds_scale, false);
+      }
+    }
     if(query_active) query_samples += result.passing_samples/(render_scale*render_scale);
     ++draws;return true;
   }
@@ -718,11 +890,13 @@ struct GuestExecutor::Impl {
     timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
     const uint32_t flags=c.r[1],endian=c.dest_info&7;
     GuestSurface full=TiledSurface(c.surfaces[0]);
+    const uint32_t color_scale = SurfaceScale(full);
+    const uint32_t depth_scale = SurfaceScale(TiledSurface(c.surfaces[4]));
     auto source=Existing(c.surfaces[0]);
     id<MTLTexture> depth=(flags&0x200)?Existing(c.surfaces[4]):nil;
     uint32_t pitch=c.dest_pitch&0x3fff, dh=(c.dest_pitch>>16)&0x3fff;
     uint32_t host_w=0,host_h=0;
-    if(!RenderScale{render_scale}.Extent(pitch,dh,host_w,host_h)){error="scaled color resolve extent unsupported";return false;}
+    if(!RenderScale{color_scale}.Extent(pitch,dh,host_w,host_h)){error="scaled color resolve extent unsupported";return false;}
     reg::RB_COPY_CONTROL cc; cc.value = flags;
     auto sample_sel = rg::draw_util::SanitizeCopySampleSelect(
         cc.copy_sample_select, xenos::MsaaSamples(full.msaa()), false);
@@ -738,11 +912,16 @@ struct GuestExecutor::Impl {
     int32_t x=0,y=0,w=int32_t(full.width),h=int32_t(full.height);
     if(c.has_source_rect){x=c.source_rect[0];y=c.source_rect[1];w=c.source_rect[2]-x;h=c.source_rect[3]-y;}
     int32_t dx=c.has_dest_point?c.dest_point[0]:0,dy=c.has_dest_point?c.dest_point[1]:0;
-    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>source.width/render_scale||uint64_t(y)+h>source.height/render_scale||
-       (depth&&(uint64_t(x)+w>depth.width/render_scale||uint64_t(y)+h>depth.height/render_scale))||uint64_t(dx)+w>pitch||uint64_t(dy)+h>dh) {
+    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>source.width/color_scale||uint64_t(y)+h>source.height/color_scale||
+       (depth&&(uint64_t(x)+w>depth.width/depth_scale||uint64_t(y)+h>depth.height/depth_scale))||uint64_t(dx)+w>pitch||uint64_t(dy)+h>dh) {
       error="color resolve rectangle outside source/destination";return false;
     }
     Rect rect{uint32_t(x),uint32_t(y),uint32_t(w),uint32_t(h)};
+    if (depth && fast_path && !retain_all && REXCVAR_GET(native_metal_discard_before_full_clear) &&
+        submission.current_depth_target == depth && x == 0 && y == 0 &&
+        uint32_t(w)*depth_scale == depth.width && uint32_t(h)*depth_scale == depth.height) {
+      submission.EndRender(true, true);
+    }
     uint32_t base=c.dest_base&0x1fffffff;
     InvalidateTextureCacheRange(base, pitch * dh * 4);
     val_timing.Stop();
@@ -777,21 +956,28 @@ struct GuestExecutor::Impl {
     if(fast_path&&!retain_all){
       ResolvedTexture* target=nullptr;
       for(auto& r:resolved)if(r.address==base&&r.format==6)target=&r;
-      if(target&&(target->width!=pitch||target->height!=dh||target->endian!=endian)){error="resolved texture size/endian changed";return false;}
+      if(target&&(target->width!=pitch||target->height!=dh||target->endian!=endian||target->render_scale!=color_scale)){error="resolved texture size/endian/scale changed";return false;}
       if(!target){
-        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:host_h mipmapped:NO];
-        td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+        const uint32_t backing_height = InitialResolveBackingHeight(pitch, dh, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:backing_height*color_scale mipmapped:NO];
+        td.storageMode=MTLStorageModePrivate;
+        td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
+        if (!REXCVAR_GET(native_metal_compressed_resolves) || source.sampleCount > 1 || sample > 0) {
+          td.usage |= MTLTextureUsageShaderWrite;
+        }
         auto texture=[device newTextureWithDescriptor:td];if(!texture){error="GPU resolved texture allocation failed";return false;}
         resolved_owners.push_back(texture);
         resolved.push_back({base,6,pitch,dh,(__bridge void*)texture,endian,
                             uint32_t(dx),uint32_t(dy),uint32_t(dx+w),uint32_t(dy+h),sequence,false});
-        target=&resolved.back();target->render_scale=render_scale;
+        target=&resolved.back();target->render_scale=color_scale;
+        target->backing_height = backing_height == dh ? 0 : backing_height;
       } else {
+        if (!GrowResolveBacking(*target, uint32_t(dy+h), error)) return false;
         target->IncludeCoverage(dx,dy,dx+w,dy+h);
         target->last_resolve_sequence = sequence;
         target->dirty_by_cpu = false;
       }
-      if(!resolve_guest_buffer)resolve_guest_buffer=[device newBufferWithBytesNoCopy:const_cast<uint8_t*>(guest_memory) length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
+      auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
       if(!resolve_guest_buffer){error="GPU resolve guest-memory mapping failed";return false;}
       auto offset_key=std::make_tuple(uint32_t(dx),uint32_t(dy),pitch,uint32_t(w),uint32_t(h));
       auto& gpu_offsets=gpu_resolve_offsets[offset_key];
@@ -799,82 +985,23 @@ struct GuestExecutor::Impl {
       if(!gpu_offsets){error="GPU resolve offset allocation failed";return false;}
       const bool defer_resolve = defer_color_resolve;
       id<MTLTexture> target_tex = (__bridge id<MTLTexture>)target->texture;
-      // Note: Xbox 360 dest_pitch height  is 32-tile aligned (e.g. 736 for 720p), while  is 720p.
-      // Match against  and  (not ) so 1440p resolves use hardware MSAA resolve.
+      // Hardware resolve requires identical texture extents and full coverage.
       const bool can_hw_resolve = (source.sampleCount > 1) && (sample == -1) && !swap_rb &&
           (x == 0) && (y == 0) && (dx == 0) && (dy == 0) &&
           (uint32_t(w) == pitch) && (uint32_t(h) == dh) &&
           target_tex && (source.width == target_tex.width) && (source.height == target_tex.height);
       encode_timing.Stop();
-      // When source is already resolved or only consumed by subsequent GPU draws/Present,
-      // defer guest-RAM scatter and page-watch arming until an unaligned CPU/texture consumer reads it.
       const bool needs_immediate_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh);
-      auto src_it = targets.find(Key{full.surface_info, full.info, full.width, full.height, full.depth});
-      id<MTLTexture> on_chip_resolved = (src_it != targets.end()) ? src_it->second.msaa_resolve_scratch : nil;
-      if (can_hw_resolve && active_submission && active_submission->render_encoder &&
-          active_submission->current_render_target == source && on_chip_resolved) {
-        // Fused TBDR on-chip MSAA resolve: resolve happens during tile store when EndRender() runs,
-        // eliminating both DRAM MSAA writeback and any separate resolve pass.
-        active_submission->pending_color_store_action = (source.storageMode == MTLStorageModeMemoryless)
-            ? MTLStoreActionMultisampleResolve
-            : MTLStoreActionStoreAndMultisampleResolve;
-        active_submission->EndRender();
-        if (on_chip_resolved.width == target_tex.width && on_chip_resolved.height == target_tex.height) {
-          target->texture = (__bridge void*)on_chip_resolved;
-        } else {
-          uint32_t req_w = 0, req_h = 0;
-          RenderScale{render_scale}.Extent(uint32_t(w), uint32_t(h), req_w, req_h);
-          id<MTLTexture> logical = (__bridge id<MTLTexture>)target->logical_texture.get();
-          if (!logical || target->logical_width != uint32_t(w) || target->logical_height != uint32_t(h) ||
-              logical.width != req_w || logical.height != req_h || logical.pixelFormat != target_tex.pixelFormat) {
-            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target_tex.pixelFormat width:req_w height:req_h mipmapped:NO];
-            td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-            logical = [device newTextureWithDescriptor:td];
-            target->logical_texture = std::shared_ptr<void>((__bridge_retained void*)logical, [](void* p){ CFRelease(p); });
-            target->logical_width = uint32_t(w);
-            target->logical_height = uint32_t(h);
-          }
-          auto cmd = BatchCommand(queue);
-          auto blit = [cmd blitCommandEncoder];
-          [blit copyFromTexture:on_chip_resolved sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                     sourceSize:MTLSizeMake(on_chip_resolved.width, on_chip_resolved.height, 1)
-                      toTexture:target_tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-          if (logical) {
-            [blit copyFromTexture:on_chip_resolved sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                       sourceSize:MTLSizeMake(req_w, req_h, 1)
-                        toTexture:logical destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-          }
-          [blit endEncoding];
-          target->logical_sequence = sequence;
-          target->logical_source = target->texture;
-        }
+      if (can_hw_resolve) {
+        if (!HardwareResolveColorPrivate((__bridge void*)device, (__bridge void*)queue,
+                                         (__bridge void*)source, (__bridge void*)target_tex,
+                                         error, defer_resolve)) return false;
         target->ram_scatter_pending = true;
         target->ram_scatter_bytes = max_offset + 4;
-      } else if (can_hw_resolve) {
-        id<MTLTexture> hw_dst = (on_chip_resolved && on_chip_resolved.height != target_tex.height) ? on_chip_resolved : target_tex;
-        if(!HardwareResolveColorPrivate((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,(__bridge void*)hw_dst,error,defer_resolve))return false;
-        if (hw_dst != target_tex) target->texture = (__bridge void*)hw_dst;
-        if (needs_immediate_ram) {
-          {
-            timing::Scope write_scope(timing::ResolveGuestWrite);
-            if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
-          }
-          if(!ScatterResolvedColorToGuestGpu((__bridge void*)device,(__bridge void*)queue,target->texture,(__bridge void*)resolve_guest_buffer,
-              rect,dx,dy,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,render_scale))return false;
-          {
-            timing::Scope watch_scope(timing::WriteWatchArming);
-            if(cpu_write_watch)cpu_write_watch(base,max_offset+4);
-          }
-          target->ram_scatter_pending = false;
-        } else {
-          target->ram_scatter_pending = true;
-          target->ram_scatter_bytes = max_offset + 4;
-        }
       } else {
-        const Rect host_rect{uint32_t(x)*render_scale, uint32_t(y)*render_scale, uint32_t(w)*render_scale, uint32_t(h)*render_scale};
-        const uint32_t host_dx = uint32_t(dx) * render_scale;
-        const uint32_t host_dy = uint32_t(dy) * render_scale;
+        const Rect host_rect{uint32_t(x)*color_scale, uint32_t(y)*color_scale, uint32_t(w)*color_scale, uint32_t(h)*color_scale};
+        const uint32_t host_dx = uint32_t(dx) * color_scale;
+        const uint32_t host_dy = uint32_t(dy) * color_scale;
         const bool can_single_resolve = (source.sampleCount == 1) && (sample <= 0) &&
             target_tex && (source.pixelFormat == target_tex.pixelFormat) &&
             (host_rect.x + host_rect.width <= source.width) && (host_rect.y + host_rect.height <= source.height) &&
@@ -893,11 +1020,7 @@ struct GuestExecutor::Impl {
               if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
             }
             if(!ScatterResolvedColorToGuestGpu((__bridge void*)device,(__bridge void*)queue,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,render_scale))return false;
-            {
-              timing::Scope watch_scope(timing::WriteWatchArming);
-              if(cpu_write_watch)cpu_write_watch(base,max_offset+4);
-            }
+                rect,dx,dy,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale))return false;
             target->ram_scatter_pending = false;
           } else {
             target->ram_scatter_pending = true;
@@ -910,48 +1033,22 @@ struct GuestExecutor::Impl {
               if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
             }
             if(!ResolveColorGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,render_scale,direct_single_color_resolve,true))return false;
-            {
-              timing::Scope watch_scope(timing::WriteWatchArming);
-              if(cpu_write_watch)cpu_write_watch(base,max_offset+4);
-            }
+                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,true))return false;
             target->ram_scatter_pending = false;
           } else {
             if(!ResolveColorGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,render_scale,direct_single_color_resolve,false))return false;
+                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,false))return false;
             target->ram_scatter_pending = true;
             target->ram_scatter_bytes = max_offset + 4;
           }
         }
       }
-      if (target && (uint32_t(w) != target->width || uint32_t(h) != target->height)) {
-        if (target->logical_sequence != sequence) {
-          uint32_t req_w = 0, req_h = 0;
-          RenderScale{render_scale}.Extent(uint32_t(w), uint32_t(h), req_w, req_h);
-          id<MTLTexture> target_tex_obj = (__bridge id<MTLTexture>)target->texture;
-          id<MTLTexture> logical = (__bridge id<MTLTexture>)target->logical_texture.get();
-          if (!logical || target->logical_width != uint32_t(w) || target->logical_height != uint32_t(h) ||
-              logical.width != req_w || logical.height != req_h || logical.pixelFormat != target_tex_obj.pixelFormat) {
-            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target_tex_obj.pixelFormat width:req_w height:req_h mipmapped:NO];
-            td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-            logical = [device newTextureWithDescriptor:td];
-            target->logical_texture = std::shared_ptr<void>((__bridge_retained void*)logical, [](void* p){ CFRelease(p); });
-            target->logical_width = uint32_t(w);
-            target->logical_height = uint32_t(h);
-          }
-          if (logical && target_tex_obj) {
-            auto cmd = BatchCommand(queue);
-            auto blit = [cmd blitCommandEncoder];
-            [blit copyFromTexture:target_tex_obj sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                       sourceSize:MTLSizeMake(req_w, req_h, 1)
-                        toTexture:logical destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-            [blit endEncoding];
-          }
-          target->logical_sequence = sequence;
-          target->logical_source = target->texture;
-        }
-      }
+      if (!REXCVAR_GET(native_metal_compact_resolves) &&
+          (uint32_t(w) != target->width || uint32_t(h) != target->height) &&
+          target->HasCompleteCoverage(uint32_t(w),uint32_t(h)) &&
+          !PrepareResolvedSampling((__bridge void*)device,(__bridge void*)queue,*target,w,h,error))
+        return false;
+      ArmResolvedWriteWatch(*target, max_offset + 4);
     }else{
     encode_timing.Stop();
     if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,rect,sample,(c.dest_info>>24)&1,words,error))return false;
@@ -989,15 +1086,16 @@ struct GuestExecutor::Impl {
         if(!depth){error="depth clear flag set without depth attachment";return false;}
         qz = float(std::min(16777215u,uint32_t(std::clamp(float(c.f1),0.0f,1.0f)*16777215.0f+0.5f)))/16777215.0f;
       }
-      Rect host_r = HostRect(rect);
+      Rect host_r = HostRect(rect, color_scale);
+      const Rect depth_rect = HostRect(rect, depth_scale);
       const bool is_full_color = !do_color_clear || (!source || (host_r.x == 0 && host_r.y == 0 && host_r.width == source.width && host_r.height == source.height));
-      const bool is_full_depth = !do_depth_clear || (!depth || (host_r.x == 0 && host_r.y == 0 && host_r.width == depth.width && host_r.height == depth.height));
+      const bool is_full_depth = !do_depth_clear || (!depth || (depth_rect.x == 0 && depth_rect.y == 0 && depth_rect.width == depth.width && depth_rect.height == depth.height));
       bool deferred = false;
       if (defer_full_clears && fast_path && !retain_all && is_full_color && is_full_depth) {
         bool ok = true;
         if (do_color_clear && source) {
           bool coalesced = false;
-          const uint32_t s_scale = SurfaceScale(c.surfaces[0]);
+          const uint32_t s_scale = color_scale;
           const uint32_t pitch_tiles = ((uint32_t(c.surfaces[0].pitch()) << (c.surfaces[0].msaa() >= 2)) + 79) / 80;
           const uint32_t height_tiles = ((uint32_t(source.height / s_scale) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
           const uint32_t tile_count = pitch_tiles * height_tiles;
@@ -1010,7 +1108,7 @@ struct GuestExecutor::Impl {
         }
         if (ok && do_depth_clear && depth) {
           bool coalesced = false;
-          const uint32_t s_scale = SurfaceScale(c.surfaces[4]);
+          const uint32_t s_scale = depth_scale;
           const uint32_t pitch_tiles = ((uint32_t(c.surfaces[4].pitch()) << (c.surfaces[4].msaa() >= 2)) + 79) / 80;
           const uint32_t height_tiles = ((uint32_t(depth.height / s_scale) << (c.surfaces[4].msaa() >= 1)) + 15) / 16;
           const uint32_t tile_count = pitch_tiles * height_tiles;
@@ -1023,7 +1121,12 @@ struct GuestExecutor::Impl {
         }
         if (ok) deferred = true;
       }
-      if (!deferred) {
+      if (!deferred && do_depth_clear && depth_scale != color_scale) {
+        if (!FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)depth,
+                      depth_rect, {}, true, qz, true, c.clear_stencil, error)) return false;
+        if (do_color_clear && !FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
+                                        host_r, c.color, false, 0, false, 0, error)) return false;
+      } else if (!deferred) {
         if(!FillRectAttachments((__bridge void*)device,(__bridge void*)queue,
                                 do_color_clear ? (__bridge void*)source : nullptr,
                                 do_depth_clear ? (__bridge void*)depth : nullptr,
@@ -1032,9 +1135,10 @@ struct GuestExecutor::Impl {
       }
     }
     if((flags&0x100)&&!RecordColorClear(c.surfaces[0],source,rect,c.color,error))return false;
-    if((flags&0x200) && (!fast_path || retain_all)){
+    if((flags&0x200) && (!fast_path || retain_all || track_msaa_clear_aliases)){
       timing::Scope edram_scope(timing::EdramUpdates);
-      cleared_edram.Update(EdramLayout(c.surfaces[4]),rect.x,rect.y,rect.width,rect.height,false);
+      cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[4])),
+                           rect.x,rect.y,rect.width,rect.height,false);
     }
     if(retain_all || (!fast_path && kind_counts[unsigned(c.type)] < kRetainedPerKind)) {
       timing::Scope post_timing(timing::PostResolveEvidence);
@@ -1065,7 +1169,7 @@ struct GuestExecutor::Impl {
 
     const uint32_t pitch=c.dest_pitch&0x3fff, dest_height=(c.dest_pitch>>16)&0x3fff;
     uint32_t host_w=0,host_h=0;
-    const uint32_t eff_scale = SurfaceScale(s);
+    const uint32_t eff_scale = SurfaceScale(TiledSurface(s));
     if(!RenderScale{eff_scale}.Extent(pitch,dest_height,host_w,host_h)){error="scaled depth resolve extent unsupported";return false;}
     if(!s.depth || s.format()!=0 ||
        !c.has_dest_packet || !pitch || !dest_height || c.r[5] || c.r[6] ||
@@ -1118,7 +1222,7 @@ struct GuestExecutor::Impl {
 
     if(fast_path && !retain_all){
       timing::Scope encode_timing(timing::ResolveCpuValidationEncoding);
-      if(!resolve_guest_buffer)resolve_guest_buffer=[device newBufferWithBytesNoCopy:const_cast<uint8_t*>(guest_memory) length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
+      auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
       if(!resolve_guest_buffer){error="GPU depth resolve guest-memory mapping failed";return false;}
       static std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>, id<MTLBuffer>> s_gpu_depth_offsets;
       auto& gpu_offsets = s_gpu_depth_offsets[{uint32_t(dx), uint32_t(dy), pitch, uint32_t(w), uint32_t(h)}];
@@ -1128,15 +1232,23 @@ struct GuestExecutor::Impl {
       timing::DepthProducerTrace depth_trace{};
       for(auto& r:resolved)if(r.address==base&&r.format==22)target=&r;
       if(target)depth_trace.coverage_before={target->covered_min_x,target->covered_min_y,target->covered_max_x,target->covered_max_y};
+      const bool needs_immediate_depth_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dest_height);
       if(!target){
-        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:host_w height:host_h mipmapped:NO];
-        td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
+        const uint32_t backing_height = InitialResolveBackingHeight(pitch, dest_height, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:host_w height:backing_height*eff_scale mipmapped:NO];
+        td.storageMode=MTLStorageModePrivate;
+        td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
+        if (!REXCVAR_GET(native_metal_compressed_resolves) || source.sampleCount > 1 || needs_immediate_depth_ram) {
+          td.usage |= MTLTextureUsageShaderWrite;
+        }
         auto texture=[device newTextureWithDescriptor:td];if(!texture){error="resolved depth sampling allocation failed";return false;}
         resolved_owners.push_back(texture);resolved.push_back({base,22,pitch,dest_height,(__bridge void*)texture,2,
           uint32_t(dx),uint32_t(dy),uint32_t(dx+w),uint32_t(dy+h),sequence,false});
         target=&resolved.back();target->render_scale=eff_scale;timing::CountAllocation();
+        target->backing_height = backing_height == dest_height ? 0 : backing_height;
       }else{
         if(target->width!=pitch || target->height!=dest_height){error="resolved depth extent changed";return false;}
+        if (!GrowResolveBacking(*target, uint32_t(dy+h), error)) return false;
         target->IncludeCoverage(dx,dy,dx+w,dy+h);target->last_resolve_sequence=sequence;target->dirty_by_cpu=false;
       }
       if (!existing->second.stencil_view) {
@@ -1147,15 +1259,6 @@ struct GuestExecutor::Impl {
         timing::CountStencilViewHit();
       }
       encode_timing.Stop();
-      const bool needs_immediate_depth_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dest_height);
-      if (fast_path && !retain_all && existing->second.pass_draw_count > 0 &&
-          existing->second.current_pass_sig == existing->second.last_resolved_pass_sig &&
-          target && target->HasCompleteCoverage(pitch, dest_height) && !target->dirty_by_cpu &&
-          !needs_immediate_depth_ram) {
-        target->last_resolve_sequence = sequence;
-        return true;
-      }
-      existing->second.last_resolved_pass_sig = existing->second.current_pass_sig;
       if (needs_immediate_depth_ram) {
         timing::Scope write_scope(timing::ResolveGuestWrite);
         if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
@@ -1164,36 +1267,34 @@ struct GuestExecutor::Impl {
         if (!RenderResolveDepthPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
                                        target->texture, x, y, w, h, dx, dy, eff_scale, error, defer_depth)) return false;
       } else {
-        if(!ResolveDepthGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,(__bridge void*)resolve_guest_buffer,depth_sample,w,h,base,offsets,(__bridge void*)gpu_offsets,error,defer_depth,x,y,target->texture,dx,dy,(__bridge void*)existing->second.stencil_view,eff_scale,needs_immediate_depth_ram))return false;
-      }
-      if (target && (uint32_t(w) != target->width || uint32_t(h) != target->height)) {
-        if (target->logical_sequence != sequence) {
-          uint32_t req_w = 0, req_h = 0;
-          RenderScale{eff_scale}.Extent(uint32_t(w), uint32_t(h), req_w, req_h);
-          id<MTLTexture> target_tex_obj = (__bridge id<MTLTexture>)target->texture;
-          id<MTLTexture> logical = (__bridge id<MTLTexture>)target->logical_texture.get();
-          if (!logical || target->logical_width != uint32_t(w) || target->logical_height != uint32_t(h) ||
-              logical.width != req_w || logical.height != req_h || logical.pixelFormat != target_tex_obj.pixelFormat) {
-            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target_tex_obj.pixelFormat width:req_w height:req_h mipmapped:NO];
+        if (target && target->texture) {
+          id<MTLTexture> old_tex = (__bridge id<MTLTexture>)target->texture;
+          if (!(old_tex.usage & MTLTextureUsageShaderWrite)) {
+            auto owner = std::find(resolved_owners.begin(), resolved_owners.end(), old_tex);
+            if (owner == resolved_owners.end()) { error = "resolved depth backing owner missing"; return false; }
+            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:old_tex.pixelFormat width:old_tex.width height:old_tex.height mipmapped:NO];
             td.storageMode = MTLStorageModePrivate;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-            logical = [device newTextureWithDescriptor:td];
-            target->logical_texture = std::shared_ptr<void>((__bridge_retained void*)logical, [](void* p){ CFRelease(p); });
-            target->logical_width = uint32_t(w);
-            target->logical_height = uint32_t(h);
-          }
-          if (logical && target_tex_obj) {
+            td.usage = old_tex.usage | MTLTextureUsageShaderWrite;
+            auto upgraded = [device newTextureWithDescriptor:td];
+            if (!upgraded) { error = "upgraded resolved depth allocation failed"; return false; }
             auto cmd = BatchCommand(queue);
             auto blit = [cmd blitCommandEncoder];
-            [blit copyFromTexture:target_tex_obj sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                       sourceSize:MTLSizeMake(req_w, req_h, 1)
-                        toTexture:logical destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+            [blit copyFromTexture:old_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                       sourceSize:MTLSizeMake(old_tex.width,old_tex.height,1) toTexture:upgraded
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
             [blit endEncoding];
+            if (!FinishBatchCommand(cmd, error, active_submission != nullptr)) return false;
+            *owner = upgraded;
+            target->texture = (__bridge void*)upgraded;
           }
-          target->logical_sequence = sequence;
-          target->logical_source = target->texture;
         }
+        if(!ResolveDepthGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,(__bridge void*)resolve_guest_buffer,depth_sample,w,h,base,offsets,(__bridge void*)gpu_offsets,error,defer_depth,x,y,target->texture,dx,dy,(__bridge void*)existing->second.stencil_view,eff_scale,needs_immediate_depth_ram))return false;
       }
+      if (!REXCVAR_GET(native_metal_compact_resolves) &&
+          (uint32_t(w) != target->width || uint32_t(h) != target->height) &&
+          target->HasCompleteCoverage(uint32_t(w),uint32_t(h)) &&
+          !PrepareResolvedSampling((__bridge void*)device,(__bridge void*)queue,*target,w,h,error))
+        return false;
       if(base==0x0e8e8000u || !target->HasCompleteCoverage(pitch,dest_height)){
         depth_trace.sequence=sequence;depth_trace.source_surface_info=s.surface_info;depth_trace.source_info=s.info;
         depth_trace.source_width=source.width;depth_trace.source_height=source.height;depth_trace.source_samples=source.sampleCount;
@@ -1206,13 +1307,12 @@ struct GuestExecutor::Impl {
         timing::RecordDepthProducerTrace(depth_trace);
       }
       if (needs_immediate_depth_ram) {
-        timing::Scope watch_scope(timing::WriteWatchArming);
-        if(cpu_write_watch)cpu_write_watch(base,max_offset+4);
         target->ram_scatter_pending = false;
       } else {
         target->ram_scatter_pending = true;
         target->ram_scatter_bytes = max_offset + 4;
       }
+      ArmResolvedWriteWatch(*target, max_offset + 4);
       {
         timing::Scope owner_scope(timing::OwnershipRegistration);
         RegisterGuestMemoryRange(base, pitch * dest_height * 4);
@@ -1270,23 +1370,14 @@ struct GuestExecutor::Impl {
     // Apple has no D24S8. D32FloatS8 is valid for clears; depth draws must
     // implement guest quantization before this mapping can be generalized.
     d.pixelFormat=s.depth ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatRGBA8Unorm;
-    const bool use_memoryless_color = fast_path && !retain_all && !s.depth && s.samples() > 1;
-    d.storageMode = use_memoryless_color ? MTLStorageModeMemoryless : MTLStorageModePrivate;
-    d.usage = use_memoryless_color ? MTLTextureUsageRenderTarget : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    // Guest attachments may be loaded again after an encoder break or resolve.
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (s.depth) d.usage |= MTLTextureUsagePixelFormatView;
     id<MTLTexture> texture=[device newTextureWithDescriptor:d];
     if (!texture) { error="Metal surface allocation failed"; return nil; }
-    id<MTLTexture> resolve_scratch = nil;
-    if (!s.depth && s.samples() > 1) {
-      MTLTextureDescriptor* rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                    width:host_w height:host_h mipmapped:NO];
-      rd.storageMode = MTLStorageModePrivate;
-      rd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-      resolve_scratch = [device newTextureWithDescriptor:rd];
-      if (!resolve_scratch) { error="Metal MSAA resolve scratch allocation failed"; return nil; }
-    }
     TargetEntry entry{};
     entry.texture = texture;
-    entry.msaa_resolve_scratch = resolve_scratch;
     targets.emplace(key, std::move(entry)); return texture;
   }
   bool Complete(id<MTLCommandBuffer> command,std::string& error) {
@@ -1322,16 +1413,20 @@ struct GuestExecutor::Impl {
         if(c.r[1]&~0x3Fu) {error="unknown clear flags";return false;}
         // Validate ALL attachments before encoding any operation.
         std::array<id<MTLTexture>,5> textures{};
+        std::array<uint32_t,5> scales{};
         for(uint32_t i=0;i<5;++i) {
           if(!(c.r[1]&(i==4?0x30u:1u<<i)) || !c.surfaces[i]) continue;
           textures[i]=Target(c.surfaces[i],error);if(!textures[i])return false;
+          scales[i] = SurfaceScale(TiledSurface(c.surfaces[i]));
           if(i<4 && !c.has_color) {error="clear color absent";return false;}
         }
         for(float v:c.color)if(!std::isfinite(v)){error="nonfinite clear color";return false;}
-        const bool is_partial = c.has_rect && (
-          (textures[0] && (c.rect[0]!=0 || c.rect[1]!=0 || c.rect[2]!=int32_t(textures[0].width/SurfaceScale(c.surfaces[0])) || c.rect[3]!=int32_t(textures[0].height/SurfaceScale(c.surfaces[0])))) ||
-          (textures[4] && (c.rect[0]!=0 || c.rect[1]!=0 || c.rect[2]!=int32_t(textures[4].width/SurfaceScale(c.surfaces[4])) || c.rect[3]!=int32_t(textures[4].height/SurfaceScale(c.surfaces[4]))))
-        );
+        bool is_partial = false;
+        for (uint32_t i=0; c.has_rect && i<5; ++i) {
+          if (textures[i] && (c.rect[0]!=0 || c.rect[1]!=0 ||
+                             c.rect[2]!=int32_t(textures[i].width/scales[i]) ||
+                             c.rect[3]!=int32_t(textures[i].height/scales[i]))) is_partial = true;
+        }
         if(is_partial) {
           int32_t rx = std::max(0, c.rect[0]);
           int32_t ry = std::max(0, c.rect[1]);
@@ -1342,28 +1437,32 @@ struct GuestExecutor::Impl {
           bool clear_d = textures[4] && ((c.r[1] & 0x10) != 0);
           bool clear_s = textures[4] && ((c.r[1] & 0x20) != 0);
           float qz = float(std::min(16777215u, uint32_t(std::clamp(float(c.f1), 0.0f, 1.0f) * 16777215.0f + 0.5f))) / 16777215.0f;
-          Rect host_r{};
-          uint32_t eff_scale = textures[0] ? SurfaceScale(c.surfaces[0]) : (textures[4] ? SurfaceScale(c.surfaces[4]) : render_scale);
-          RenderScale{eff_scale}.Rectangle(r, host_r);
-
+          const bool split_depth = textures[0] && textures[4] && scales[0] != scales[4];
+          const Rect host_r = HostRect(r, textures[0] ? scales[0] : (textures[4] ? scales[4] : render_scale));
           if (!FillRectAttachments((__bridge void*)device, (__bridge void*)queue,
-                                   (__bridge void*)textures[0], (__bridge void*)textures[4],
+                                   (__bridge void*)textures[0], split_depth ? nullptr : (__bridge void*)textures[4],
                                    host_r, c.color, textures[0] != nil,
-                                   clear_d, qz, clear_s, uint8_t(c.r[5] & 255), error)) return false;
+                                   !split_depth && clear_d, qz, !split_depth && clear_s,
+                                   uint8_t(c.r[5] & 255), error)) return false;
+          if (split_depth && !FillRect((__bridge void*)device, (__bridge void*)queue,
+                                      (__bridge void*)textures[4], HostRect(r, scales[4]), {},
+                                      clear_d,qz,clear_s,uint8_t(c.r[5] & 255),error)) return false;
           for(uint32_t i=1;i<4;++i) if(textures[i]) {
             Rect extra_r{};
-            RenderScale{SurfaceScale(c.surfaces[i])}.Rectangle(r, extra_r);
+            RenderScale{scales[i]}.Rectangle(r, extra_r);
             if(!FillRectAttachments((__bridge void*)device, (__bridge void*)queue,
                                     (__bridge void*)textures[i], nullptr,
                                     extra_r, c.color, true, false, 0.0f, false, 0, error)) return false;
           }
-          if(!fast_path || retain_all) {
+          if(!fast_path || retain_all || track_msaa_clear_aliases) {
             timing::Scope edram_scope(timing::EdramUpdates);
             for(uint32_t i=0;i<4;++i) if(textures[i]) {
-              cleared_edram.Update(EdramLayout(c.surfaces[i]),r.x,r.y,r.width,r.height,false);
+              cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[i])),
+                                   r.x,r.y,r.width,r.height,false);
             }
             if(textures[4]) {
-              cleared_edram.Update(EdramLayout(c.surfaces[4]),r.x,r.y,r.width,r.height,false);
+              cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[4])),
+                                   r.x,r.y,r.width,r.height,false);
             }
           }
           return true;
@@ -1372,15 +1471,11 @@ struct GuestExecutor::Impl {
         if(textures[4] && (c.r[1]&0x10)) {
           clear_depth_val = float(std::min(16777215u, uint32_t(std::clamp(clear_depth_val, 0.0f, 1.0f) * 16777215.0f + 0.5f))) / 16777215.0f;
         }
-        if(textures[4] && (c.r[1]&0x30)) {
-          GuestSurface full = TiledSurface(c.surfaces[4]);
-          auto existing = targets.find(Key{full.surface_info,full.info,full.width,full.height,full.depth});
-          if(existing != targets.end()) {
-            existing->second.current_pass_sig = std::hash<uint32_t>{}(c.r[1]) ^ (std::hash<float>{}(clear_depth_val) << 1);
-            existing->second.pass_draw_count = 0;
-          }
-        }
         clear_val.Stop();
+        if (fast_path && !retain_all && REXCVAR_GET(native_metal_discard_before_full_clear) &&
+            textures[4] && submission.current_depth_target == textures[4]) {
+          submission.EndRender((c.r[1] & 0x10) != 0, (c.r[1] & 0x20) != 0);
+        }
         std::array<id<MTLBuffer>,4> captures{};
         std::array<size_t,4> rows{};
         bool deferred = false;
@@ -1390,7 +1485,7 @@ struct GuestExecutor::Impl {
           for (uint32_t i = 0; i < 5; ++i) {
             if (textures[i]) {
               bool coalesced = false;
-              const uint32_t s_scale = SurfaceScale(c.surfaces[i]);
+              const uint32_t s_scale = scales[i];
               const uint32_t pitch_tiles = ((uint32_t(c.surfaces[i].pitch()) << (c.surfaces[i].msaa() >= 2)) + 79) / 80;
               const uint32_t height_tiles = ((uint32_t(textures[i].height / s_scale) << (c.surfaces[i].msaa() >= 1)) + 15) / 16;
               const uint32_t tile_count = pitch_tiles * height_tiles;
@@ -1431,8 +1526,8 @@ struct GuestExecutor::Impl {
             }
             if(textures[4]) {
               any=true;
-              auto d=pass.depthAttachment;d.texture=textures[4];d.loadAction=c.r[1]&0x10?MTLLoadActionClear:MTLLoadActionLoad;d.storeAction=MTLStoreActionDontCare;d.clearDepth=clear_depth_val;
-              auto s=pass.stencilAttachment;s.texture=textures[4];s.loadAction=c.r[1]&0x20?MTLLoadActionClear:MTLLoadActionLoad;s.storeAction=MTLStoreActionDontCare;s.clearStencil=c.r[5]&255;
+              auto d=pass.depthAttachment;d.texture=textures[4];d.loadAction=c.r[1]&0x10?MTLLoadActionClear:MTLLoadActionLoad;d.storeAction=MTLStoreActionStore;d.clearDepth=clear_depth_val;
+              auto s=pass.stencilAttachment;s.texture=textures[4];s.loadAction=c.r[1]&0x20?MTLLoadActionClear:MTLLoadActionLoad;s.storeAction=MTLStoreActionStore;s.clearStencil=c.r[5]&255;
             }
             if(any){
               auto encoder=[command renderCommandEncoderWithDescriptor:pass];
@@ -1481,13 +1576,14 @@ struct GuestExecutor::Impl {
           if(!FinishBatchCommand(command,error,fast_path&&!retain_all))return false;
         }
         for(uint32_t i=0;i<5;++i)if(textures[i]){
-          const uint32_t s_scale = SurfaceScale(c.surfaces[i]);
+          const uint32_t s_scale = scales[i];
           if(i<4){
             timing::Scope book_scope(timing::ClearBookkeeping);
             if(!RecordColorClear(c.surfaces[i],textures[i],{0,0,uint32_t(textures[i].width/s_scale),uint32_t(textures[i].height/s_scale)},c.color,error))return false;
-          } else if(!fast_path || retain_all) {
+          } else if(!fast_path || retain_all || track_msaa_clear_aliases) {
             timing::Scope edram_scope(timing::EdramUpdates);
-            cleared_edram.Update(EdramLayout(c.surfaces[i]),0,0,textures[i].width/s_scale,textures[i].height/s_scale,false);
+            cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[i])),0,0,
+                                 textures[i].width/s_scale,textures[i].height/s_scale,false);
           }
         }
         for(uint32_t i=0;i<4;++i) if(captures[i]) {
@@ -1522,7 +1618,8 @@ struct GuestExecutor::Impl {
           key.output_format = (c.dest_info >> 7) & 0x3f;
           key.endian_swap = c.dest_info & 7;
           key.has_copy_clear = (c.r[1] & 0x100) != 0;
-          uint64_t pixels = uint64_t(key.dst_width) * key.dst_height * render_scale * render_scale;
+          const uint32_t scale = SurfaceScale(TiledSurface(c.surfaces[0]));
+          uint64_t pixels = uint64_t(key.dst_width) * key.dst_height * scale * scale;
           uint64_t tex_bytes = pixels * 4;
           uint64_t ram_bytes = uint64_t(c.dest_pitch & 0x3fff) * key.dst_height;
           census->RecordResolve(timing_frame, key, pixels, tex_bytes, ram_bytes);
@@ -1538,20 +1635,10 @@ struct GuestExecutor::Impl {
         // draws into the first full-resolution (>=1280) scene draw, commit queued
         // work asynchronously so the GPU starts immediately while the CPU encodes
         // the main scene pass.
-        if (fast_path && !retain_all && !mid_frame_kicked && REXCVAR_GET(native_metal_mid_frame_kickoff) &&
+        if (fast_path && !retain_all && !mid_frame_kicked && mid_frame_kickoff_enabled &&
             c.surfaces[0] && c.surfaces[0].width >= 1280 && draws > 0) {
           mid_frame_kicked = true;
           if (!submission.Flush(error, /*async=*/true)) return false;
-        }
-        if (!c.surfaces[0] && c.surfaces[4]) {
-          GuestSurface full = TiledSurface(c.surfaces[4]);
-          auto existing = targets.find(Key{full.surface_info,full.info,full.width,full.height,full.depth});
-          if (existing != targets.end()) {
-            existing->second.current_pass_sig = (existing->second.current_pass_sig * 31) ^
-                (c.programs[0] ? c.programs[0]->hash : 0) ^
-                (uint64_t(c.r[1]) << 32) ^ uint64_t(c.r[0]);
-            ++existing->second.pass_draw_count;
-          }
         }
         const bool ok=Draw(c,error);
         if(!ok||!fast_path||retain_all)
@@ -1602,6 +1689,7 @@ struct GuestExecutor::Impl {
         if(!presenter(f,rgba,front_tex,dir,displayed,error))return false;
         ++present_commands;if(displayed)++presents;
         mid_frame_kicked = false;
+        RefreshFrameSettings();
         return true;
       }
       case Command::Type::kFrameEnd:
@@ -1669,6 +1757,9 @@ struct GuestExecutor::Impl {
 GuestExecutor::GuestExecutor():impl_(std::make_unique<Impl>()){}
 GuestExecutor::~GuestExecutor()=default;
 bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::path& dir,std::string& error) {
+  impl_->RefreshFrameSettings();
+  impl_->submission.constant_ring_bytes = REXCVAR_GET(native_metal_small_constant_ring)
+      ? 4u << 20 : SubmissionBatch::kConstantRingBytes;
   if(!device||!queue||dir.empty()){error="guest executor requires lifecycle device/queue and run directory";return false;}
   impl_->device=(__bridge id<MTLDevice>)device;impl_->queue=(__bridge id<MTLCommandQueue>)queue;
   if(impl_->queue.device!=impl_->device){error="guest queue/device mismatch";return false;}
@@ -1682,14 +1773,14 @@ bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::p
         auto dAtt = pass.depthAttachment;
         dAtt.texture = entry.texture;
         dAtt.loadAction = MTLLoadActionClear;
-        dAtt.storeAction = MTLStoreActionDontCare;
+        dAtt.storeAction = MTLStoreActionStore;
         dAtt.clearDepth = entry.clear_depth;
       }
       if (entry.stencil_pending) {
         auto sAtt = pass.stencilAttachment;
         sAtt.texture = entry.texture;
         sAtt.loadAction = MTLLoadActionClear;
-        sAtt.storeAction = MTLStoreActionDontCare;
+        sAtt.storeAction = MTLStoreActionStore;
         sAtt.clearStencil = entry.clear_stencil;
       }
     } else {
@@ -1717,7 +1808,14 @@ bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::p
   if(!impl_->events||!impl_->timing_events){error="cannot open guest evidence/timing";return false;}return true;
 }
 void GuestExecutor::SetGuestMemory(const uint8_t* base) { impl_->guest_memory=base; }
-void GuestExecutor::SetCpuWriteWatch(CpuWriteWatch arm){impl_->cpu_write_watch=std::move(arm);}
+void GuestExecutor::SetCpuWriteWatch(CpuWriteWatch arm, CpuWriteCoverage covers_all_writes) {
+  impl_->cpu_write_watch = std::move(arm);
+  impl_->submission.texture_write_watch = &impl_->cpu_write_watch;
+  impl_->submission.texture_write_coverage = std::move(covers_all_writes);
+  impl_->submission.texture_cache_session =
+      SubmissionBatch::next_texture_cache_session.fetch_add(1, std::memory_order_relaxed);
+  for (auto& target : impl_->resolved) target.watched_ram_bytes = 0;
+}
 void GuestExecutor::NotifyCpuWrite(uint32_t address,uint32_t size){
   if(!size)return;
   impl_->cpu_notification_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1790,6 +1888,8 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
         impl_->census->BeginFrame(impl_->timing_frame);
         impl_->census_started_frame = impl_->timing_frame;
       }
+      if (c.type == Command::Type::kPresent)
+        impl_->census->RecordPresentAttempt(impl_->timing_frame);
     }
     timing::Activate active(impl_->frame_timing);
     SubmissionScope submission(impl_->fast_path&&!impl_->retain_all?&impl_->submission:nullptr);
@@ -1815,6 +1915,8 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       operation.Stop();
       ++impl_->sequence;
       if(!ok||c.type==Command::Type::kPresent){
+        if (REXCVAR_GET(native_metal_capture_gameplay_frame))
+          impl_->AdvanceGpuCapture(ok && c.type==Command::Type::kPresent,impl_->frame_timing.calls[timing::Draw]);
         if (impl_->census && impl_->census->IsEnabled()) {
           impl_->census->EndFrame(impl_->timing_frame);
         }

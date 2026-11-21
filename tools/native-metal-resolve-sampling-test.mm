@@ -5,6 +5,7 @@
 #include "native_metal_submission.h"
 #include "commands.h"
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/cvar.h>
 #import <Metal/Metal.h>
 #include <cstring>
 #include <cmath>
@@ -13,6 +14,8 @@
 #include <stdexcept>
 using namespace cosmic::metal;
 using native_x_renderer::Command;
+REXCVAR_DECLARE(bool, native_metal_compact_resolves);
+REXCVAR_DECLARE(bool, native_metal_native_small_targets);
 static void Check(bool b,const std::string& s){if(!b)throw std::runtime_error(s);}
 static std::vector<uint32_t> Read(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t){
   auto b=[d newBufferWithLength:t.width*t.height*4 options:MTLResourceStorageModeShared];
@@ -142,24 +145,18 @@ static void TestTiledDepthResolveChecks(id<MTLDevice> d, id<MTLCommandQueue> q, 
   Check(r->HasCompleteCoverage(1280, 720), "tiled implicit depth resolve must have complete 1280x720 coverage");
 
   Check(e.Synchronize(error), error);
-
-  uint32_t off_top = rex::graphics::texture_util::GetTiledOffset2D(500, 100, 1280, 2);
-  uint32_t raw_top = *reinterpret_cast<const uint32_t*>(memory.data() + dest_base + off_top);
-  uint32_t word_top = __builtin_bswap32(raw_top);
-  uint32_t z24_top = word_top >> 8;
-  uint8_t s_top = word_top & 0xFF;
-  float depth_top = DepthUnorm24ToFloat(z24_top);
-  Check(s_top == 0x11, "top stencil mismatch");
-  Check(std::fabs(depth_top - 0.25f) < 1e-5f, "top depth mismatch");
-
-  uint32_t off_bottom = rex::graphics::texture_util::GetTiledOffset2D(500, 500, 1280, 2);
-  uint32_t raw_bottom = *reinterpret_cast<const uint32_t*>(memory.data() + dest_base + off_bottom);
-  uint32_t word_bottom = __builtin_bswap32(raw_bottom);
-  uint32_t z24_bottom = word_bottom >> 8;
-  uint8_t s_bottom = word_bottom & 0xFF;
-  float depth_bottom = DepthUnorm24ToFloat(z24_bottom);
-  Check(s_bottom == 0x99, "bottom stencil mismatch in lower rows (720-row writeback)");
-  Check(std::fabs(depth_bottom - 0.75f) < 1e-5f, "bottom depth mismatch in lower rows (720-row writeback)");
+  Check(r->ram_scatter_pending, "GPU-only full resolve unexpectedly scattered to guest RAM");
+  const auto retained_depth = Read(d,q,(__bridge id<MTLTexture>)r->texture);
+  for (const auto& [row, expected_depth] : {std::pair{100u,0.25f},std::pair{500u,0.75f}}) {
+    const auto offset = rex::graphics::texture_util::GetTiledOffset2D(500,row,1280,2);
+    uint32_t raw;
+    std::memcpy(&raw,memory.data()+dest_base+offset,sizeof(raw));
+    Check(raw==0xccccccccu,"deferred full resolve wrote the guest RAM sentinel");
+    float z;
+    std::memcpy(&z,&retained_depth[row*1280+500],sizeof(z));
+    Check(std::fabs(z-expected_depth)<1e-5f,"retained tiled depth mismatch");
+  }
+  const uint32_t off_bottom = rex::graphics::texture_util::GetTiledOffset2D(500,500,1280,2);
 
   // Check guard bytes outside tiled footprint (1280 * 736 * 4 = 3768320 bytes) remain untouched sentinel 0xCC
   uint32_t guard_off = 3768320;
@@ -341,14 +338,99 @@ static void TestTiledDepthResolveChecks(id<MTLDevice> d, id<MTLCommandQueue> q, 
   Check(e.Synchronize(error), error);
   Check(e.GetResolvedTexture(dest_base, 22)->HasCompleteCoverage(1280, 720), "repeated tiled depth resolve lost coverage");
   e.InvalidateRange(dest_base + off_bottom, 4);
+  Command nop;nop.type=Command::Type::kNone;
+  Check(e.Execute(nop,error),error);
   Check(!e.GetResolvedTexture(dest_base, 22)->HasCompleteCoverage(1280, 720), "lower-row invalidation after repeated resolve failed");
   Check(e.Execute(end_tile, error), error);
 }
+static void TestCompactResolves(id<MTLDevice> d, id<MTLCommandQueue> q,
+                                const uint8_t* memory, const std::filesystem::path& out) {
+  std::string error;
+  auto device = (__bridge void*)d;
+  auto queue = (__bridge void*)q;
+  GuestExecutor executor;
+  Check(executor.Initialize(device,queue,out,error),error);
+  executor.SetGuestMemory(memory);
+  executor.SetGuestDirectWriter([](uint32_t,uint32_t){return true;});
+  executor.SetFastPath(true);
+  executor.SetDeferColorResolve(true);
+  Check(executor.SetRenderScale(2,error),error);
+  REXCVAR_SET(native_metal_compact_resolves,true);
+  REXCVAR_SET(native_metal_native_small_targets,true);
+  Command clear;
+  clear.type=Command::Type::kClear;
+  clear.r[1]=0x31;
+  clear.has_color=true;
+  clear.color={1,0,0,1};
+  clear.f1=0.5f;
+  clear.surfaces[0]={1,320,0,320,180,false};
+  clear.surfaces[4]={2,320,768,320,180,true};
+  Check(executor.Execute(clear,error),error);
+  for (bool depth : {false,true}) {
+    Command resolve;
+    resolve.type=Command::Type::kResolve;
+    resolve.surfaces[0]=clear.surfaces[depth?4:0];
+    resolve.fetch[1]=depth?22:6;
+    resolve.has_dest_packet=true;
+    resolve.dest_base=depth?0x200000:0x100000;
+    resolve.dest_info=0x302;
+    resolve.dest_pitch=320|(192u<<16);
+    auto source=(__bridge id<MTLTexture>)executor.GetExistingTexture(resolve.surfaces[0]);
+    Check(source.width==320 && source.height==180,"the observed small attachment was supersampled");
+    Check(executor.Execute(resolve,error),error);
+    Check(executor.Synchronize(error),error);
+    auto retained=executor.GetResolvedTexture(resolve.dest_base,resolve.fetch[1]);
+    Check(retained && retained->height==192 && retained->backing_height==180 &&
+          retained->HasCompleteCoverage(320,180) && !retained->logical_texture,
+          "full-width resolve made a padded backing or an eager second copy");
+    auto native=(__bridge id<MTLTexture>)PrepareResolvedSampling(device,queue,*retained,320,180,error);
+    Check(native && (__bridge void*)native==retained->texture && native.width==320 && native.height==180,
+          "exact-size consumer must use the compact backing directly");
+    const auto first = Read(d,q,native);
+    const auto matches = [depth](uint32_t pixel,uint32_t color,float expected_depth) {
+      if (!depth) return pixel==color;
+      float z;
+      std::memcpy(&z,&pixel,sizeof(z));
+      return std::fabs(z-expected_depth)<1e-6f;
+    };
+    Check(std::all_of(first.begin(),first.end(),[&](uint32_t p){return matches(p,0xff0000ff,0.5f);}),
+          depth?"compact depth pixels differ from the original clear":"compact color pixels differ from the original clear");
+    auto next_clear=clear;
+    next_clear.r[1]=depth?0x30:1;
+    next_clear.color={0,1,0,1};
+    next_clear.f1=0.25f;
+    Check(executor.Execute(next_clear,error),error);
+    resolve.has_source_rect=resolve.has_dest_point=true;
+    resolve.source_rect={0,0,320,12};
+    resolve.dest_point={0,180};
+    Check(executor.Execute(resolve,error),error);
+    Check(executor.Synchronize(error),error);
+    retained=executor.GetResolvedTexture(resolve.dest_base,resolve.fetch[1]);
+    Check(retained && !retained->backing_height && retained->HasCompleteCoverage(320,192),
+          "lower-band write did not expand coverage and backing");
+    auto expanded=(__bridge id<MTLTexture>)retained->texture;
+    const auto pixels=Read(d,q,expanded);
+    Check(expanded.height==192 && std::equal(first.begin(),first.end(),pixels.begin()),
+          "lower-band write damaged previously retained contents");
+    Check(std::all_of(pixels.begin()+first.size(),pixels.end(),[&](uint32_t p){return matches(p,0xff00ff00,0.25f);}),
+          "expanded backing lost the new lower-band contents");
+  }
+  REXCVAR_SET(native_metal_native_small_targets,false);
+  REXCVAR_SET(native_metal_compact_resolves,false);
+}
+
 int main(int argc,char** argv)try{@autoreleasepool{
-  Check(argc==2||(argc==3&&std::strcmp(argv[2],"--bench")==0),"usage: native_metal_resolve_sampling_test <new evidence directory> [--bench]");
+  const bool compact_only = argc==3 && std::strcmp(argv[2],"--compact")==0;
+  Check(argc==2||compact_only||(argc==3&&std::strcmp(argv[2],"--bench")==0),
+        "usage: native_metal_resolve_sampling_test <new evidence directory> [--bench|--compact]");
   std::filesystem::path out=argv[1];Check(!std::filesystem::exists(out),"new output required");
   auto d=MTLCreateSystemDefaultDevice();auto q=[d newCommandQueue];Check(d&&q,"Metal unavailable");
   std::vector<uint8_t> memory(512u<<20,0);std::string error;
+  if (compact_only) {
+    TestCompactResolves(d,q,memory.data(),out/"compact");
+    std::cout<<"Native 320x180 attachments, compact color/depth resolves, and backing growth passed\n";
+    return 0;
+  }
   for(uint32_t scale:{1u,2u})for(uint32_t msaa=0;msaa<=2;++msaa){
     GuestExecutor e;Check(e.Initialize((__bridge void*)d,(__bridge void*)q,out/(std::to_string(scale)+"-"+std::to_string(msaa)),error),error);
     e.SetGuestMemory(memory.data());e.SetGuestDirectWriter([](uint32_t,uint32_t){return true;});
@@ -359,7 +441,9 @@ int main(int argc,char** argv)try{@autoreleasepool{
     Check(e.Execute(clear,error),error);
     Check(e.Synchronize(error),error);
     auto source=(__bridge id<MTLTexture>)e.GetExistingTexture(clear.surfaces[4]);
-    Check(source.width==64*scale&&source.height==32*scale&&source.sampleCount==(1u<<msaa),"scaled depth attachment/MSAA extent");
+    const uint32_t expected_msaa = scale == 2 ? 0 : std::min(msaa, 1u);
+    Check(source.width==64*scale&&source.height==32*scale&&source.sampleCount==(1u<<expected_msaa),
+          "scaled depth attachment and production auto MSAA");
     Check(FillRect((__bridge void*)d,(__bridge void*)q,(__bridge void*)source,{8,12,15,13},{},true,0.75f,true,0x3B,error),error);
     Command resolve;resolve.type=Command::Type::kResolve;resolve.surfaces[0]=clear.surfaces[4];
     resolve.r[1]=0;resolve.fetch[1]=22;resolve.has_dest_packet=true;
@@ -388,8 +472,12 @@ int main(int argc,char** argv)try{@autoreleasepool{
     auto sample=(__bridge id<MTLTexture>)PrepareResolvedSampling((__bridge void*)d,(__bridge void*)q,*r,17,9,error);
     Check(sample&&sample.width==17*scale&&sample.height==9*scale,"logical depth extent wrong");
     auto bits=Read(d,q,sample);Check(bits.front()==raw[7*scale*64*scale+4*scale],"logical depth content");
-    e.InvalidateRange(0x10000,4);Check(!e.GetResolvedTexture(0x10000,22)->HasCompleteCoverage(64,32),"CPU dirty producer reused");
+    e.InvalidateRange(0x10000,4);
+    Command nop;nop.type=Command::Type::kNone;
+    Check(e.Execute(nop,error),error);
+    Check(!e.GetResolvedTexture(0x10000,22)->HasCompleteCoverage(64,32),"CPU dirty producer reused");
   }
+  TestCompactResolves(d,q,memory.data(),out/"compact");
   // Exact logical color cropping, with an asymmetric pattern and padded pitch.
   auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:32 mipmapped:NO];
   td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;

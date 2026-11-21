@@ -121,6 +121,20 @@ class ClearedEdram {
     if(known_.empty()||!known_[word])return false;
     value=words_[word];return true;
   }
+  bool ReadUniformColor(Layout layout, uint32_t width, uint32_t height, uint32_t& value) const {
+    if (!width || !height || layout.msaa > 2 || layout.depth || !layout.pitch_pixels ||
+        !ReadKnownWord(Word(layout, 0, 0, 0), value)) return false;
+    const uint32_t samples = 1u << layout.msaa;
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        for (uint32_t sample = 0; sample < samples; ++sample) {
+          uint32_t word;
+          if (!ReadKnownWord(Word(layout, x, y, sample), word) || word != value) return false;
+        }
+      }
+    }
+    return true;
+  }
   void Reset(){
     // Metadata invalidates backing authority; PreparePartial clears obsolete
     // flags before reuse, so resetting need not walk either backing allocation.

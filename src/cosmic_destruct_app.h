@@ -25,6 +25,7 @@
 #include "native_metal_backend.h"
 #include "native_metal_color_ops.h"
 #include "native_metal_guest.h"
+#include "native_metal_census.h"
 #include "native_metal_present.h"
 #include "external_executor.h"
 
@@ -394,6 +395,7 @@ class CosmicDestructApp : public rex::ReXApp {
                 const std::filesystem::path& dir, bool& displayed, std::string& error) {
         displayed=false;
         using PresentClock=std::chrono::steady_clock;
+        const uint64_t guest_frame = cosmic::metal::MetalGpuCensus::encoding_frame_id;
         const auto present_start=PresentClock::now();
         auto elapsed=[](auto start){return std::chrono::duration<double,std::milli>(PresentClock::now()-start).count();};
         double dispatch_ms=0,poll_ms=0,compose_ms=0,submit_ms=0,capture_wait_ms=0;
@@ -428,7 +430,7 @@ class CosmicDestructApp : public rex::ReXApp {
             cosmic::metal::ReadFrontBufferPixels(front, {reinterpret_cast<const uint8_t*>(membase), 0x20000000u}, fallback_rgba, error);
           }
           std::vector<uint8_t> bgra;
-          auto result=metal_backend_.PresentQuad(fallback_rgba,front.width,front.height,front.swizzle,gamma,letterbox,bgra,std::filesystem::path(),error,&front,front_texture);
+          auto result=metal_backend_.PresentQuad(fallback_rgba,front.width,front.height,front.swizzle,gamma,letterbox,bgra,std::filesystem::path(),error,&front,front_texture,guest_frame);
           if (result == cosmic::metal::SubmitResult::submitted) {
             displayed = true;
           }
@@ -529,13 +531,13 @@ class CosmicDestructApp : public rex::ReXApp {
                 compose_ms+=elapsed(compose_start);if(!composed)return;
               }
               if(front_texture){
-                result=metal_backend_.PresentQuad({},front.width,front.height,front.swizzle,gamma,letterbox,bgra,capture_path,error,&front,front_texture);
+                result=metal_backend_.PresentQuad({},front.width,front.height,front.swizzle,gamma,letterbox,bgra,capture_path,error,&front,front_texture,guest_frame);
               } else {
                 std::vector<uint32_t> addresses;
                 if(!cosmic::metal::FrontBufferAddresses(front,0x20000000u,addresses,error))return;
                 const auto last=*std::max_element(addresses.begin(),addresses.end());
                 const auto* raw= reinterpret_cast<const uint8_t*>(membase)+front.physical_address;
-                result=metal_backend_.PresentQuad({raw,size_t(last-front.physical_address)+4},front.width,front.height,front.swizzle,gamma,letterbox,bgra,capture_path,error,&front,nullptr);
+                result=metal_backend_.PresentQuad({raw,size_t(last-front.physical_address)+4},front.width,front.height,front.swizzle,gamma,letterbox,bgra,capture_path,error,&front,nullptr,guest_frame);
               }
             }
             submit_ms+=elapsed(submit_start);

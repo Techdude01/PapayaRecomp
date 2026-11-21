@@ -196,7 +196,7 @@ void Run(NSView* parent, NSView* sentinel) {
   Require([child.layer isKindOfClass:[CAMetalLayer class]], "child has no CAMetalLayer");
   CAMetalLayer* layer = (CAMetalLayer*)child.layer;
   Require(layer.device != nil && layer.pixelFormat == MTLPixelFormatBGRA8Unorm &&
-               !layer.framebufferOnly && layer.maximumDrawableCount == 3 &&
+               layer.framebufferOnly && layer.maximumDrawableCount == 3 &&
               !layer.allowsNextDrawableTimeout && !layer.presentsWithTransaction,
           "incorrect native layer format/lifetime/timeout configuration");
   Require(parent.layer == original_layer && parent.wantsLayer == original_wants_layer,
@@ -224,7 +224,9 @@ void Run(NSView* parent, NSView* sentinel) {
   // 65 * 4 bytes is not 256-aligned: validating the full image tests row padding.
   const auto red = scratch.path / "red.ppm";
   Submit(backend, 0xFF0000FF, red);
-  Submit(backend, 0x00FF00FF);  // Empty capture still validates every BGRA byte.
+  Require(!layer.framebufferOnly, "captured drawable lacks blit access");
+  Submit(backend, 0x00FF00FF);
+  Require(layer.framebufferOnly, "uncaptured drawable is not framebuffer-only");
   Submit(backend, 0x0000FFFF);
   Require(!std::filesystem::exists(red), "capture was written before Poll retired GPU work");
   Require(backend.statistics().submitted == 3 && backend.statistics().in_flight == 3,

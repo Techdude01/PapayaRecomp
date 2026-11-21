@@ -85,8 +85,16 @@ static void TestCensusCompletionAndBoundedStorage() {
   census->OnSubmissionCompleted(records[8], 4000, 5000, 1);
 
   // Mark presentation dispositions
-  census->MarkPresentDisposition(6, PresentDisposition::kDisplayed);
-  census->MarkPresentDisposition(4, PresentDisposition::kCoalescedMailbox);
+  census->RecordPresentAttempt(6);
+  census->RecordDrawableOutcome(records[5], 0.000004);
+  census->RecordDrawableOutcome(records[3], 0.0);
+  auto events = census->DrainPresentEvents();
+  Require(events.size() == 8, "Five submits, one guest attempt and two callbacks");
+  Require(events[5].stage == PresentEvent::Stage::kGuestAttempt && events[5].guest_frame_id == 6,
+          "Guest attempt has the originating frame");
+  Require(events[6].present_id == 6 && events[6].displayed_time_ns == 4000 &&
+          events[7].present_id == 4 && events[7].displayed_time_ns == 0,
+          "Out-of-order drawable callbacks retain display timestamps and IDs");
 
   auto completed = census->DrainCompletedSubmissions();
   Require(completed.size() == 3, "Must have drained 3 completed submissions");

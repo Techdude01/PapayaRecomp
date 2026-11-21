@@ -78,26 +78,42 @@ int main(int argc,char** argv)try{
    std::vector<uint32_t> initial(w*h,0xffff00ff);
    [deferred_target replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0
                          withBytes:initial.data() bytesPerRow:w*4];
+   for (const auto& copy : copies) {
+     const uint32_t address = copy.address & 0x1fffffffu;
+     Check(uint64_t(address) + copy.size <= memory.size(),"deferred vertex test range");
+     std::memcpy(memory.data() + address, copy.data, copy.size);
+   }
    SubmissionBatch deferred;DrawResult first_deferred,second_deferred;
    {
     SubmissionScope scope(&deferred);
     Check(ExecuteDraw((__bridge void*)d,(__bridge void*)q,(__bridge void*)deferred_target,
                       memory.data(),*regs,meta["vertex_hash"].get<uint64_t>(),vs,
-                      meta["pixel_hash"].get<uint64_t>(),ps,resolved,copies,
+                      meta["pixel_hash"].get<uint64_t>(),ps,resolved,{},
                       out/"deferred-first",first_deferred,e,false,false),
           "first deferred draw failed: "+e);
     Check(first_deferred.pending&&deferred.render_encoder&&deferred.current_render_target==deferred_target,
           "first deferred draw did not retain its render encoder/target");
     auto* reused_encoder=(__bridge void*)deferred.render_encoder;
+    const size_t first_upload_end = deferred.vertex_offset;
     Check(ExecuteDraw((__bridge void*)d,(__bridge void*)q,(__bridge void*)deferred_target,
                       memory.data(),*regs,meta["vertex_hash"].get<uint64_t>(),vs,
-                      meta["pixel_hash"].get<uint64_t>(),ps,resolved,copies,
+                      meta["pixel_hash"].get<uint64_t>(),ps,resolved,{},
                       out/"deferred-second",second_deferred,e,false,false),
           "second deferred draw failed: "+e);
     Check(second_deferred.pending&&(__bridge void*)deferred.render_encoder==reused_encoder,
           "same-target deferred draw did not reuse the active encoder");
+    const bool reused_upload = first_upload_end != 0 && deferred.vertex_offset == first_upload_end;
+    DrawResult overlay;
+    Check(ExecuteDraw((__bridge void*)d,(__bridge void*)q,(__bridge void*)deferred_target,
+                      memory.data(),*regs,meta["vertex_hash"].get<uint64_t>(),vs,
+                      meta["pixel_hash"].get<uint64_t>(),ps,resolved,copies,
+                      out/"deferred-overlay",overlay,e,false,false),
+          "inline overlay draw failed: "+e);
+    const bool separate_overlay = deferred.vertex_offset > first_upload_end;
+    Check(deferred.Drain(e),"deferred draw drain failed: "+e);
+    Check(reused_upload,"identical vertex streams used additional ring space");
+    Check(separate_overlay,"inline vertex overlay reused an unmodified ring slice");
    }
-   Check(deferred.Drain(e),"deferred draw drain failed: "+e);
    Check(!deferred.render_encoder&&!deferred.current_render_target,
          "draining deferred draws retained encoder state");
    std::vector<uint32_t> deferred_pixels(w*h);

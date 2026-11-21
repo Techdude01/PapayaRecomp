@@ -167,6 +167,7 @@ struct Backend::Impl {
   std::array<Slot, kSlotCount> slots{};
   std::array<id<MTLTexture>, kSlotCount> present_sources{};
   std::array<id<MTLBuffer>, kSlotCount> present_raw{};
+  std::array<id<MTLBuffer>, kSlotCount> readbacks{};
   std::array<uint32_t,256> last_gamma{};
   std::array<uint32_t,1024> gamma_lut{};
   bool gamma_valid=false;
@@ -340,7 +341,7 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     }
     layer.device = device;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = NO;
+    layer.framebufferOnly = YES;
     layer.maximumDrawableCount = kSlotCount;
     layer.allowsNextDrawableTimeout = NO;  // Non-blocking acquisition; drops frame rather than stalling under slot_mutex.
     layer.presentsWithTransaction = NO;
@@ -433,7 +434,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   std::span<const uint8_t> expected_bgra,
                                   const std::filesystem::path& capture, std::string& error,
                                   const FrontBuffer* raw_front,
-                                  void* front_texture) {
+                                  void* front_texture, uint64_t guest_frame_id) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
       letterbox_rect.size()!=4 || (!capture.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
     error="Native Metal PresentQuad invalid source or capture reference";
@@ -461,6 +462,22 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     return dispatched_res;
   }
   @autoreleasepool {
+    // Guest-path CPU pacing: wait for a pacing credit *before* acquiring
+    // slot_mutex so AppKit Poll()/Retire()/Resize() are never blocked while
+    // the consumer thread waits on GPU completion. Main-thread diagnostic
+    // submits are not paced; they must never block AppKit.
+    const bool paced_present = front_texture != nullptr;
+    bool pacing_reserved = false;
+    struct PacingGuard {
+      Impl* impl;
+      bool& reserved;
+      ~PacingGuard() { if (reserved) impl->ReleasePacing(); }
+    } pacing_guard{impl_.get(), pacing_reserved};
+    if (paced_present && !impl_->AcquirePacing(pacing_reserved, error)) {
+      std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+      if (!impl_->initialized) error = "Native Metal PresentQuad requires Initialize";
+      return SubmitResult::error;
+    }
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) {
       error = "Native Metal PresentQuad requires Initialize";
@@ -475,19 +492,9 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       error = "Native Metal busy: three in-flight slots; call Poll to retire them";
       return SubmitResult::busy;
     }
-    // Guest-path CPU pacing: bound outstanding presentation command buffers
-    // before acquiring a drawable, so Metal's GPUStart..GPUEnd envelope tracks
-    // one interval instead of a two-frame backlog. Main-thread diagnostic
-    // submits are not paced; they must never block AppKit.
-    const bool paced_present = front_texture != nullptr;
-    bool pacing_reserved = false;
-    if (paced_present && !impl_->AcquirePacing(pacing_reserved, error))
-      return SubmitResult::error;
-    struct PacingGuard {
-      Impl* impl;
-      bool& reserved;
-      ~PacingGuard() { if (reserved) impl->ReleasePacing(); }
-    } pacing_guard{impl_.get(), pacing_reserved};
+    const BOOL framebuffer_only = capture.empty();
+    if (impl_->layer.framebufferOnly != framebuffer_only)
+      impl_->layer.framebufferOnly = framebuffer_only;
     id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
     if (!drawable) {
       { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_no_drawable; }
@@ -625,9 +632,14 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
 
     id<MTLBuffer> readback = nil;
     if (!capture.empty()) {
-      static id<MTLBuffer> s_readback_buffers[kSlotCount] = {nil, nil};
-      if (!s_readback_buffers[index]) s_readback_buffers[index] = [impl_->device newBufferWithLength:impl_->byte_count options:MTLResourceStorageModeShared];
-      readback = s_readback_buffers[index];
+      auto& storage = impl_->readbacks[index];
+      if (storage.length < impl_->byte_count)
+        storage = [impl_->device newBufferWithLength:impl_->byte_count options:MTLResourceStorageModeShared];
+      readback = storage;
+      if (!readback) {
+        error = "Native Metal could not allocate shared aligned readback storage";
+        return SubmitResult::error;
+      }
       auto blit = [command blitCommandEncoder];
       [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
                  sourceSize:MTLSizeMake(impl_->width, impl_->height, 1) toBuffer:readback destinationOffset:0
@@ -666,7 +678,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     auto census = MetalGpuCensus::GetGlobalInstance();
     std::shared_ptr<GpuSubmissionRecord> pres_record = nullptr;
     if (census && census->IsEnabled()) {
-      pres_record = census->AllocateSubmissionRecord(frame, frame, true, 0);
+      pres_record = census->AllocateSubmissionRecord(guest_frame_id, frame, true, 0);
       if ([command respondsToSelector:@selector(setLabel:)]) {
         command.label = @"Presentation";
       }
@@ -709,7 +721,6 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     }];
     const std::weak_ptr<Bookkeeping> weak_book = book;
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-      bool displayed = false;
       {
         const auto state = weak_book.lock();
         if (!state) return;
@@ -725,17 +736,14 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
             state->presented_next = (state->presented_next + 1) % Bookkeeping::kPresentedRing;
             if (state->presented_count < Bookkeeping::kPresentedRing)
               ++state->presented_count;
-            displayed = true;
           } else {
             ++state->stats.coalesced_presents;
           }
         }
       }
       auto global_census = MetalGpuCensus::GetGlobalInstance();
-      if (global_census && global_census->IsEnabled()) {
-        global_census->MarkPresentDisposition(
-            frame, displayed ? PresentDisposition::kDisplayed
-                             : PresentDisposition::kCoalescedMailbox);
+      if (pres_record && global_census && global_census->IsEnabled()) {
+        global_census->RecordDrawableOutcome(pres_record, presented.presentedTime);
       }
     }];
     [command presentDrawable:drawable];
@@ -765,7 +773,6 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
     if (!impl_->child.superview || impl_->child.layer != impl_->layer ||
         impl_->layer.device != impl_->device ||
         impl_->layer.pixelFormat != MTLPixelFormatBGRA8Unorm ||
-        impl_->layer.framebufferOnly ||
         impl_->layer.drawableSize.width != impl_->width ||
         impl_->layer.drawableSize.height != impl_->height) {
       error = "Native Metal child/layer configuration is detached, replaced, or invalid";
@@ -775,6 +782,9 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
       error = "Native Metal frame identifiers are exhausted";
       return SubmitResult::error;
     }
+    const BOOL framebuffer_only = bgra.empty() && capture.empty();
+    if (impl_->layer.framebufferOnly != framebuffer_only)
+      impl_->layer.framebufferOnly = framebuffer_only;
     // A nil drawable cannot distinguish occlusion from timeout or resource pressure.
     id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
     if (!drawable) {
@@ -789,17 +799,16 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
       error = "Native Metal drawable has a missing or unexpected texture/size/format";
       return SubmitResult::error;
     }
-    static id<MTLBuffer> s_readback_buffers[kSlotCount] = {nil, nil};
-    static size_t s_readback_capacity = 0;
-    if (!s_readback_buffers[index] || s_readback_capacity < impl_->byte_count) {
-      s_readback_capacity = std::max(impl_->byte_count, size_t(2560 * 1440 * 4));
-      s_readback_buffers[index] = [impl_->device newBufferWithLength:s_readback_capacity
-                                                             options:MTLResourceStorageModeShared];
-    }
-    id<MTLBuffer> readback = s_readback_buffers[index];
-    if (!readback || !readback.contents) {
-      error = "Native Metal could not allocate shared aligned readback storage";
-      return SubmitResult::error;
+    id<MTLBuffer> readback = nil;
+    if (!capture.empty()) {
+      auto& storage = impl_->readbacks[index];
+      if (storage.length < impl_->byte_count)
+        storage = [impl_->device newBufferWithLength:impl_->byte_count options:MTLResourceStorageModeShared];
+      readback = storage;
+      if (!readback) {
+        error = "Native Metal could not allocate shared aligned readback storage";
+        return SubmitResult::error;
+      }
     }
     id<MTLCommandBuffer> command = [impl_->queue commandBuffer];
     if (!command) {
@@ -827,10 +836,13 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
     }
     [render endEncoding];
     }
-    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
-    if (!blit) {
-      error = "Native Metal could not allocate a readback blit encoder";
-      return SubmitResult::error;
+    id<MTLBlitCommandEncoder> blit = nil;
+    if (!bgra.empty() || !capture.empty()) {
+      blit = [command blitCommandEncoder];
+      if (!blit) {
+        error = "Native Metal could not allocate a presentation blit encoder";
+        return SubmitResult::error;
+      }
     }
     if (!bgra.empty()) {
       static id<MTLBuffer> s_upload_buffer = nil;
@@ -881,7 +893,7 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
     auto census = MetalGpuCensus::GetGlobalInstance();
     std::shared_ptr<GpuSubmissionRecord> pres_record = nullptr;
     if (census && census->IsEnabled()) {
-      pres_record = census->AllocateSubmissionRecord(frame, frame, true, 0);
+      pres_record = census->AllocateSubmissionRecord(UINT64_MAX, frame, true, 0);
       if ([command respondsToSelector:@selector(setLabel:)]) {
         command.label = @"Presentation";
       }
@@ -920,7 +932,6 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
     const std::weak_ptr<Bookkeeping> weak_book = book;
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
       // Capturing the drawable would create a retain cycle and exhaust the pool.
-      bool displayed = false;
       {
         const auto state = weak_book.lock();
         if (!state) return;
@@ -936,17 +947,14 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
             state->presented_next = (state->presented_next + 1) % Bookkeeping::kPresentedRing;
             if (state->presented_count < Bookkeeping::kPresentedRing)
               ++state->presented_count;
-            displayed = true;
           } else {
             ++state->stats.coalesced_presents;
           }
         }
       }
       auto global_census = MetalGpuCensus::GetGlobalInstance();
-      if (global_census && global_census->IsEnabled()) {
-        global_census->MarkPresentDisposition(
-            frame, displayed ? PresentDisposition::kDisplayed
-                             : PresentDisposition::kCoalescedMailbox);
+      if (pres_record && global_census && global_census->IsEnabled()) {
+        global_census->RecordDrawableOutcome(pres_record, presented.presentedTime);
       }
     }];
     [command presentDrawable:drawable];
@@ -1062,6 +1070,7 @@ bool Backend::Shutdown(std::string& error) {
     impl_->layer.device = nil;
     impl_->child = nil;
     impl_->layer = nil;
+    impl_->readbacks.fill(nil);
     impl_->queue = nil;
     impl_->device = nil;
     impl_->width = impl_->height = 0;

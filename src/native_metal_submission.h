@@ -4,6 +4,9 @@
 #include "native_metal_census.h"
 #include <string>
 #include <array>
+#include <atomic>
+#include <functional>
+#include <unordered_map>
 #include <vector>
 
 namespace cosmic::metal {
@@ -31,11 +34,22 @@ struct SubmissionBatch {
   id<MTLComputeCommandEncoder> compute_encoder=nil;
   id<MTLTexture> current_render_target=nil;
   id<MTLTexture> current_depth_target=nil;
-  id<MTLTexture> current_resolve_target=nil;
-  MTLStoreAction pending_color_store_action=MTLStoreActionStore;
-  bool depth_written=false;
-  bool stencil_written=false;
   bool dedup_residency=true;
+  bool allow_invalid_texture_fetches = false;
+  static inline std::atomic<uint64_t> next_texture_cache_session{1};
+  uint64_t texture_cache_session = next_texture_cache_session.fetch_add(1, std::memory_order_relaxed);
+  const std::function<void(uint32_t, uint32_t)>* texture_write_watch = nullptr;
+  std::function<bool(uint32_t, uint32_t)> texture_write_coverage;
+  id<MTLBuffer> shared_guest_memory = nil;
+
+  id<MTLBuffer> GuestMemoryBuffer(id<MTLDevice> device, const uint8_t* memory) {
+    if (!memory) return nil;
+    if (!shared_guest_memory || shared_guest_memory.device != device || shared_guest_memory.contents != memory) {
+      shared_guest_memory = [device newBufferWithBytesNoCopy:const_cast<uint8_t*>(memory)
+                           length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
+    }
+    return shared_guest_memory;
+  }
 
   struct DeclaredResidency {
     static constexpr size_t kCapacity = 256;
@@ -182,12 +196,14 @@ struct SubmissionBatch {
 
   EncoderState encoder_state;
 
-  static constexpr size_t kFrames=32;
+  static constexpr size_t kFrames=4;
   static constexpr size_t kIndexRingBytes = 4u << 20;
   static constexpr size_t kConstantRingBytes = 16u << 20;
+  size_t constant_ring_bytes = kConstantRingBytes;
   std::array<id<MTLCommandBuffer>,kFrames> pending{};
   std::array<id<MTLBuffer>,kFrames> vertices{};
   size_t vertex_offset=0;
+  std::unordered_map<uint64_t, size_t> vertex_upload_offsets;
   std::array<id<MTLBuffer>,kFrames> indices{};
   size_t index_offset=0;
   std::array<id<MTLBuffer>,kFrames> constants{};
@@ -202,12 +218,13 @@ struct SubmissionBatch {
   };
   ConstantSlice AllocConstants(id<MTLDevice> d, size_t bytes, size_t align = 256) {
     auto& ring = constants[batch_id % kFrames];
-    if (!ring) ring = [d newBufferWithLength:kConstantRingBytes options:MTLResourceStorageModeShared];
+    if (!ring) ring = [d newBufferWithLength:constant_ring_bytes options:MTLResourceStorageModeShared];
     const size_t start = (constant_offset + (align - 1)) & ~(align - 1);
     if (ring && start + bytes <= ring.length) {
       constant_offset = start + bytes;
       return {ring, start, static_cast<uint8_t*>(ring.contents) + start, ring.gpuAddress + start};
     }
+    if (timing::active) ++timing::active->counters.constant_ring_overflows;
     auto overflow = [d newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!overflow) return {};
     return {overflow, 0, static_cast<uint8_t*>(overflow.contents), overflow.gpuAddress};
@@ -216,20 +233,20 @@ struct SubmissionBatch {
     if(compute_encoder)[compute_encoder endEncoding];
     compute_encoder=nil;
   }
-  void EndRender() {
+  void EndRender(bool discard_depth = false, bool discard_stencil = false) {
     if(render_encoder){
-      if(current_render_target && current_render_target.sampleCount > 1){
-        [render_encoder setColorStoreAction:pending_color_store_action atIndex:0];
-      }
       if(current_depth_target){
-        [render_encoder setDepthStoreAction:depth_written ? MTLStoreActionStore : MTLStoreActionDontCare];
-        [render_encoder setStencilStoreAction:stencil_written ? MTLStoreActionStore : MTLStoreActionDontCare];
+        // Preserve both aspects unless the caller is about to clear the entire aspect.
+        [render_encoder setDepthStoreAction:discard_depth ? MTLStoreActionDontCare : MTLStoreActionStore];
+        [render_encoder setStencilStoreAction:discard_stencil ? MTLStoreActionDontCare : MTLStoreActionStore];
+        if (timing::active) {
+          timing::active->counters.depth_stores_discarded += discard_depth;
+          timing::active->counters.stencil_stores_discarded += discard_stencil;
+        }
       }
       [render_encoder endEncoding];
     }
-    render_encoder=nil;current_render_target=nil;current_depth_target=nil;current_resolve_target=nil;
-    pending_color_store_action=MTLStoreActionStore;
-    depth_written=false;stencil_written=false;
+    render_encoder=nil;current_render_target=nil;current_depth_target=nil;
     encoder_state.Reset();
   }
   bool Prepare(std::string& error) {
@@ -275,7 +292,7 @@ struct SubmissionBatch {
         dispatch_semaphore_signal(semaphore);
       }];
       pending[batch_id%kFrames]=submitted;[submitted commit];
-      ++batch_id;vertex_offset=0;index_offset=0;constant_offset=0;return true;
+      ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;return true;
     }
     if(timing::active)++timing::active->flushes_sync;
     timing::Scope wait(timing::GpuWait);
@@ -291,7 +308,7 @@ struct SubmissionBatch {
       census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(submitted.status));
     }
     guest_writes.clear(); // This queue's older submissions are also complete.
-    ++batch_id;vertex_offset=0;index_offset=0;constant_offset=0;
+    ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;
     return true;
   }
   bool Drain(std::string& error) {

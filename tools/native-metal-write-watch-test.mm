@@ -1,5 +1,6 @@
 #include "native_metal_guest.h"
 #include "native_metal_draw.h"
+#include "native_metal_submission.h"
 #include "commands.h"
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/memory.h>
@@ -25,7 +26,10 @@ int main(int argc,char** argv)try{@autoreleasepool{
     [](void* p,uint32_t a,uint32_t n,bool)->std::pair<uint32_t,uint32_t>{
       auto c=static_cast<decltype(context)*>(p);++*c->second;c->first->NotifyCpuWrite(a,n);return {a,n};
     },&context);
-  e.SetCpuWriteWatch([&](uint32_t a,uint32_t n){memory.EnablePhysicalMemoryAccessCallbacks(a,n,true,false);});
+  cosmic::metal::GuestExecutor::CpuWriteWatch arm_watch = [&](uint32_t a,uint32_t n) {
+    memory.EnablePhysicalMemoryAccessCallbacks(a,n,true,false);
+  };
+  e.SetCpuWriteWatch(arm_watch);
   native_x_renderer::Command clear;clear.type=native_x_renderer::Command::Type::kClear;
   clear.r[1]=0x30;clear.r[5]=0x42;clear.f1=0.5;clear.surfaces[4]={1,64,768,64,32,true};
   Check(e.Execute(clear,error),error);
@@ -76,6 +80,73 @@ int main(int argc,char** argv)try{@autoreleasepool{
   native_x_renderer::Command end_tiling;
   end_tiling.type = native_x_renderer::Command::Type::kEndTiling;
   Check(e.Execute(end_tiling, error), error);
+
+  // Controlled guest-writer-only allocation with separate base and mip pages.
+  namespace x = rex::graphics::xenos;
+  constexpr uint32_t texture_base = 0x120000;
+  constexpr uint32_t texture_mip = 0x130000;
+  constexpr uint32_t alias = 0xA0000000u;
+  Check(heap->AllocFixed(alias + texture_base,131072,65536,
+    rex::memory::kMemoryAllocationReserve|rex::memory::kMemoryAllocationCommit,
+    rex::memory::kMemoryProtectRead|rex::memory::kMemoryProtectWrite),"texture watch physical allocation");
+  x::xe_gpu_texture_fetch_t fetch{};
+  fetch.type = x::FetchConstantType::kTexture;
+  fetch.dimension = x::DataDimension::k2DOrStacked;
+  fetch.format = x::TextureFormat::k_8_8_8_8;
+  fetch.pitch = 1;
+  fetch.base_address = texture_base >> 12;
+  fetch.mip_address = texture_mip >> 12;
+  fetch.size_2d.width = fetch.size_2d.height = 31;
+  fetch.mip_max_level = 1;
+  auto guest_store = [&](uint32_t address, uint32_t value) {
+    *memory.TranslateVirtual<volatile uint32_t*>(alias + address) = value;
+  };
+  guest_store(texture_base, 0x11223344);
+  guest_store(texture_mip, 0x55667788);
+  cosmic::metal::SubmissionBatch texture_batch;
+  texture_batch.texture_write_watch = &arm_watch;
+  texture_batch.texture_write_coverage = [](uint32_t address, uint32_t size) {
+    return address >= texture_base && uint64_t(address) + size <= texture_mip + 0x10000;
+  };
+  cosmic::metal::timing::Frame texture_timing{};
+  auto load_texture = [&]() -> id<MTLTexture> {
+    cosmic::metal::SubmissionScope submission(&texture_batch);
+    cosmic::metal::timing::Activate activate(texture_timing);
+    void* texture = nullptr;
+    uint32_t levels = 0;
+    Check(cosmic::metal::LoadGuestTexture((__bridge void*)d,memory.physical_membase(),
+          fetch,{}, {},texture,levels,error),error);
+    Check(levels==2,"texture watch test requires two levels");
+    return (__bridge id<MTLTexture>)texture;
+  };
+  auto texel = [](id<MTLTexture> texture, NSUInteger level) {
+    uint32_t word;
+    [texture getBytes:&word bytesPerRow:sizeof(word) fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:level];
+    return word;
+  };
+  id<MTLTexture> first = load_texture();
+  Check(texel(first,0)==0x11223344 && texel(first,1)==0x55667788,"watched texture base/mip upload");
+  ++texture_batch.batch_id;
+  Check(load_texture()==first && texture_timing.counters.guest_texture_hash_calls==1,
+        "fully watched texture rehashed across batches");
+  guest_store(texture_mip,0xAABBCCDD);
+  Check(e.Execute(nop,error),error);
+  id<MTLTexture> second = load_texture();
+  Check(second!=first && texel(second,1)==0xAABBCCDD && texel(first,1)==0x55667788,
+        "mip watch failed or modified the earlier draw's texture");
+  guest_store(texture_mip,0x12345678);
+  Check(e.Execute(nop,error),error);
+  Check(texel(load_texture(),1)==0x12345678,"one-shot watch was not rearmed after the first store");
+  guest_store(texture_base,0xDEADBEEF);
+  Check(e.Execute(nop,error),error);
+  Check(texel(load_texture(),0)==0xDEADBEEF,"base-level watch failed within one batch");
+
+  texture_batch.texture_write_coverage = {};
+  ++texture_batch.texture_cache_session;
+  Check(texel(load_texture(),0)==0xDEADBEEF,"fallback initial texture");
+  *memory.TranslatePhysical<uint32_t*>(texture_base) = 0xCAFEBABE;
+  ++texture_batch.batch_id;
+  Check(texel(load_texture(),0)==0xCAFEBABE,"unwatched physical write did not fall back to hashing");
 
   memory.UnregisterPhysicalMemoryInvalidationCallback(handle);e.SetCpuWriteWatch({});
 

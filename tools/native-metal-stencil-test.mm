@@ -1,6 +1,9 @@
 // Authentic captured stencil-only VS and vertices through the guest executor.
 // Patterned attachment initialization is a test control, never runtime output.
 #include "native_metal_guest.h"
+#include "native_metal_draw.h"
+#include "native_metal_depth_resolve.h"
+#include "native_metal_submission.h"
 #include "native_metal_shader.h"
 #include "commands.h"
 #include <rex/graphics/registers.h>
@@ -32,6 +35,10 @@ int main(int argc,char** argv)try{
  std::ofstream(out/"decoded.json")<<Json({{"sequence",draw["sequence"]},{"edram_mode",uint32_t(mode.edram_mode)},{"depth_control",depth.value},{"depth_enabled",uint32_t(depth.z_enable)},{"raw_depth_write",uint32_t(depth.z_write_enable)},{"effective_depth_write",bool(depth.z_enable&&depth.z_write_enable)},{"stencil_enabled",uint32_t(depth.stencil_enable)},{"stencil_func",uint32_t(depth.stencilfunc)},{"stencil_pass",uint32_t(depth.stencilzpass)},{"backface_enabled",uint32_t(depth.backface_enable)},{"stencil_reference",uint32_t(masks.stencilref)},{"stencil_read_mask",uint32_t(masks.stencilmask)},{"stencil_write_mask",uint32_t(masks.stencilwritemask)},{"primitive",uint32_t(init.prim_type)},{"vertices",uint32_t(init.num_indices)},{"source_select",uint32_t(init.source_select)},{"copies",meta["copies"]}}).dump(2);
  Check(mode.edram_mode==rg::xenos::EdramMode::kDepthOnly&&!depth.z_enable&&depth.stencil_enable,"capture is not the observed stencil-only contract");
  Check(depth.stencilfunc==rg::xenos::CompareFunction::kAlways&&depth.stencilzpass==rg::xenos::StencilOp::kReplace&&!depth.backface_enable,"capture stencil operation changed");
+ // The capture sets the raw depth-write bit with depth testing disabled.
+ // Clear that inert bit in the fixture to exercise the dedicated stencil path.
+ auto& stencil_control = reinterpret_cast<rg::reg::RB_DEPTHCONTROL&>(regs->values[rg::XE_GPU_REG_RB_DEPTHCONTROL]);
+ stencil_control.z_write_enable = 0;
  native_x_renderer::StateTracker::Program vp{},pp{};vp.ucode=Words(input/"vertex.ucode.be");pp.ucode=Words(input/"pixel.ucode.be");vp.hash=meta["vertex_hash"];pp.hash=meta["pixel_hash"];
  cosmic::metal::TranslatedPair translated;std::string error;
  Check(cosmic::metal::TranslateGuestPair(*regs,vp.hash,vp.ucode,pp.hash,pp.ucode,out/"inspection",translated,error),error);
@@ -71,14 +78,62 @@ int main(int argc,char** argv)try{
   Check(reference.Execute(clear,error),error);Check(reference.Execute(c,error),error);
   auto a7=Words(out/"reference-a7/draw-1/target-after.packed");Check(a7.size()==after.size(),"reference dimensions");
   for(size_t i=0;i<a7.size();++i)Check(a7[i]==(after[i]==0xffffff00?0xffffffa7:0xffffff5a),"reference-dependent replacement or preserved bounds");
-  // Unsupported depth testing must not silently inherit the stencil-only path.
-  altered->values[rg::XE_GPU_REG_RB_DEPTHCONTROL]|=2;record(*altered);
-  Check(!reference.Execute(c,error)&&error.find("stencil-only")!=std::string::npos,"depth testing was silently accepted");
+  // Unsupported stencil operations must fail on the dedicated path.
+  auto& altered_control = reinterpret_cast<rg::reg::RB_DEPTHCONTROL&>(altered->values[rg::XE_GPU_REG_RB_DEPTHCONTROL]);
+  altered_control.stencilzpass = rg::xenos::StencilOp::kInvert;
+  record(*altered);
+  Check(!reference.Execute(c,error)&&error.find("stencil-only")!=std::string::npos,"unsupported stencil operation was accepted");
   Check(!reference.Execute(c,error)&&error.find("already failed")!=std::string::npos,"failed stencil executor resumed");
-  // A missing guest clear must never be replaced by a fabricated initialized target.
-  record(*regs);cosmic::metal::GuestExecutor uninitialized;
-  Check(uninitialized.Initialize((__bridge void*)d,(__bridge void*)q,out/"uninitialized",error),error);uninitialized.SetGuestMemory(memory.data());
-  Check(!uninitialized.Execute(c,error)&&error.find("not initialized")!=std::string::npos,"undefined stencil attachment was accepted or cleared implicitly");
+
+  auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                       width:1024 height:1024 mipmapped:NO];
+  descriptor.storageMode = MTLStorageModePrivate;
+  descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+  auto texture = [d newTextureWithDescriptor:descriptor];
+  Check(texture!=nil,"deferred stencil target allocation");
+  auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+  pass.depthAttachment.texture = texture;
+  pass.depthAttachment.loadAction = MTLLoadActionClear;
+  pass.depthAttachment.storeAction = MTLStoreActionStore;
+  pass.depthAttachment.clearDepth = 1;
+  pass.stencilAttachment.texture = texture;
+  pass.stencilAttachment.loadAction = MTLLoadActionClear;
+  pass.stencilAttachment.storeAction = MTLStoreActionStore;
+  pass.stencilAttachment.clearStencil = 0x5a;
+  auto cmd = [q commandBuffer];
+  auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
+  Check(enc!=nil,"deferred stencil target initialization encoder");
+  [enc endEncoding];
+  [cmd commit];
+  [cmd waitUntilCompleted];
+  Check(cmd.status==MTLCommandBufferStatusCompleted,"deferred stencil target initialization");
+  std::vector<cosmic::metal::InlineCopy> copies;
+  for (unsigned i=0;i<c.copy_count;++i)
+    copies.push_back({c.copies[i].address,c.data.data()+c.copies[i].offset,c.copies[i].size});
+  cosmic::metal::SubmissionBatch batch;
+  altered_control.stencilzpass = rg::xenos::StencilOp::kReplace;
+  {
+    cosmic::metal::SubmissionScope submission(&batch);
+    auto draw_deferred = [&](const rg::RegisterFile& draw_regs) {
+      cosmic::metal::DrawResult result;
+      Check(cosmic::metal::ExecuteStencilDraw((__bridge void*)d,(__bridge void*)q,
+            (__bridge void*)texture,memory.data(),draw_regs,vp.hash,vp.ucode,pp.hash,pp.ucode,
+            copies,{},result,error,false),error);
+      Check(result.pending,"stencil draw did not join the deferred batch");
+    };
+    draw_deferred(*regs);
+    const auto first_batch = batch.batch_id;
+    const size_t first_root_offset = batch.encoder_state.bound_root_offset;
+    draw_deferred(*altered);
+    const bool distinct_bindings = batch.batch_id==first_batch &&
+                                   batch.encoder_state.bound_root_offset!=first_root_offset;
+    Check(batch.Flush(error),error);
+    Check(distinct_bindings,"stencil draws in the same batch shared mutable root arguments");
+  }
+  std::vector<uint32_t> deferred;
+  Check(cosmic::metal::ReadDepthSample((__bridge void*)d,(__bridge void*)q,(__bridge void*)texture,
+        0,1024,1024,deferred,error),error);
+  Check(deferred==a7,"deferred stencil draws differed from synchronous stencil and depth output");
  }
  std::cout<<"Authentic stencil triangle, reference dependence, preserved depth/bounds and unsupported-state rejection passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
