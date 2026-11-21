@@ -131,11 +131,13 @@ to be fixed in the runtime rather than "worked around".
 
 ## Attribution & License
 
-cosmicR builds on the work of several open-source projects and tools:
+cosmicR builds on the work of several open-source projects and platform SDKs:
 
 - **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** — static PowerPC recompiler and Xbox 360 runtime (BSD-3-Clause)
-- **[Xenia](https://github.com/xenia-project/xenia) / macXenos** — Xbox 360 kernel/Xenos models and DXBC→DXIL→Metal shader translation (BSD-3-Clause)
-- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — DXIL-to-Metal AIR runtime for the Native Metal backend
-- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)**, **NativeXRenderer / [DiligentCore](https://github.com/DiligentGraphics/DiligentEngine)**, **[xxHash](https://github.com/Cyan4973/xxHash)**, **[SDL3](https://github.com/libsdl-org/SDL)**, and supporting libraries
+- **[Xenia](https://github.com/xenia-project/xenia) / [macXenos](https://github.com/bourbonicfisky/macXenos)** — Xbox 360 Xenos GPU models and DXBC→DXIL→Metal shader translation wrappers (BSD-3-Clause)
+- **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)** (MIT) & **[DiligentCore](https://github.com/DiligentGraphics/DiligentEngine)** (Apache-2.0) — command-queue external executor seam and optional Vulkan backend
+- **[DirectXShaderCompiler (`dxilconv`)](https://github.com/microsoft/DirectXShaderCompiler)** — DXBC-to-DXIL conversion (UIUC/NCSA)
+- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) & MetalFX** — DXIL-to-Metal AIR runtime and `MTLFXSpatialScaler` upscaling (Apple EULA / macOS SDK)
+- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)**, **[xxHash](https://github.com/Cyan4973/xxHash)**, **[SDL3](https://github.com/libsdl-org/SDL)**, and supporting libraries
 
-cosmicR's own source is **BSD-3-Clause** — see [LICENSE](LICENSE). Full third-party notices, licenses, and distribution status are in [NOTICE.md](NOTICE.md) and [docs/dependencies.md](docs/dependencies.md).
+cosmicR's own source is **BSD-3-Clause** — see [LICENSE](LICENSE). Full third-party notices, licenses, and distribution guidelines are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE.md](NOTICE.md), and [docs/dependencies.md](docs/dependencies.md).

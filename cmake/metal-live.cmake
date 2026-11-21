@@ -1,16 +1,32 @@
-# Reuse already-built, pinned milestone-1 converter libraries. No fetch/build
-# recipes or dependency checkout mutations in the live renderer build.
-set(COSMICR_MACXENOS "${CMAKE_SOURCE_DIR}/out/research/macXenos")
-execute_process(COMMAND git -C "${COSMICR_MACXENOS}" rev-parse HEAD
-    OUTPUT_VARIABLE live_msc_revision OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT live_msc_revision STREQUAL "ba46014b86c4184d55a3d7da626ba855e4f4c80d")
-    message(FATAL_ERROR "Live MSC requires the already-pinned milestone-1 checkout")
+# Native Metal DXBC -> DXIL -> Metal AIR shader converter wiring.
+# Override COSMICR_MACXENOS, COSMICR_DXILCONV_LIB, or COSMICR_METAL_IRCONVERTER_LIB
+# via CMake cache variables if your local checkouts live outside the default paths.
+set(COSMICR_MACXENOS "${CMAKE_SOURCE_DIR}/out/research/macXenos" CACHE PATH
+    "Path to macXenos checkout providing DXBC->DXIL->Metal wrapper sources and dxilconv")
+set(COSMICR_DXILCONV_LIB
+    "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib"
+    CACHE FILEPATH "Path to libdxilconv.dylib")
+if(EXISTS "/usr/local/lib/libmetalirconverter.dylib")
+    set(_default_msc_lib "/usr/local/lib/libmetalirconverter.dylib")
+    set(_default_msc_inc "/usr/local/include")
+else()
+    set(_default_msc_lib "${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib/libmetalirconverter.dylib")
+    set(_default_msc_inc "${COSMICR_MACXENOS}/third_party/metal-shader-converter/include")
 endif()
-set(live_dxil "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib")
-set(live_msc "${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib/libmetalirconverter.dylib")
-if(NOT EXISTS "${live_dxil}" OR NOT EXISTS "${live_msc}")
-    message(FATAL_ERROR "Existing milestone-1 converter libraries missing; no dependency changes permitted")
+set(COSMICR_METAL_IRCONVERTER_LIB "${_default_msc_lib}" CACHE FILEPATH
+    "Path to Apple libmetalirconverter.dylib (install from developer.apple.com/metal/shader-converter)")
+set(COSMICR_METAL_IRCONVERTER_INC "${_default_msc_inc}" CACHE PATH
+    "Include directory containing metal_irconverter headers")
+if(NOT EXISTS "${COSMICR_DXILCONV_LIB}" OR NOT EXISTS "${COSMICR_METAL_IRCONVERTER_LIB}")
+    message(FATAL_ERROR
+        "Native Metal shader converter libraries not found:\n"
+        "  dxilconv:          ${COSMICR_DXILCONV_LIB}\n"
+        "  metalirconverter:  ${COSMICR_METAL_IRCONVERTER_LIB}\n"
+        "Install Apple Metal Shader Converter (developer.apple.com/metal/shader-converter) "
+        "and set -DCOSMICR_MACXENOS=... or override the cache variables above.")
 endif()
+set(live_dxil "${COSMICR_DXILCONV_LIB}")
+set(live_msc "${COSMICR_METAL_IRCONVERTER_LIB}")
 add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp src/native_metal_logging.cpp
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/dxbc_to_dxil_converter.cc"
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/metal_shader_converter.cc")
@@ -22,7 +38,7 @@ target_include_directories(cosmic_metal_shader PRIVATE "${REXSDK_DIR}" "${COSMIC
     "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/projects/dxilconv/include"
     "${COSMICR_MACXENOS}/third_party/fmt/include" "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/include"
     "${COSMICR_MACXENOS}/third_party/DirectX-Headers/include" "${COSMICR_MACXENOS}/third_party/DirectX-Headers/include/wsl"
-    "${COSMICR_MACXENOS}/third_party/metal-shader-converter/include")
+    "${COSMICR_METAL_IRCONVERTER_INC}")
 target_link_libraries(cosmic_metal_shader PUBLIC native_x_renderer_sdk PRIVATE xxHash::xxhash "${live_dxil}" "${live_msc}")
 target_precompile_headers(cosmic_metal_shader PRIVATE <rex/logging.h>)
 target_compile_features(cosmic_metal_shader PUBLIC cxx_std_23)

@@ -28,6 +28,20 @@ cd cosmicR
 
 Already cloned? `git submodule update --init --recursive`.
 
+### External renderer dependencies (fresh clone)
+
+`external/nativex/` and `out/research/macXenos` are gitignored local checkouts
+(see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for licenses):
+
+1. **NativeXRenderer & DiligentCore:**
+   ```sh
+   git clone -b cosmicr-main https://github.com/Techdude01/NativeXRenderer.git external/nativex/NativeXRenderer
+   git clone --recursive https://github.com/DiligentGraphics/DiligentCore.git external/nativex/DiligentCore
+   ```
+2. **Apple Metal Shader Converter & `macXenos` (`dxilconv`):**
+   - Install Apple's official [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) (installs to `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter*`, which CMake detects automatically).
+   - Clone [`macXenos`](https://github.com/bourbonicfisky/macXenos) (and build `dxilconv`), then either place it at `out/research/macXenos` or pass `-DCOSMICR_MACXENOS=/path/to/macXenos` (and optionally `-DCOSMICR_DXILCONV_LIB=...` / `-DCOSMICR_METAL_IRCONVERTER_LIB=...`) to CMake.
+
 ## 2. Place and verify game data
 
 ```sh
