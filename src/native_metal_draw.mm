@@ -273,8 +273,11 @@ void ClearGuestMemoryOwnership() {
   s_initialized_ranges.clear();
 }
 
+static std::atomic<uint64_t> s_tex_cache_epoch{1};
+
 void InvalidateTextureCacheRange(uint32_t address, uint32_t size) {
   if (size == 0) return;
+  s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
   uint64_t write_start = address;
   uint64_t write_end = uint64_t(address) + size;
@@ -289,6 +292,7 @@ void InvalidateTextureCacheRange(uint32_t address, uint32_t size) {
 }
 
 void ClearTextureCache() {
+  s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
   s_tex_cache.clear();
   s_texture_views.fill({});
@@ -576,8 +580,8 @@ id<MTLDepthStencilState> GetDepthStencilState(id<MTLDevice> d,const rg::Register
   Key key{(__bridge void*)d,c.value,masks.value,masks_bf.value,c.backface_enable!=0};
   const uint32_t dss_hash = c.value ^ masks.value ^ (masks_bf.value * 31u) ^ (c.backface_enable ? 0x9e3779b9u : 0);
   struct LocalDssSlot { uint32_t hash = 0; Key key{}; void* ptr = nullptr; };
-  static thread_local std::array<LocalDssSlot, 4> s_tls_dss{};
-  auto& dss_slot = s_tls_dss[dss_hash & 3];
+  static thread_local std::array<LocalDssSlot, 16> s_tls_dss{};
+  auto& dss_slot = s_tls_dss[dss_hash & 15];
   if (dss_slot.ptr && dss_slot.hash == dss_hash && dss_slot.key == key) {
     return (__bridge id<MTLDepthStencilState>)dss_slot.ptr;
   }
@@ -904,7 +908,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  const TranslatedPair& shaders=*shaders_ptr;
  const bool allow_invalid = active_submission ? active_submission->allow_invalid_texture_fetches
                                                : REXCVAR_GET(gpu_allow_invalid_fetch_constants);
- if(active_submission){
+ if(active_submission && !active_submission->guest_writes.empty()){
    auto prepare_fetch=[&](uint32_t slot)->bool{
      const auto f=regs.GetTextureFetch(slot);
      if((f.type!=x::FetchConstantType::kTexture &&
@@ -1208,6 +1212,38 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
    if(fetch.dimension!=x::DataDimension::k2DOrStacked||fetch.stacked){
      e="texture fetch outside supported 2D contract: fetch="+std::to_string(fetch_idx);return false;
    }
+   struct DxtFastSlot {
+     uint64_t epoch = 0;
+     uint64_t session = 0;
+     void* dev = nullptr;
+     std::array<uint32_t, 6> raw{};
+     void* base = nullptr;
+     void* view = nullptr;
+   };
+   static std::array<DxtFastSlot, 512> s_dxt_fast{};
+   const bool can_dxt_fast = !debug_evidence && !planar && active_submission &&
+       REXCVAR_GET(native_metal_trust_dxt_write_watch) &&
+       (fetch.format == x::TextureFormat::k_DXT1 || fetch.format == x::TextureFormat::k_DXT4_5);
+   std::array<uint32_t, 6> raw_fetch{};
+   size_t dxt_slot_idx = 0;
+   uint64_t cur_epoch = 0;
+   if (can_dxt_fast) {
+     std::memcpy(raw_fetch.data(), &fetch, sizeof(raw_fetch));
+     uint64_t fh = raw_fetch[0] ^ (uint64_t(raw_fetch[1]) * 0x9e3779b97f4a7c15ull) ^
+                   (uint64_t(raw_fetch[2]) << 7) ^ (uint64_t(raw_fetch[3]) << 17) ^
+                   (uint64_t(raw_fetch[4]) << 27) ^ (uint64_t(raw_fetch[5]) << 37);
+     dxt_slot_idx = size_t((fh ^ (fh >> 16)) & 511u);
+     cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
+     const auto& ds = s_dxt_fast[dxt_slot_idx];
+     if (ds.base && ds.epoch == cur_epoch && ds.session == active_submission->texture_cache_session &&
+         ds.dev == (__bridge void*)d && ds.raw == raw_fetch) {
+       timing::CountTextureVerificationHit();
+       timing::CountTextureHit();
+       out_base = (__bridge id<MTLTexture>)ds.base;
+       out_view = (__bridge id<MTLTexture>)ds.view;
+       return true;
+     }
+   }
    addr=fetch.base_address<<12;w=fetch.size_2d.width+1;h=fetch.size_2d.height+1;
    const ResolvedTexture* source=nullptr;
    timing::ProducerRejection rejection=timing::ProducerRejection::NoProducer;
@@ -1303,6 +1339,11 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      cached = {key, view};
    }
    out_base=base;out_view=cached.view;
+   if (can_dxt_fast) {
+     s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
+                                 (__bridge void*)d, raw_fetch,
+                                 (__bridge void*)base, (__bridge void*)cached.view};
+   }
    return true;
  };
 
@@ -1343,11 +1384,28 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      default: max_aniso=1; break;
    }
    bool base_map=mip==x::TextureFilter::kBaseMap;
-   using SamplerKey=std::tuple<void*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
-   static std::unordered_map<SamplerKey,id<MTLSamplerState>,TupleHash> s_sampler_cache;
-   SamplerKey key{(__bridge void*)d,uint32_t(mag),uint32_t(min),uint32_t(mip),uint32_t(ax),uint32_t(ay),uint32_t(az),
-                  uint32_t(border_color),uint32_t(max_aniso),uint32_t(fetch.mip_min_level),uint32_t(base_map)};
-   auto samp=s_sampler_cache[key];
+   const uint64_t skey_bits =
+       (uint64_t(uint32_t(mag) & 3u)) |
+       (uint64_t(uint32_t(min) & 3u) << 2) |
+       (uint64_t(uint32_t(mip) & 3u) << 4) |
+       (uint64_t(uint32_t(ax) & 7u) << 6) |
+       (uint64_t(uint32_t(ay) & 7u) << 9) |
+       (uint64_t(uint32_t(az) & 7u) << 12) |
+       (uint64_t(uint32_t(border_color) & 3u) << 15) |
+       (uint64_t(uint32_t(max_aniso) & 31u) << 17) |
+       (uint64_t(uint32_t(fetch.mip_min_level) & 15u) << 22) |
+       (uint64_t(base_map ? 1u : 0u) << 26);
+   struct SamplerFastSlot { void* dev = nullptr; uint64_t bits = 0; void* ptr = nullptr; };
+   static std::array<SamplerFastSlot, 64> s_sampler_fast{};
+   const size_t s_idx = size_t((skey_bits ^ (skey_bits >> 7) ^ (skey_bits >> 14)) & 63u);
+   if (s_sampler_fast[s_idx].ptr && s_sampler_fast[s_idx].dev == (__bridge void*)d &&
+       s_sampler_fast[s_idx].bits == skey_bits) {
+     return (__bridge id<MTLSamplerState>)s_sampler_fast[s_idx].ptr;
+   }
+   static std::unordered_map<uint64_t,id<MTLSamplerState>> s_sampler_cache;
+   const uint64_t map_key = skey_bits ^ (reinterpret_cast<uintptr_t>((__bridge void*)d) << 28);
+   auto it_s = s_sampler_cache.find(map_key);
+   id<MTLSamplerState> samp = (it_s != s_sampler_cache.end()) ? it_s->second : nil;
    if(!samp){
      auto sd=[MTLSamplerDescriptor new];
      sd.magFilter=mag==x::TextureFilter::kLinear?MTLSamplerMinMagFilterLinear:MTLSamplerMinMagFilterNearest;
@@ -1359,8 +1417,9 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      sd.lodMaxClamp=base_map?fetch.mip_min_level+0.25f:FLT_MAX;
      sd.supportArgumentBuffers=YES;
      samp=[d newSamplerStateWithDescriptor:sd];
-     if(samp)s_sampler_cache[key]=samp;
+     if(samp)s_sampler_cache.emplace(map_key, samp);
    }
+   if (samp) s_sampler_fast[s_idx] = {(__bridge void*)d, skey_bits, (__bridge void*)samp};
    return samp;
  };
 
@@ -1964,35 +2023,41 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
    }
  }
   if (use_constant_ring) {
-    if (!can_dedup ||
-        active_submission->encoder_state.bound_root != cslice.buffer ||
-        active_submission->encoder_state.bound_root_offset != root_bind_offset) {
+    if (!can_dedup || active_submission->encoder_state.bound_root != cslice.buffer) {
       [enc setVertexBuffer:cslice.buffer offset:root_bind_offset atIndex:kIRArgumentBufferBindPoint];
       [enc setFragmentBuffer:cslice.buffer offset:root_bind_offset atIndex:kIRArgumentBufferBindPoint];
       if (can_dedup) {
         active_submission->encoder_state.bound_root = cslice.buffer;
         active_submission->encoder_state.bound_root_offset = root_bind_offset;
       }
+    } else if (active_submission->encoder_state.bound_root_offset != root_bind_offset) {
+      [enc setVertexBufferOffset:root_bind_offset atIndex:kIRArgumentBufferBindPoint];
+      [enc setFragmentBufferOffset:root_bind_offset atIndex:kIRArgumentBufferBindPoint];
+      active_submission->encoder_state.bound_root_offset = root_bind_offset;
     }
-    if (!can_dedup ||
-        active_submission->encoder_state.bound_views != cslice.buffer ||
-        active_submission->encoder_state.bound_views_offset != views_bind_offset) {
+    if (!can_dedup || active_submission->encoder_state.bound_views != cslice.buffer) {
       [enc setVertexBuffer:cslice.buffer offset:views_bind_offset atIndex:kIRDescriptorHeapBindPoint];
       [enc setFragmentBuffer:cslice.buffer offset:views_bind_offset atIndex:kIRDescriptorHeapBindPoint];
       if (can_dedup) {
         active_submission->encoder_state.bound_views = cslice.buffer;
         active_submission->encoder_state.bound_views_offset = views_bind_offset;
       }
+    } else if (active_submission->encoder_state.bound_views_offset != views_bind_offset) {
+      [enc setVertexBufferOffset:views_bind_offset atIndex:kIRDescriptorHeapBindPoint];
+      [enc setFragmentBufferOffset:views_bind_offset atIndex:kIRDescriptorHeapBindPoint];
+      active_submission->encoder_state.bound_views_offset = views_bind_offset;
     }
-    if (!can_dedup ||
-        active_submission->encoder_state.bound_samplers != cslice.buffer ||
-        active_submission->encoder_state.bound_samplers_offset != samplers_bind_offset) {
+    if (!can_dedup || active_submission->encoder_state.bound_samplers != cslice.buffer) {
       [enc setVertexBuffer:cslice.buffer offset:samplers_bind_offset atIndex:kIRSamplerHeapBindPoint];
       [enc setFragmentBuffer:cslice.buffer offset:samplers_bind_offset atIndex:kIRSamplerHeapBindPoint];
       if (can_dedup) {
         active_submission->encoder_state.bound_samplers = cslice.buffer;
         active_submission->encoder_state.bound_samplers_offset = samplers_bind_offset;
       }
+    } else if (active_submission->encoder_state.bound_samplers_offset != samplers_bind_offset) {
+      [enc setVertexBufferOffset:samplers_bind_offset atIndex:kIRSamplerHeapBindPoint];
+      [enc setFragmentBufferOffset:samplers_bind_offset atIndex:kIRSamplerHeapBindPoint];
+      active_submission->encoder_state.bound_samplers_offset = samplers_bind_offset;
     }
 
     if (can_dedup) {
