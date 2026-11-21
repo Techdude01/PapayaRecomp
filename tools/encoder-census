@@ -102,7 +102,10 @@ def main() -> int:
     if args.frame is not None and census_path.is_file():
         with census_path.open() as f:
             for line in f:
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
                 if r.get("type") == "frame" and r.get("frame") == args.frame:
                     frame_rec = r
                     break
@@ -113,7 +116,10 @@ def main() -> int:
     if frame_rec is None and census_path.is_file():
         with census_path.open() as f:
             for line in f:
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
                 if r.get("type") == "frame":
                     frame_rec = r
 

@@ -22,7 +22,7 @@ struct ResolvedTexture {
   uint64_t last_resolve_sequence=0;
   bool dirty_by_cpu=false;
   // Shared ownership keeps cropped views alive across copies and queued draws.
-  mutable std::shared_ptr<void> logical_texture;
+  mutable std::shared_ptr<void> logical_texture{};
   mutable uint32_t logical_width=0,logical_height=0;
   mutable uint64_t logical_sequence=UINT64_MAX;
   // width/height and coverage remain in guest texels. The GPU backing and any

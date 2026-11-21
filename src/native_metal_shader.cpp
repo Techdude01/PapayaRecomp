@@ -122,7 +122,8 @@ const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint
  uint32_t param_gen_pos=UINT32_MAX;
  uint32_t interpolators=ps ? (vs.writes_interpolators() & ps->GetInterpolatorInputMask(program,context_misc,param_gen_pos)) : 0;
 
- rg::DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID(0),true,false,true,render_scale,render_scale);
+ rg::DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID(0), true, false,
+                                     true, true, render_scale, render_scale);
  rg::DxbcShaderTranslator::Modification vm(translator.GetDefaultVertexShaderModification(vs.GetDynamicAddressableRegisterCount(program.vs_num_reg)));
  vm.vertex.interpolator_mask=interpolators;
  uint32_t user_clip_planes=clip.clip_disable?0:clip.ucp_ena;

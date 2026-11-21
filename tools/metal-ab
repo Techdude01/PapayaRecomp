@@ -63,8 +63,8 @@ def resolve_run(spec: str, exclude: Path | None = None) -> Path:
 def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
     summary = json.loads((run_dir / "summary.json").read_text())
     manifest = json.loads((run_dir / "manifest.json").read_text()) if (run_dir / "manifest.json").is_file() else {}
-    timing = summary.get("timing", {})
-    full_iv = timing.get("interval_ms", {})
+    timing = summary.get("timing") or {}
+    full_iv = timing.get("interval_ms") or {}
     trace = manifest.get("settings", {}).get("trace") or "-"
     if trace != "-":
         trace_p = Path(trace)
@@ -73,7 +73,10 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
     heavy_rows = []
     with (run_dir / "diagnostics/frame-timing.jsonl").open() as f:
         for line in f:
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             if r.get("complete_present") and r.get("frame", -1) >= heavy_frame:
                 heavy_rows.append(r)
     if not heavy_rows:
@@ -97,7 +100,10 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
     if census_path.is_file():
         with census_path.open() as f:
             for line in f:
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
                 t = rec.get("type")
                 if t == "submission" and rec.get("presentation") is False and rec.get("frame") in heavy_frames:
                     s_ns, e_ns = rec.get("gpu_start_ns", 0), rec.get("gpu_end_ns", 0)

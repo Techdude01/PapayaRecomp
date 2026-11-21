@@ -47,6 +47,10 @@ REXCVAR_DEFINE_BOOL(native_metal_native_small_targets, true, "Performance",
                    "Keep the observed 320x180 offscreen render targets at guest resolution");
 REXCVAR_DEFINE_BOOL(native_metal_compressed_resolves, true, "Performance",
                    "Omit MTLTextureUsageShaderWrite on single-sample resolved color textures to preserve Apple Silicon lossless compression");
+REXCVAR_DEFINE_BOOL(native_metal_defer_tiled_ram_scatter, true, "Performance",
+                   "Defer guest-RAM compute scatter on full-width horizontal tile resolves (dx==0, w==pitch, dy+h<=dh)");
+REXCVAR_DEFINE_BOOL(native_metal_swizzle_rb_resolves, true, "Performance",
+                   "Use hardware blit + texture swizzle view for swap_rb color resolves instead of fragment pass");
 REXCVAR_DEFINE_BOOL(native_metal_small_constant_ring, false, "Performance",
                    "Allocate a 4 MiB constant ring per in-flight Metal submission");
 REXCVAR_DECLARE(bool, native_metal_capture_gameplay_frame);
@@ -553,11 +557,11 @@ struct GuestExecutor::Impl {
       target.watched_ram_bytes = bytes;
     }
   }
-  uint32_t InitialResolveBackingHeight(uint32_t pitch, uint32_t height, Rect written) const {
+  uint32_t InitialResolveBackingHeight(uint32_t pitch, uint32_t dest_height, Rect written) const {
     if (REXCVAR_GET(native_metal_compact_resolves) && written.x == 0 && written.y == 0 &&
-        written.width == pitch && written.height < height && height - written.height < 32)
+        written.width == pitch && written.height < dest_height && dest_height - written.height < 32)
       return written.height;
-    return height;
+    return dest_height;
   }
 
   bool GrowResolveBacking(ResolvedTexture& target, uint32_t required_height, std::string& error) {
@@ -565,13 +569,13 @@ struct GuestExecutor::Impl {
     auto old = (__bridge id<MTLTexture>)target.texture;
     auto owner = std::find(resolved_owners.begin(), resolved_owners.end(), old);
     if (owner == resolved_owners.end()) { error = "resolved backing owner missing"; return false; }
-    uint32_t width = 0, height = 0;
-    if (!RenderScale{target.render_scale}.Extent(target.width, target.height, width, height)) {
+    uint32_t scaled_width = 0, scaled_height = 0;
+    if (!RenderScale{target.render_scale}.Extent(target.width, target.height, scaled_width, scaled_height)) {
       error = "expanded resolve extent unsupported";
       return false;
     }
     auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:old.pixelFormat
-                                                                          width:width height:height mipmapped:NO];
+                                                                          width:scaled_width height:scaled_height mipmapped:NO];
     descriptor.storageMode = MTLStorageModePrivate;
     descriptor.usage = old.usage;
     auto backing = [device newTextureWithDescriptor:descriptor];
@@ -614,7 +618,7 @@ struct GuestExecutor::Impl {
       default:break;
     }
   }
-  bool RetainResolved(const Command& c,const std::vector<uint32_t>& words,uint32_t dx,uint32_t dy,uint32_t width,uint32_t height,std::string& error){
+  bool RetainResolved(const Command& c,const std::vector<uint32_t>& words,uint32_t dx,uint32_t dy,uint32_t region_width,uint32_t region_height,std::string& error){
     uint32_t address=c.dest_base&0x1fffffff,pitch=c.dest_pitch&0x3fff,dh=(c.dest_pitch>>16)&0x3fff;
     ResolvedTexture* existing=nullptr;
     for(auto& r:resolved)if(r.address==address&&r.format==6)existing=&r;
@@ -627,14 +631,14 @@ struct GuestExecutor::Impl {
     if(existing->width!=pitch||existing->height!=dh||existing->endian!=(c.dest_info&7)){error="resolved texture size changed";return false;}
     // Host view preserves the guest-memory byte order: words are pre-endian
     // linear RGBA, matching RGBA8 sampling after the guest's 8-in-32 fetch.
-    [(__bridge id<MTLTexture>)existing->texture replaceRegion:MTLRegionMake2D(dx,dy,width,height) mipmapLevel:0 withBytes:words.data() bytesPerRow:width*4];
-    existing->IncludeCoverage(dx,dy,dx+width,dy+height);
+    [(__bridge id<MTLTexture>)existing->texture replaceRegion:MTLRegionMake2D(dx,dy,region_width,region_height) mipmapLevel:0 withBytes:words.data() bytesPerRow:region_width*4];
+    existing->IncludeCoverage(dx,dy,dx+region_width,dy+region_height);
     existing->last_resolve_sequence=sequence;
     existing->dirty_by_cpu=false;
     RegisterGuestMemoryRange(address, pitch * dh * 4);
     return true;
   }
-  bool RetainResolvedDepth(const Command& c,const std::vector<uint32_t>& words,uint32_t dx,uint32_t dy,uint32_t width,uint32_t height,std::string& error){
+  bool RetainResolvedDepth(const Command& c,const std::vector<uint32_t>& words,uint32_t dx,uint32_t dy,uint32_t region_width,uint32_t region_height,std::string& error){
     uint32_t address=c.dest_base&0x1fffffff,pitch=c.dest_pitch&0x3fff,dh=(c.dest_pitch>>16)&0x3fff;
     ResolvedTexture* existing=nullptr;
     for(auto& r:resolved)if(r.address==address&&r.format==22)existing=&r;
@@ -645,13 +649,13 @@ struct GuestExecutor::Impl {
       resolved_owners.push_back(texture);resolved.push_back({address,22,pitch,dh,(__bridge void*)texture,c.dest_info&7});existing=&resolved.back();
     }
     if(existing->width!=pitch||existing->height!=dh){error="resolved depth texture size changed";return false;}
-    std::vector<float> floats(size_t(width)*height);
+    std::vector<float> floats(size_t(region_width)*region_height);
     for(size_t i=0;i<words.size();++i){
       uint32_t z24=words[i]>>8;
       floats[i]=DepthUnorm24ToFloat(z24);
     }
-    [(__bridge id<MTLTexture>)existing->texture replaceRegion:MTLRegionMake2D(dx,dy,width,height) mipmapLevel:0 withBytes:floats.data() bytesPerRow:width*sizeof(float)];
-    existing->IncludeCoverage(dx,dy,dx+width,dy+height);
+    [(__bridge id<MTLTexture>)existing->texture replaceRegion:MTLRegionMake2D(dx,dy,region_width,region_height) mipmapLevel:0 withBytes:floats.data() bytesPerRow:region_width*sizeof(float)];
+    existing->IncludeCoverage(dx,dy,dx+region_width,dy+region_height);
     existing->last_resolve_sequence=sequence;
     existing->dirty_by_cpu=false;
     RegisterGuestMemoryRange(address, pitch * dh * 4);
@@ -991,11 +995,16 @@ struct GuestExecutor::Impl {
           (uint32_t(w) == pitch) && (uint32_t(h) == dh) &&
           target_tex && (source.width == target_tex.width) && (source.height == target_tex.height);
       encode_timing.Stop();
-      const bool needs_immediate_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh);
+      const bool is_full_width_tile = (dx == 0) && (uint32_t(w) == pitch) && (uint32_t(dy + h) <= dh);
+      const bool needs_immediate_ram = !fast_path || retain_all ||
+          (REXCVAR_GET(native_metal_defer_tiled_ram_scatter)
+               ? !is_full_width_tile
+               : (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh));
       if (can_hw_resolve) {
         if (!HardwareResolveColorPrivate((__bridge void*)device, (__bridge void*)queue,
                                          (__bridge void*)source, (__bridge void*)target_tex,
                                          error, defer_resolve)) return false;
+        target->swap_rb = false;
         target->ram_scatter_pending = true;
         target->ram_scatter_bytes = max_offset + 4;
       } else {
@@ -1007,12 +1016,16 @@ struct GuestExecutor::Impl {
             (host_rect.x + host_rect.width <= source.width) && (host_rect.y + host_rect.height <= source.height) &&
             (host_dx + host_rect.width <= target_tex.width) && (host_dy + host_rect.height <= target_tex.height);
         if (can_single_resolve) {
-          if (!swap_rb) {
+          const bool use_swizzle_blit =
+              swap_rb && REXCVAR_GET(native_metal_swizzle_rb_resolves) && !needs_immediate_ram;
+          if (!swap_rb || use_swizzle_blit) {
             if(!BlitResolveColorPrivate((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,
                                        host_rect,host_dx,host_dy,error,defer_resolve))return false;
+            target->swap_rb = use_swizzle_blit;
           } else {
             if(!RenderResolveColorPrivate((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,
                                          host_rect,host_dx,host_dy,swap_rb,error,defer_resolve))return false;
+            target->swap_rb = false;
           }
           if (needs_immediate_ram) {
             {
@@ -1027,6 +1040,7 @@ struct GuestExecutor::Impl {
             target->ram_scatter_bytes = max_offset + 4;
           }
         } else {
+          target->swap_rb = false;
           if (needs_immediate_ram) {
             {
               timing::Scope write_scope(timing::ResolveGuestWrite);
@@ -1600,8 +1614,9 @@ struct GuestExecutor::Impl {
         const uint32_t height_tiles = ((uint32_t(c.surfaces[0].height) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
         if (!deferred_clears.MaterializeEdramRange(c.surfaces[0].edram_base(), pitch_tiles * height_tiles, ClearMaterializeReason::kResolve, error)) return false;
         if (!c.surfaces[0].depth && (c.r[1] & 0x200)) {
-          auto depth_tex = Existing(c.surfaces[4]);
-          if (depth_tex && !deferred_clears.MaterializeTarget(depth_tex, ClearMaterializeReason::kResolve, error)) return false;
+          if (auto depth_tex = Existing(c.surfaces[4])) {
+            if (!deferred_clears.MaterializeTarget(depth_tex, ClearMaterializeReason::kResolve, error)) return false;
+          }
         }
         if (census && census->IsEnabled()) {
           ResolveSignatureKey key{};
@@ -1666,6 +1681,16 @@ struct GuestExecutor::Impl {
              r.covered_max_x >= f.width && r.covered_max_y >= f.height) {
              front_tex = PrepareResolvedSampling((__bridge void*)device,(__bridge void*)queue,r,f.width,f.height,error);
              if(!front_tex)return false;
+             if (r.swap_rb) {
+               uint32_t swapped = 0;
+               for (uint32_t i = 0; i < 4; ++i) {
+                 uint32_t ch = (f.swizzle >> (3 * i)) & 7u;
+                 if (ch == 0) ch = 2;
+                 else if (ch == 2) ch = 0;
+                 swapped |= (ch << (3 * i));
+               }
+               f.swizzle = swapped;
+             }
             break;
           }
         }

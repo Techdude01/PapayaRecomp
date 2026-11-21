@@ -293,7 +293,7 @@ void ClearTextureCache() {
 }
 
 bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::xe_gpu_texture_fetch_t& fetch,
-    const std::vector<ResolvedTexture>& resolved,const std::filesystem::path& dir,__strong id<MTLTexture>& out,
+    const std::vector<ResolvedTexture>& /*resolved*/,const std::filesystem::path& dir,__strong id<MTLTexture>& out,
     uint32_t& levels,nlohmann::json& evidence,std::string& e,bool debug_evidence,
     id<MTLCommandQueue> upload_queue = nil){
  namespace tu=rg::texture_util;
@@ -868,7 +868,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  if(target&&depth_target&&depth_target.sampleCount!=target.sampleCount){e="depth attachment must match color sample count (D24S8)";return false;}
  if(!target||target.sampleCount>1)verify_pixels=false; // MSAA or depth-only texels cannot be compared bytewise
  auto init=regs.Get<reg::VGT_DRAW_INITIATOR>();auto mode=regs.Get<reg::PA_SU_SC_MODE_CNTL>();auto depth=rg::draw_util::GetNormalizedDepthControl(regs);
- auto color=regs.Get<reg::RB_COLORCONTROL>();auto blend=regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
+ auto blend=regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[0]);
  const auto prim=init.prim_type;
  const bool is_strip=prim==x::PrimitiveType::kTriangleStrip;
  const bool is_triangles=prim==x::PrimitiveType::kTriangleList;
@@ -906,7 +906,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      if((f.type!=x::FetchConstantType::kTexture &&
         !(f.type==x::FetchConstantType::kInvalidTexture && allow_invalid)) || !f.base_address)return true;
      const uint32_t w=f.size_2d.width+1,h=f.size_2d.height+1;
-     for(const auto& r:resolved)if(r.address==(f.base_address<<12) && r.format==uint32_t(f.format) &&
+     for(const auto& r:resolved)if(r.address==(uint32_t(f.base_address)<<12) && r.format==uint32_t(f.format) &&
        r.endian==uint32_t(f.endianness) && r.width>=w && r.height>=h && r.HasCompleteCoverage(w,h) &&
        (uint32_t(f.pitch)<<5)==r.width && f.tiled && !(f.mip_address && f.mip_max_level))return true;
      uint32_t wm,hm,dm,bp,mp,mn,mx;
@@ -1121,14 +1121,14 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  if (!s_quad_index_buf) {
    constexpr uint32_t kMaxQuads = 16384;
    std::vector<uint16_t> qidx(kMaxQuads * 6);
-   for (uint32_t q = 0; q < kMaxQuads; ++q) {
-     const uint16_t b = uint16_t(q * 4);
-     qidx[q * 6 + 0] = b;
-     qidx[q * 6 + 1] = b + 1;
-     qidx[q * 6 + 2] = b + 2;
-     qidx[q * 6 + 3] = b;
-     qidx[q * 6 + 4] = b + 2;
-     qidx[q * 6 + 5] = b + 3;
+   for (uint32_t quad = 0; quad < kMaxQuads; ++quad) {
+     const uint16_t b = uint16_t(quad * 4);
+     qidx[quad * 6 + 0] = b;
+     qidx[quad * 6 + 1] = b + 1;
+     qidx[quad * 6 + 2] = b + 2;
+     qidx[quad * 6 + 3] = b;
+     qidx[quad * 6 + 4] = b + 2;
+     qidx[quad * 6 + 5] = b + 3;
    }
    s_quad_index_buf = [d newBufferWithBytes:qidx.data()
                                      length:qidx.size() * sizeof(uint16_t)
@@ -1148,7 +1148,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  if (s_draw_pool.size() <= slot_idx) s_draw_pool.resize(slot_idx + 1);
  auto& pool_slot = s_draw_pool[slot_idx];
 
- const uint32_t texture_count=untextured?0:planar?3:1;
  auto& descriptor_views = pool_slot.descriptor_views; descriptor_views.clear();
  auto& descriptor_samplers = pool_slot.descriptor_samplers; descriptor_samplers.clear();
  auto& bound_resources = pool_slot.bound_resources; bound_resources.clear();
@@ -1267,7 +1266,11 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
    uint8_t signs=rg::texture_util::SwizzleSigns(fetch);if(signs!=0){e="texture signs/gamma unsupported";return false;}
    const bool is_depth = fetch.format == x::TextureFormat::k_24_8 || fetch.format == x::TextureFormat::k_24_8_FLOAT;
    const bool is_r8 = fetch.format == x::TextureFormat::k_8;
-   sw=rg::TextureCache::GuestToHostSwizzle(fetch.swizzle,(planar || is_r8 || is_depth)?x::XE_GPU_TEXTURE_SWIZZLE_RRRR:x::XE_GPU_TEXTURE_SWIZZLE_RGBA);
+   const uint32_t host_swizzle = (planar || is_r8 || is_depth)
+       ? x::XE_GPU_TEXTURE_SWIZZLE_RRRR
+       : ((source && source->swap_rb) ? XE_GPU_MAKE_TEXTURE_SWIZZLE(B, G, R, A)
+                                      : x::XE_GPU_TEXTURE_SWIZZLE_RGBA);
+   sw=rg::TextureCache::GuestToHostSwizzle(fetch.swizzle,host_swizzle);
    auto map=[&](uint32_t c){c=(sw>>(3*c))&7;return c<4?MTLTextureSwizzle(MTLTextureSwizzleRed+c):c==4?MTLTextureSwizzleZero:MTLTextureSwizzleOne;};
    if(fetch.exp_adjust){e="texture exp_adjust unsupported";return false;}
    auto base=guest_texture?guest_texture:(__bridge id<MTLTexture>)PrepareResolvedSampling(dp,qp,*source,w,h,e);
@@ -1464,7 +1467,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  sys_vp_timing.Stop();
  auto pack=[&](const rg::Shader::ConstantRegisterMap& m,uint32_t base,void* destination){auto* p=static_cast<uint8_t*>(destination);std::memset(p,0,16*std::max(1u,m.float_count));for(int b=0;b<4;++b){uint64_t bits=m.float_bitmap[b];while(bits){int i=__builtin_ctzll(bits);bits&=bits-1;std::memcpy(p,&regs[base+(b<<8)+(i<<2)],16);p+=16;}}};
  const size_t vfloat_size=16*std::max(1u,shaders.vertex_constants.float_count),pfloat_size=16*std::max(1u,shaders.pixel_constants.float_count);
- auto buffer=[&](const void* bytes,size_t n){return [d newBufferWithBytes:bytes length:n options:MTLResourceStorageModeShared];};
  timing::Scope snapshot_timing(timing::GuestSnapshot);
  auto shared=GetSharedGuestMemoryBuffer(d, memory);
  snapshot_timing.Stop();timing::Snapshot(0);
@@ -2148,10 +2150,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
         uint16_t* conv = reinterpret_cast<uint16_t*>(alloc.contents);
         {
           timing::Scope conv_timing(timing::IndexDecodeConversion);
-          for(uint32_t q=0;q<num_quads;++q){
-            uint16_t v0=src_idx[q*4+0],v1=src_idx[q*4+1],v2=src_idx[q*4+2],v3=src_idx[q*4+3];
-            conv[q*6+0]=v0;conv[q*6+1]=v1;conv[q*6+2]=v2;
-            conv[q*6+3]=v0;conv[q*6+4]=v2;conv[q*6+5]=v3;
+          for(uint32_t quad=0;quad<num_quads;++quad){
+            uint16_t v0=src_idx[quad*4+0],v1=src_idx[quad*4+1],v2=src_idx[quad*4+2],v3=src_idx[quad*4+3];
+            conv[quad*6+0]=v0;conv[quad*6+1]=v1;conv[quad*6+2]=v2;
+            conv[quad*6+3]=v0;conv[quad*6+4]=v2;conv[quad*6+5]=v3;
           }
           timing::CountIndexBytes(0, conv_bytes);
         }
@@ -2165,10 +2167,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
         uint32_t* conv = reinterpret_cast<uint32_t*>(alloc.contents);
         {
           timing::Scope conv_timing(timing::IndexDecodeConversion);
-          for(uint32_t q=0;q<num_quads;++q){
-            uint32_t v0=src_idx[q*4+0],v1=src_idx[q*4+1],v2=src_idx[q*4+2],v3=src_idx[q*4+3];
-            conv[q*6+0]=v0;conv[q*6+1]=v1;conv[q*6+2]=v2;
-            conv[q*6+3]=v0;conv[q*6+4]=v2;conv[q*6+5]=v3;
+          for(uint32_t quad=0;quad<num_quads;++quad){
+            uint32_t v0=src_idx[quad*4+0],v1=src_idx[quad*4+1],v2=src_idx[quad*4+2],v3=src_idx[quad*4+3];
+            conv[quad*6+0]=v0;conv[quad*6+1]=v1;conv[quad*6+2]=v2;
+            conv[quad*6+3]=v0;conv[quad*6+4]=v2;conv[quad*6+5]=v3;
           }
           timing::CountIndexBytes(0, conv_bytes);
         }
@@ -2238,10 +2240,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
       uint32_t* convert = reinterpret_cast<uint32_t*>(alloc.contents);
       {
         timing::Scope conv_timing(timing::IndexDecodeConversion);
-        for(uint32_t q=0;q<num_quads;++q){
-          const uint32_t base=q*4;
-          convert[q*6+0]=base;convert[q*6+1]=base+1;convert[q*6+2]=base+2;
-          convert[q*6+3]=base;convert[q*6+4]=base+2;convert[q*6+5]=base+3;
+        for(uint32_t quad=0;quad<num_quads;++quad){
+          const uint32_t base=quad*4;
+          convert[quad*6+0]=base;convert[quad*6+1]=base+1;convert[quad*6+2]=base+2;
+          convert[quad*6+3]=base;convert[quad*6+4]=base+2;convert[quad*6+5]=base+3;
         }
         timing::CountIndexBytes(0, conv_bytes);
       }
@@ -2258,10 +2260,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
         uint16_t* convert = reinterpret_cast<uint16_t*>(alloc.contents);
         {
           timing::Scope conv_timing(timing::IndexDecodeConversion);
-          for(uint32_t q=0;q<num_quads;++q){
-            const uint16_t base=uint16_t(q*4);
-            convert[q*6+0]=base;convert[q*6+1]=base+1;convert[q*6+2]=base+2;
-            convert[q*6+3]=base;convert[q*6+4]=base+2;convert[q*6+5]=base+3;
+          for(uint32_t quad=0;quad<num_quads;++quad){
+            const uint16_t base=uint16_t(quad*4);
+            convert[quad*6+0]=base;convert[quad*6+1]=base+1;convert[quad*6+2]=base+2;
+            convert[quad*6+3]=base;convert[quad*6+4]=base+2;convert[quad*6+5]=base+3;
           }
           timing::CountIndexBytes(0, conv_bytes);
         }

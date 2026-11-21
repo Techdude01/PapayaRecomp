@@ -1,5 +1,6 @@
 #include "native_metal_backend.h"
 #include "native_metal_census.h"
+#include <rex/cvar.h>
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -21,14 +22,13 @@
 #error "native_metal_backend.mm requires target-local ARC"
 #endif
 
+REXCVAR_DEFINE_UINT32(native_metal_pacing_depth, 2, "Performance",
+                      "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
+
 namespace cosmic::metal {
 namespace {
 
 constexpr size_t kSlotCount = 3;
-// Depth of the GPU presentation queue for the guest path. Two frames in flight
-// keeps the CPU/GPU overlap that the guest needs while bounding the timestamp
-// envelope Metal reports as "GPU" to roughly one interval instead of two.
-constexpr uint32_t kPacingDepth = 2;
 constexpr uint32_t kHardDimensionLimit = 16384;
 constexpr size_t kRowAlignment = 256;
 
@@ -267,15 +267,18 @@ struct Backend::Impl {
   // counted) rather than deadlocking the guest on a late completion callback.
   bool AcquirePacing(bool& reserved, std::string& error) {
     reserved = false;
+    const uint32_t pacing_depth =
+        std::clamp<uint32_t>(REXCVAR_GET(native_metal_pacing_depth), 1u,
+                             static_cast<uint32_t>(kSlotCount));
     std::unique_lock<std::mutex> lock(book->mutex);
-    const bool ready = book->cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
-      return !book->active || book->pacing_in_flight < kPacingDepth;
+    const bool slot_ready = book->cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
+      return !book->active || book->pacing_in_flight < pacing_depth;
     });
     if (!book->active) {
       error = "Native Metal backend is shutting down";
       return false;
     }
-    if (!ready) {
+    if (!slot_ready) {
       ++book->stats.pacing_timeouts;
       return true;
     }
@@ -345,7 +348,8 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.maximumDrawableCount = kSlotCount;
     layer.allowsNextDrawableTimeout = NO;  // Non-blocking acquisition; drops frame rather than stalling under slot_mutex.
     layer.presentsWithTransaction = NO;
-    layer.displaySyncEnabled = NO;
+    layer.displaySyncEnabled =
+        (rex::cvar::GetFlagByName("native_x_renderer_present_mode") == "vsync") ? YES : NO;
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
     layer.colorspace = nullptr;

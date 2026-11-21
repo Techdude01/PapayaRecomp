@@ -52,8 +52,8 @@ struct SubmissionBatch {
   }
 
   struct DeclaredResidency {
-    static constexpr size_t kCapacity = 256;
-    static constexpr size_t kMaxTracked = 128;
+    static constexpr size_t kCapacity = 1024;
+    static constexpr size_t kMaxTracked = 512;
     static_assert((kCapacity & (kCapacity - 1)) == 0, "Capacity must be power of two");
 
     struct Entry {
