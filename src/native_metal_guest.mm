@@ -56,6 +56,7 @@ REXCVAR_DEFINE_BOOL(native_metal_blit_depth_resolves, true, "Performance",
 REXCVAR_DEFINE_BOOL(native_metal_small_constant_ring, false, "Performance",
                    "Allocate a 4 MiB constant ring per in-flight Metal submission");
 REXCVAR_DECLARE(bool, native_metal_capture_gameplay_frame);
+REXCVAR_DECLARE(bool, native_metal_metalfx);
 REXCVAR_DEFINE_BOOL(native_metal_capture_device, false, "Diagnostic",
                    "Capture all queues on the Metal device for the gameplay trace");
 
@@ -458,7 +459,7 @@ struct GuestExecutor::Impl {
     const uint32_t next_msaa = REXCVAR_GET(native_metal_msaa);
     if (fast_path && !retain_all && next_msaa != msaa_override) cleared_edram.Reset();
     msaa_override = next_msaa;
-    track_msaa_clear_aliases = next_msaa == 2u;
+    track_msaa_clear_aliases = EffectiveMaxMsaaEnum() > 0u;
     mid_frame_kickoff_enabled = REXCVAR_GET(native_metal_mid_frame_kickoff);
     submission.allow_invalid_texture_fetches = REXCVAR_GET(gpu_allow_invalid_fetch_constants);
   }
@@ -530,7 +531,7 @@ struct GuestExecutor::Impl {
     if (!fast_path || retain_all) return 2u;
     if (msaa_override == 1u) return 0u;  // xenos::MsaaSamples::k1X
     if (msaa_override == 2u) return 1u;  // xenos::MsaaSamples::k2X
-    return render_scale >= 2u ? 0u : 1u;  // Auto: 1x at 1440p+, 2x at 720p
+    return (render_scale >= 2u || REXCVAR_GET(native_metal_metalfx)) ? 0u : 1u;
   }
 
   GuestSurface EffectiveSurface(GuestSurface s) const {
@@ -1891,10 +1892,10 @@ void GuestExecutor::SetGuestWriter(GuestWriter writer) { impl_->writer=std::move
 void GuestExecutor::SetGuestDirectWriter(DirectWriter writer) { impl_->direct_writer=std::move(writer); }
 void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;}
 void GuestExecutor::SetPresenter(AddressTranslator translator,Presenter presenter){impl_->translator=std::move(translator);impl_->presenter=std::move(presenter);}
-void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;}
+void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;impl_->RefreshFrameSettings();}
 bool GuestExecutor::SetRenderScale(uint32_t scale,std::string& error){
   if(!RenderScale{scale}.Supported()||impl_->sequence){error="render scale must be 1 or 2 and fixed before commands";return false;}
-  impl_->render_scale=scale;return true;
+  impl_->render_scale=scale;impl_->RefreshFrameSettings();return true;
 }
 uint32_t GuestExecutor::GetRenderScale() const{return impl_->render_scale;}
 

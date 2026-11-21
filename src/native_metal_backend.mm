@@ -4,6 +4,7 @@
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
 
@@ -24,6 +25,8 @@
 
 REXCVAR_DEFINE_UINT32(native_metal_pacing_depth, 2, "Performance",
                       "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
+REXCVAR_DEFINE_BOOL(native_metal_metalfx, false, "Performance",
+                    "Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
 
 namespace cosmic::metal {
 namespace {
@@ -172,6 +175,10 @@ struct Backend::Impl {
   id<MTLTexture> gamma_tex = nil;
   bool gamma_valid = false;
   bool gamma_identity = false;
+  id<MTLFXSpatialScaler> metalfx_scaler = nil;
+  id<MTLTexture> metalfx_output = nil;
+  uint32_t metalfx_in_w = 0, metalfx_in_h = 0;
+  uint32_t metalfx_out_w = 0, metalfx_out_h = 0;
   std::vector<Completion> ready;
 
   // Retire in submission order even when callbacks arrive out of order.
@@ -618,6 +625,58 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       [compute dispatchThreads:MTLSizeMake(source_width,source_height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
       [compute endEncoding];
     }
+    id<MTLTexture> sample_tex = src_tex;
+    const uint32_t out_w = (letterbox_rect.size() >= 4 && letterbox_rect[2] >= 1.0f)
+                               ? uint32_t(letterbox_rect[2] + 0.5f)
+                               : impl_->width;
+    const uint32_t out_h = (letterbox_rect.size() >= 4 && letterbox_rect[3] >= 1.0f)
+                               ? uint32_t(letterbox_rect[3] + 0.5f)
+                               : impl_->height;
+    if (REXCVAR_GET(native_metal_metalfx) && capture.empty() && src_tex &&
+        src_tex.storageMode == MTLStorageModePrivate &&
+        out_w > uint32_t(src_tex.width) && out_h > uint32_t(src_tex.height) &&
+        [MTLFXSpatialScalerDescriptor supportsDevice:impl_->device]) {
+      const uint32_t in_w = uint32_t(src_tex.width);
+      const uint32_t in_h = uint32_t(src_tex.height);
+      if (!impl_->metalfx_scaler || !impl_->metalfx_output ||
+          impl_->metalfx_in_w != in_w || impl_->metalfx_in_h != in_h ||
+          impl_->metalfx_out_w != out_w || impl_->metalfx_out_h != out_h) {
+        auto desc = [MTLFXSpatialScalerDescriptor new];
+        desc.colorTextureFormat = src_tex.pixelFormat;
+        desc.outputTextureFormat = src_tex.pixelFormat;
+        desc.inputWidth = in_w;
+        desc.inputHeight = in_h;
+        desc.outputWidth = out_w;
+        desc.outputHeight = out_h;
+        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        impl_->metalfx_scaler = [desc newSpatialScalerWithDevice:impl_->device];
+        if (impl_->metalfx_scaler) {
+          auto otd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_tex.pixelFormat
+                                                                        width:out_w
+                                                                       height:out_h
+                                                                    mipmapped:NO];
+          otd.storageMode = MTLStorageModePrivate;
+          otd.usage = impl_->metalfx_scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+          impl_->metalfx_output = [impl_->device newTextureWithDescriptor:otd];
+        } else {
+          impl_->metalfx_output = nil;
+        }
+        impl_->metalfx_in_w = in_w;
+        impl_->metalfx_in_h = in_h;
+        impl_->metalfx_out_w = out_w;
+        impl_->metalfx_out_h = out_h;
+      }
+      if (impl_->metalfx_scaler && impl_->metalfx_output &&
+          ((src_tex.usage & impl_->metalfx_scaler.colorTextureUsage) ==
+           impl_->metalfx_scaler.colorTextureUsage)) {
+        impl_->metalfx_scaler.colorTexture = src_tex;
+        impl_->metalfx_scaler.inputContentWidth = source_width;
+        impl_->metalfx_scaler.inputContentHeight = source_height;
+        impl_->metalfx_scaler.outputTexture = impl_->metalfx_output;
+        [impl_->metalfx_scaler encodeToCommandBuffer:command];
+        sample_tex = impl_->metalfx_output;
+      }
+    }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target_tex;
     const bool full_drawable = letterbox_rect.size() >= 4 &&
@@ -632,7 +691,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     if (letterbox_rect.size() >= 4) {
       [enc setViewport:{letterbox_rect[0], letterbox_rect[1], letterbox_rect[2], letterbox_rect[3], 0.0, 1.0}];
     }
-    [enc setFragmentTexture:src_tex atIndex:0];
+    [enc setFragmentTexture:sample_tex atIndex:0];
     if (!impl_->gamma_valid || impl_->last_gamma != gamma || !impl_->gamma_tex) {
       std::array<uint8_t, 256 * 4> lut_bytes{};
       bool is_identity = true;
@@ -1111,6 +1170,10 @@ bool Backend::Shutdown(std::string& error) {
     impl_->gamma_tex = nil;
     impl_->gamma_valid = false;
     impl_->gamma_identity = false;
+    impl_->metalfx_scaler = nil;
+    impl_->metalfx_output = nil;
+    impl_->metalfx_in_w = impl_->metalfx_in_h = 0;
+    impl_->metalfx_out_w = impl_->metalfx_out_h = 0;
     impl_->child = nil;
     impl_->layer = nil;
     impl_->readbacks.fill(nil);

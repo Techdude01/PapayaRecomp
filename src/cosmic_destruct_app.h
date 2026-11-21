@@ -88,6 +88,8 @@ REXCVAR_DEFINE_BOOL(native_metal_dedup_residency, true, "Performance",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(native_metal_perf_profile, "full", "Performance",
                       "Native Metal optimization preset block: full (all accepted wins), safe (core fast path only), or off (reference)");
+REXCVAR_DEFINE_BOOL(native_metal_pipelined_signal_gate, true, "Performance",
+                    "Allow 1-frame producer/consumer pipelining at the GPU signal gate while keeping queries synchronous");
 REXCVAR_DECLARE(bool, hidden_window);
 
 class CosmicDestructApp : public rex::ReXApp {
@@ -344,7 +346,8 @@ class CosmicDestructApp : public rex::ReXApp {
                  "native_metal_defer_tiled_ram_scatter",
                  "native_metal_swizzle_rb_resolves",
                  "native_metal_blit_depth_resolves",
-                 "native_metal_trust_dxt_write_watch"}) {
+                 "native_metal_trust_dxt_write_watch",
+                 "native_metal_pipelined_signal_gate"}) {
           rex::cvar::SetFlagByName(name, "false");
         }
         if (!safe_only) {
@@ -361,12 +364,17 @@ class CosmicDestructApp : public rex::ReXApp {
       std::string error;
       window()->SetPresenter(nullptr);
       const double requested_scale=rex::cvar::Query<double>("native_x_renderer_resolution_scale");
-      uint32_t metal_scale = requested_scale >= 1.5 ? 2u : 1u;
-      if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 2.0) {
+      const bool use_metalfx = (rex::cvar::GetFlagByName("native_metal_metalfx") == "true") ||
+                               (requested_scale == 1.5);
+      if (use_metalfx) {
+        rex::cvar::SetFlagByName("native_metal_metalfx", "true");
+      }
+      uint32_t metal_scale = (requested_scale >= 1.5 && !use_metalfx) ? 2u : 1u;
+      if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 1.5 && requested_scale != 2.0) {
         REXLOG_WARN("[METAL_GUEST] render scale {} is not directly supported on Native Metal; clamping to {}x",
                     requested_scale, metal_scale);
       }
-      if (metal_scale == 2) {
+      if (metal_scale == 2 || (use_metalfx && requested_scale >= 1.5)) {
         metal_expected_width_ = 2560;
         metal_expected_height_ = 1440;
         const uint32_t cur_w = window()->GetActualPhysicalWidth();

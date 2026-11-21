@@ -473,8 +473,8 @@ function render() {
           ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
         </div>
         <div class="row">
-          <div><div class="row-title">Internal Resolution</div><div class="row-sub">${isMetal ? 'Native 1× (720p) or 2× (1440p) render scale' : 'Internal Vulkan render scale'}</div></div>
-          ${seg('res', st.res, isMetal ? ['720p', '1440p'] : ['720p', '1080p', '1440p', 'auto'], lk.res)}
+          <div><div class="row-title">Internal Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1080p (MetalFX → 1440p), or 1440p (2×)' : 'Internal Vulkan render scale'}</div></div>
+          ${seg('res', st.res, isMetal ? ['720p', '1080p', '1440p'] : ['720p', '1080p', '1440p', 'auto'], lk.res)}
         </div>
         <div class="row">
           <div><div class="row-title">Frame Rate Target</div><div class="row-sub">Guest presentation refresh cadence</div></div>
@@ -575,8 +575,6 @@ struct WebViewWindow::Impl {
       auto& d = model->Draft();
       if ([field isEqualToString:@"backend"] && [val isKindOfClass:[NSString class]]) {
         d.graphics_backend = [(NSString*)val isEqualToString:@"Metal"] ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
-        if (d.graphics_backend == GraphicsBackend::Metal && d.render_resolution == RenderResolution::Native1080)
-          d.render_resolution = RenderResolution::Native1440;
       } else if ([field isEqualToString:@"res"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"720p"]) d.render_resolution = RenderResolution::Native720;

@@ -75,7 +75,7 @@ if(APPLE)
     target_compile_definitions(cosmic_native_metal PRIVATE PLATFORM_MACOS=1)
     target_link_libraries(cosmic_native_metal PRIVATE cosmic_metal_shader native_x_renderer native_x_renderer_sdk
         Diligent-Common Diligent-GraphicsEngineInterface Diligent-PlatformInterface
-        "-framework Metal" "-framework AppKit" "-framework QuartzCore")
+        "-framework Metal" "-framework MetalFX" "-framework AppKit" "-framework QuartzCore")
     set_target_properties(cosmic_native_metal PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
     target_link_libraries(cosmic_destruct PRIVATE cosmic_native_metal)
     add_executable(native_metal_draw_test EXCLUDE_FROM_ALL tools/native-metal-draw-test.mm)

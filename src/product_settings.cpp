@@ -376,6 +376,8 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "native_x_renderer_backend", "metal");
     add(Field::GraphicsBackend, "native_metal_guest", "true");
     add(Field::GraphicsBackend, "native_metal_perf_profile", "full");
+    add(Field::RenderResolution, "native_metal_metalfx",
+        v.render_resolution == RenderResolution::Native1080 ? "true" : "false");
     add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
   } else {
