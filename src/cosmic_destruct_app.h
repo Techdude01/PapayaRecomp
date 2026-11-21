@@ -86,6 +86,8 @@ REXCVAR_DEFINE_BOOL(native_metal_direct_single_color_resolve, true, "Performance
 REXCVAR_DEFINE_BOOL(native_metal_dedup_residency, true, "Performance",
                    "Deduplicate useResource declarations within encoder lifetime")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(native_metal_perf_profile, "full", "Performance",
+                      "Native Metal optimization preset block: full (all accepted wins), safe (core fast path only), or off (reference)");
 REXCVAR_DECLARE(bool, hidden_window);
 
 class CosmicDestructApp : public rex::ReXApp {
@@ -330,6 +332,32 @@ class CosmicDestructApp : public rex::ReXApp {
   void OnPostSetup() override {
     metal_guest_selected_ = REXCVAR_GET(native_metal_guest) && (REXCVAR_GET(native_x_renderer_backend) == "metal");
     if (metal_guest_selected_) {
+      const std::string perf_profile = REXCVAR_GET(native_metal_perf_profile);
+      if (perf_profile == "off" || perf_profile == "safe") {
+        const bool safe_only = (perf_profile == "safe");
+        for (const char* name : {
+                 "native_metal_compact_resolves",
+                 "native_metal_discard_before_full_clear",
+                 "native_metal_native_small_targets",
+                 "native_metal_private_guest_textures",
+                 "native_metal_compressed_resolves",
+                 "native_metal_defer_tiled_ram_scatter",
+                 "native_metal_swizzle_rb_resolves",
+                 "native_metal_blit_depth_resolves",
+                 "native_metal_trust_dxt_write_watch"}) {
+          rex::cvar::SetFlagByName(name, "false");
+        }
+        if (!safe_only) {
+          for (const char* name : {
+                   "native_metal_fast_path",
+                   "native_metal_defer_color_resolve",
+                   "native_metal_direct_single_color_resolve",
+                   "native_metal_defer_full_clears",
+                   "native_metal_dedup_residency"}) {
+            rex::cvar::SetFlagByName(name, "false");
+          }
+        }
+      }
       std::string error;
       window()->SetPresenter(nullptr);
       const double requested_scale=rex::cvar::Query<double>("native_x_renderer_resolution_scale");

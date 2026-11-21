@@ -120,19 +120,25 @@ native_x_renderer_early_z_with_alpha = false
 show_fps = false
 
 [profiles.record-amazon]
-description = "Visible play with input recording in The Amazon; saves to out/run-inputs/amazon/input.trace on quit."
+description = "Visible Native Metal 1440p play with input recording in The Amazon; saves to out/run-inputs/amazon/input.trace on quit."
 kind = "interactive"
 visible = true
 replay = false
 record = true
 fullscreen = true
+scale = 2
 refresh = 180
 frames = 0
 timeout_seconds = 0
 trace = "out/run-inputs/amazon/input.trace"
 [profiles.record-amazon.cvars]
-native_x_renderer_async_submission = true
+native_x_renderer_backend = "metal"
+native_metal_guest = true
+native_metal_lifecycle_probe = false
+native_metal_fast_path = true
+native_x_renderer_async_submission = false
 native_x_renderer_specialize_texture_constants = false
+show_fps = false
 
 [profiles.play-30]
 description = "Visible 720p play for progression diagnosis with 30 Hz guest video mode."

@@ -375,20 +375,7 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "native_x_renderer", "true");
     add(Field::GraphicsBackend, "native_x_renderer_backend", "metal");
     add(Field::GraphicsBackend, "native_metal_guest", "true");
-    add(Field::GraphicsBackend, "native_metal_fast_path", "true");
-    add(Field::GraphicsBackend, "native_metal_defer_color_resolve", "true");
-    add(Field::GraphicsBackend, "native_metal_direct_single_color_resolve", "true");
-    add(Field::GraphicsBackend, "native_metal_defer_full_clears", "true");
-    add(Field::GraphicsBackend, "native_metal_dedup_residency", "true");
-    add(Field::GraphicsBackend, "native_metal_compact_resolves", "true");
-    add(Field::GraphicsBackend, "native_metal_discard_before_full_clear", "true");
-    add(Field::GraphicsBackend, "native_metal_native_small_targets", "true");
-    add(Field::GraphicsBackend, "native_metal_private_guest_textures", "true");
-    add(Field::GraphicsBackend, "native_metal_compressed_resolves", "true");
-    add(Field::GraphicsBackend, "native_metal_defer_tiled_ram_scatter", "true");
-    add(Field::GraphicsBackend, "native_metal_swizzle_rb_resolves", "true");
-    add(Field::GraphicsBackend, "native_metal_blit_depth_resolves", "true");
-    add(Field::GraphicsBackend, "native_metal_trust_dxt_write_watch", "true");
+    add(Field::GraphicsBackend, "native_metal_perf_profile", "full");
     add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
   } else {
