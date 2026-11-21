@@ -11,10 +11,12 @@ namespace cosmic::settings {
 
 enum class RenderResolution { Native720, Native1080, Native1440, Automatic };
 enum class Antialiasing { Off, Fxaa, Smaa };
-enum class FrameRateMode { Fps30, Fps60, Fps120, Uncapped240 };
+enum class FrameRateMode { Fps30, Fps60, Fps120, Fps180, Uncapped240 };
 enum class GraphicsBackend { Diligent, Metal };
+enum class MetalMsaa { Auto = 0, Msaa1x = 1, Msaa2x = 2 };
 enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
-                   FrameRateMode, Vsync, MetalHud, GameDataRoot, GraphicsBackend };
+                   FrameRateMode, Vsync, MetalHud, GameDataRoot, GraphicsBackend,
+                   MetalMsaa, AudioMute };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -23,19 +25,21 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 9>& Definitions();
+const std::array<Definition, 11>& Definitions();
 
 // These value initializers are not applied to the app. Construction requires the
 // caller's baseline; integration must preserve the existing configured defaults.
 struct Values {
-  RenderResolution render_resolution = RenderResolution::Native720;
+  RenderResolution render_resolution = RenderResolution::Native1440;
   int output_width = 1280, output_height = 720;
   bool fullscreen = true;
   Antialiasing antialiasing = Antialiasing::Fxaa;
-  FrameRateMode frame_rate_mode = FrameRateMode::Fps60;
-  bool vsync = true, metal_hud = false;
+  FrameRateMode frame_rate_mode = FrameRateMode::Fps180;
+  bool vsync = false, metal_hud = false;
   std::filesystem::path game_data_root;
-  GraphicsBackend graphics_backend = GraphicsBackend::Diligent;
+  GraphicsBackend graphics_backend = GraphicsBackend::Metal;
+  MetalMsaa metal_msaa = MetalMsaa::Auto;
+  bool audio_mute = false;
   bool operator==(const Values&) const = default;
 };
 

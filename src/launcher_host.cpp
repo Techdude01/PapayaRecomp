@@ -65,7 +65,6 @@ Host::Host() = default;
 Host::~Host() = default;
 
 bool Host::Configure(const std::filesystem::path& executable, std::string& error) {
-  setenv("COSMICR_HUD_CONTROL", "launcher", 1);
   try {
     Values baseline;
     auto scale = BaselineValue("native_x_renderer_resolution_scale");
@@ -80,14 +79,18 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     baseline.fullscreen = Boolean("fullscreen", true);
     const auto aa_val = BaselineValue("native_x_renderer_antialiasing");
     baseline.antialiasing = aa_val == "off" ? Antialiasing::Off : aa_val == "smaa" ? Antialiasing::Smaa : Antialiasing::Fxaa;
-    const int rate = Integer("video_mode_refresh_rate", 60);
-    baseline.frame_rate_mode = rate == 30 ? FrameRateMode::Fps30 : rate == 120 ? FrameRateMode::Fps120 : rate == 240 ? FrameRateMode::Uncapped240 : FrameRateMode::Fps60;
+    const int rate = Integer("video_mode_refresh_rate", 180);
+    baseline.frame_rate_mode = rate == 30 ? FrameRateMode::Fps30 : rate == 60 ? FrameRateMode::Fps60 : rate == 120 ? FrameRateMode::Fps120 : rate == 240 ? FrameRateMode::Uncapped240 : FrameRateMode::Fps180;
     baseline.vsync = BaselineValue("native_x_renderer_present_mode") == "vsync";
     const auto backend_val = BaselineValue("native_x_renderer_backend");
-    baseline.graphics_backend = (backend_val == "metal" || Boolean("native_metal_guest", false)) ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
+    baseline.graphics_backend = (backend_val == "vulkan" || backend_val == "diligent") ? GraphicsBackend::Diligent : GraphicsBackend::Metal;
+    const int msaa_val = Integer("native_metal_msaa", 0);
+    baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x : msaa_val == 2 ? MetalMsaa::Msaa2x : MetalMsaa::Auto;
+    baseline.audio_mute = Boolean("audio_mute", false);
     baseline.game_data_root = BaselineValue("game_data_root");
     if (!baseline.game_data_root.empty()) baseline.game_data_root = std::filesystem::absolute(baseline.game_data_root);
     auto locks = ExplicitLaunchLocks();
+    setenv("COSMICR_HUD_CONTROL", "launcher", 1);
     settings_ = std::make_shared<Store>(ConfigPath(executable), baseline, Session{{}, locks});
     const auto loaded = settings_->Load();
     std::map<Field, std::string> descriptions;
@@ -95,7 +98,8 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::RenderResolution,"native_x_renderer_resolution_scale"}, {Field::OutputSize,"window_width"},
       {Field::Fullscreen,"fullscreen"}, {Field::Antialiasing,"native_x_renderer_antialiasing"},
       {Field::FrameRateMode,"video_mode_refresh_rate"}, {Field::Vsync,"native_x_renderer_present_mode"},
-      {Field::GameDataRoot,"game_data_root"}, {Field::GraphicsBackend,"native_x_renderer_backend"}};
+      {Field::GameDataRoot,"game_data_root"}, {Field::GraphicsBackend,"native_x_renderer_backend"},
+      {Field::MetalMsaa,"native_metal_msaa"}, {Field::AudioMute,"audio_mute"}};
     for (const auto& [field,key] : keys) descriptions[field] = rex::cvar::GetFlagByName(key);
     descriptions[Field::OutputSize] = rex::cvar::GetFlagByName("window_width") + " x " + rex::cvar::GetFlagByName("window_height");
     if (const char* hud = std::getenv("MTL_HUD_ENABLED")) descriptions[Field::MetalHud] = hud;
@@ -125,13 +129,13 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
   } catch (const std::exception& e) { error = e.what(); return false; }
 }
 void Host::CreateDialog(rex::ui::ImGuiDrawer* drawer, std::function<void()> quit) {
-  if (drawer && model_) dialog_ = std::make_unique<Dialog>(drawer, model_, std::move(quit), *this);
+  quit_ = std::move(quit);
+  if (drawer && model_) dialog_ = std::make_unique<Dialog>(drawer, model_, quit_, *this);
 }
 void Host::ConfigureFonts(ImFontAtlas* atlas) { fonts_ = LoadFonts(atlas); }
 void Host::ApplyMetalHud() {
   if (!window_ || !model_) return;
   const bool enabled = model_->Draft().metal_hud;
-  setenv("MTL_HUD_ENABLED", enabled ? "1" : "0", 1);
   if (applied_hud_ == enabled) return;
   if (SetMetalHudVisible(window_->GetNativeWindowHandle(), enabled)) {
     applied_hud_ = enabled;
@@ -150,7 +154,13 @@ std::optional<rex::PathConfig> Host::Finalize(const rex::PathConfig& defaults,
   // Adopt an auto-discovered root only when neither saved intent nor an explicit
   // override selected one. Saves/user-data paths remain the SDK's resolved paths.
   if (model_->GameRoot().empty() && !defaults.game_data_root.empty()) model_->SelectGameFolder(defaults.game_data_root);
-  REXLOG_INFO("[cosmic_launcher] Settings menu ready; waiting for Play.");
+  // Present the native macOS dark-titlebar WKWebView launcher and tear down
+  // the ImGui fallback dialog while waiting for Play.
+  dialog_.reset();
+  webview_ = std::make_unique<WebViewWindow>(window_->GetNativeWindowHandle(), model_, quit_);
+  webview_->Show();
+  if (!model_->GameRoot().empty()) model_->Verify();
+  REXLOG_INFO("[cosmic_launcher] Native WKWebView launcher ready; waiting for Play.");
   return std::nullopt;
 }
 bool Host::Prepare(const LaunchPlan& plan, const std::filesystem::path& root, std::string& error) {
@@ -188,6 +198,10 @@ bool Host::Prepare(const LaunchPlan& plan, const std::filesystem::path& root, st
     auto model = weak.lock();
     if (!model || !model->CanResume()) return;
     dialog_.reset(); // After the UI frame, before NativeX replaces presentation.
+    if (webview_) {
+      webview_->CloseAndRestoreHost();
+      webview_.reset();
+    }
     resume_(paths);
     // NativeX may replace the SDK's CAMetalLayer during resume.
     applied_hud_.reset();

@@ -17,7 +17,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 9> kDefinitions{{
+constexpr std::array<Definition, 11> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -27,6 +27,8 @@ constexpr std::array<Definition, 9> kDefinitions{{
     {Field::MetalHud, "metal_hud", "Performance display", ApplyPolicy::RestartApplication},
     {Field::GameDataRoot, "game_data_root", "Game files", ApplyPolicy::RestartApplication},
     {Field::GraphicsBackend, "graphics_backend", "Graphics backend", ApplyPolicy::RestartGame},
+    {Field::MetalMsaa, "metal_msaa", "Native Metal MSAA", ApplyPolicy::RestartGame},
+    {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
 }};
 
 bool Equal(Field field, const Values& a, const Values& b) {
@@ -40,6 +42,8 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::MetalHud: return a.metal_hud == b.metal_hud;
     case Field::GameDataRoot: return a.game_data_root == b.game_data_root;
     case Field::GraphicsBackend: return a.graphics_backend == b.graphics_backend;
+    case Field::MetalMsaa: return a.metal_msaa == b.metal_msaa;
+    case Field::AudioMute: return a.audio_mute == b.audio_mute;
   }
   return false;
 }
@@ -53,6 +57,7 @@ int Rate(FrameRateMode mode) {
     case FrameRateMode::Fps30: return 30;
     case FrameRateMode::Fps60: return 60;
     case FrameRateMode::Fps120: return 120;
+    case FrameRateMode::Fps180: return 180;
     case FrameRateMode::Uncapped240: return 240;
   }
   throw std::invalid_argument("unsupported frame-rate mode");
@@ -156,7 +161,9 @@ std::string Serialize(const Values& v) {
                    {"antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off"},
                    {"frame_rate_mode", Rate(v.frame_rate_mode)}, {"vsync", v.vsync},
                    {"metal_hud", v.metal_hud},
-                   {"graphics_backend", BackendName(v.graphics_backend)}};
+                   {"graphics_backend", BackendName(v.graphics_backend)},
+                   {"metal_msaa", int(v.metal_msaa)},
+                   {"audio_mute", v.audio_mute}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
                    {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
   std::ostringstream text;
@@ -213,8 +220,9 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   if (rate == 30) candidate.frame_rate_mode = FrameRateMode::Fps30;
   else if (rate == 60) candidate.frame_rate_mode = FrameRateMode::Fps60;
   else if (rate == 120) candidate.frame_rate_mode = FrameRateMode::Fps120;
+  else if (rate == 180) candidate.frame_rate_mode = FrameRateMode::Fps180;
   else if (rate == 240) candidate.frame_rate_mode = FrameRateMode::Uncapped240;
-  else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 30, 60, 120 or 240"});
+  else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 30, 60, 120, 180 or 240"});
   get(video, "vsync", candidate.vsync, Field::Vsync);
   get(video, "metal_hud", candidate.metal_hud, Field::MetalHud);
   std::string backend_str = BackendName(candidate.graphics_backend);
@@ -222,6 +230,13 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   if (backend_str == "metal") candidate.graphics_backend = GraphicsBackend::Metal;
   else if (backend_str == "diligent" || backend_str == "vulkan") candidate.graphics_backend = GraphicsBackend::Diligent;
   else result.errors.push_back({Field::GraphicsBackend, "graphics_backend must be diligent or metal"});
+  int msaa_val = int(candidate.metal_msaa);
+  get(video, "metal_msaa", msaa_val, Field::MetalMsaa);
+  if (msaa_val == 0) candidate.metal_msaa = MetalMsaa::Auto;
+  else if (msaa_val == 1) candidate.metal_msaa = MetalMsaa::Msaa1x;
+  else if (msaa_val == 2) candidate.metal_msaa = MetalMsaa::Msaa2x;
+  else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1 or 2"});
+  get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
   std::string path = candidate.game_data_root.string();
   get(game, "game_data_root", path, Field::GameDataRoot);
   candidate.game_data_root = path;
@@ -232,7 +247,8 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
       result.warnings.push_back("Ignoring unknown section/key: " + std::string(key.str()));
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
-      "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend"};
+      "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
+      "metal_msaa", "audio_mute"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -243,7 +259,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 9>& Definitions() { return kDefinitions; }
+const std::array<Definition, 11>& Definitions() { return kDefinitions; }
 
 Result Validate(const Values& v) {
   Result r;
@@ -255,9 +271,12 @@ Result Validate(const Values& v) {
   if (v.antialiasing != Antialiasing::Off && v.antialiasing != Antialiasing::Fxaa && v.antialiasing != Antialiasing::Smaa)
     invalid(Field::Antialiasing, "unsupported antialiasing mode");
   if (v.frame_rate_mode != FrameRateMode::Fps30 && v.frame_rate_mode != FrameRateMode::Fps60 &&
-      v.frame_rate_mode != FrameRateMode::Fps120 && v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
+      v.frame_rate_mode != FrameRateMode::Fps120 && v.frame_rate_mode != FrameRateMode::Fps180 &&
+      v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
   if (v.graphics_backend != GraphicsBackend::Diligent && v.graphics_backend != GraphicsBackend::Metal)
     invalid(Field::GraphicsBackend, "unsupported graphics backend");
+  if (v.metal_msaa != MetalMsaa::Auto && v.metal_msaa != MetalMsaa::Msaa1x && v.metal_msaa != MetalMsaa::Msaa2x)
+    invalid(Field::MetalMsaa, "unsupported Native Metal MSAA mode");
   if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
       v.game_data_root.string().find('\0') != std::string::npos)
     invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
@@ -361,12 +380,21 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "native_metal_direct_single_color_resolve", "true");
     add(Field::GraphicsBackend, "native_metal_defer_full_clears", "true");
     add(Field::GraphicsBackend, "native_metal_dedup_residency", "true");
+    add(Field::GraphicsBackend, "native_metal_compact_resolves", "true");
+    add(Field::GraphicsBackend, "native_metal_discard_before_full_clear", "true");
+    add(Field::GraphicsBackend, "native_metal_native_small_targets", "true");
+    add(Field::GraphicsBackend, "native_metal_private_guest_textures", "true");
+    add(Field::GraphicsBackend, "native_metal_compressed_resolves", "true");
+    add(Field::GraphicsBackend, "native_metal_defer_tiled_ram_scatter", "true");
+    add(Field::GraphicsBackend, "native_metal_swizzle_rb_resolves", "true");
     add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
+    add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
   } else {
     add(Field::GraphicsBackend, "native_x_renderer", "true");
     add(Field::GraphicsBackend, "native_x_renderer_backend", "vulkan");
     add(Field::GraphicsBackend, "native_metal_guest", "false");
   }
+  add(Field::AudioMute, "audio_mute", v.audio_mute ? "true" : "false");
   if (!v.game_data_root.empty()) add(Field::GameDataRoot, "game_data_root", v.game_data_root.string());
   if (!Locked(session_, Field::MetalHud)) plan.metal_hud = v.metal_hud;
   return plan;

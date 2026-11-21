@@ -146,7 +146,6 @@ class CosmicDestructApp : public rex::ReXApp {
       return true;
     }
     if (REXCVAR_GET(cosmic_launcher)) {
-      setenv("COSMICR_HUD_CONTROL", "launcher", 1);
       launcher_ = std::make_unique<cosmic::launcher::Host>();
       std::string error;
       if (!launcher_->Configure(rex::filesystem::GetExecutableFolder(), error)) {
@@ -172,6 +171,11 @@ class CosmicDestructApp : public rex::ReXApp {
                   cosmic::settings::ApplySavedLaunchFlag("native_metal_direct_single_color_resolve", "true");
                   cosmic::settings::ApplySavedLaunchFlag("native_metal_defer_full_clears", "true");
                   cosmic::settings::ApplySavedLaunchFlag("native_metal_dedup_residency", "true");
+                  cosmic::settings::ApplySavedLaunchFlag("native_metal_compact_resolves", "true");
+                  cosmic::settings::ApplySavedLaunchFlag("native_metal_discard_before_full_clear", "true");
+                  cosmic::settings::ApplySavedLaunchFlag("native_metal_native_small_targets", "true");
+                  cosmic::settings::ApplySavedLaunchFlag("native_metal_private_guest_textures", "true");
+                  cosmic::settings::ApplySavedLaunchFlag("native_metal_compressed_resolves", "true");
                   cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_specialize_texture_constants", "false");
                 } else if (line.find("diligent") != std::string::npos || line.find("vulkan") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("native_x_renderer", "true");
@@ -187,6 +191,8 @@ class CosmicDestructApp : public rex::ReXApp {
               } else if (line.find("frame_rate_mode") != std::string::npos) {
                 if (line.find("240") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "240.0");
+                } else if (line.find("180") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "180.0");
                 } else if (line.find("120") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "120.0");
                 } else if (line.find("60") != std::string::npos) {
@@ -194,6 +200,13 @@ class CosmicDestructApp : public rex::ReXApp {
                 } else if (line.find("30") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("video_mode_refresh_rate", "30.0");
                 }
+              } else if (line.find("metal_msaa") != std::string::npos) {
+                if (line.find("2") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "2");
+                else if (line.find("1") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "1");
+                else cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "0");
+              } else if (line.find("audio_mute") != std::string::npos) {
+                if (line.find("true") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("audio_mute", "true");
+                else if (line.find("false") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("audio_mute", "false");
               } else if (line.find("render_resolution") != std::string::npos) {
                 if (line.find("1440p") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "2");
@@ -320,7 +333,11 @@ class CosmicDestructApp : public rex::ReXApp {
       std::string error;
       window()->SetPresenter(nullptr);
       const double requested_scale=rex::cvar::Query<double>("native_x_renderer_resolution_scale");
-      const uint32_t metal_scale=requested_scale==2.0?2u:1u;
+      uint32_t metal_scale = requested_scale >= 1.5 ? 2u : 1u;
+      if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 2.0) {
+        REXLOG_WARN("[METAL_GUEST] render scale {} is not directly supported on Native Metal; clamping to {}x",
+                    requested_scale, metal_scale);
+      }
       if (metal_scale == 2) {
         metal_expected_width_ = 2560;
         metal_expected_height_ = 1440;
@@ -352,9 +369,8 @@ class CosmicDestructApp : public rex::ReXApp {
       }
       metal_guest_.SetRetainAllEvidence(REXCVAR_GET(native_metal_guest_retain_all));
       metal_guest_.SetFastPath(REXCVAR_GET(native_metal_fast_path));
-      if((requested_scale!=0.0&&requested_scale!=1.0&&requested_scale!=2.0)||
-         !metal_guest_.SetRenderScale(metal_scale,error)){
-        REXLOG_ERROR("[METAL_GUEST] unsupported fixed render scale {}: {}",requested_scale,error);
+      if(!metal_guest_.SetRenderScale(metal_scale,error)){
+        REXLOG_ERROR("[METAL_GUEST] unsupported fixed render scale {}: {}",metal_scale,error);
         std::abort();
       }
       metal_guest_.SetDeferColorResolve(REXCVAR_GET(native_metal_defer_color_resolve));

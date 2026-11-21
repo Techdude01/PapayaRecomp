@@ -1,6 +1,7 @@
 #pragma once
 #include "launcher_model.h"
 #include "launcher_view.h"
+#include "launcher_webview.h"
 #include <rex/rex_app.h>
 
 namespace cosmic::launcher {
@@ -22,6 +23,8 @@ class Host {
   std::shared_ptr<settings::Store> settings_;
   std::shared_ptr<Model> model_;
   std::unique_ptr<Dialog> dialog_;
+  std::unique_ptr<WebViewWindow> webview_;
+  std::function<void()> quit_;
   rex::PathConfig paths_;
   std::function<void(rex::PathConfig)> resume_;
   std::function<void(std::function<void()>)> defer_;

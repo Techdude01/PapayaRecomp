@@ -318,7 +318,7 @@ kernel void multi_direct_vec4(texture2d_ms<half,access::read> source [[texture(0
  }
 }
 
-bool HardwareResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,std::string& e,bool defer){
+bool HardwareResolveColorPrivate(void* /*dp*/,void* qp,void* sp,void* tp,std::string& e,bool defer){
  @autoreleasepool {
  timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
  auto q=(__bridge id<MTLCommandQueue>)qp;

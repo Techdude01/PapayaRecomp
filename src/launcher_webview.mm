@@ -1,0 +1,798 @@
+#include "launcher_webview.h"
+#import <AppKit/AppKit.h>
+#import <WebKit/WebKit.h>
+#include <nlohmann/json.hpp>
+
+namespace cosmic::launcher {
+using namespace settings;
+
+namespace {
+
+std::string ResolutionToStr(RenderResolution r) {
+  switch (r) {
+    case RenderResolution::Native720: return "720p";
+    case RenderResolution::Native1080: return "1080p";
+    case RenderResolution::Native1440: return "1440p";
+    case RenderResolution::Automatic: return "auto";
+  }
+  return "1440p";
+}
+
+int RateToInt(FrameRateMode m) {
+  switch (m) {
+    case FrameRateMode::Fps30: return 30;
+    case FrameRateMode::Fps60: return 60;
+    case FrameRateMode::Fps120: return 120;
+    case FrameRateMode::Fps180: return 180;
+    case FrameRateMode::Uncapped240: return 240;
+  }
+  return 180;
+}
+
+std::string MsaaToStr(MetalMsaa m) {
+  switch (m) {
+    case MetalMsaa::Auto: return "Auto";
+    case MetalMsaa::Msaa1x: return "1x";
+    case MetalMsaa::Msaa2x: return "2x";
+  }
+  return "Auto";
+}
+
+std::string AaToStr(Antialiasing a) {
+  switch (a) {
+    case Antialiasing::Off: return "Off";
+    case Antialiasing::Fxaa: return "FXAA";
+    case Antialiasing::Smaa: return "SMAA";
+  }
+  return "FXAA";
+}
+
+std::string BuildStateJson(Model& model) {
+  const auto& d = model.Draft();
+  nlohmann::json j = {
+      {"backend", d.graphics_backend == GraphicsBackend::Metal ? "Metal" : "Vulkan"},
+      {"res", ResolutionToStr(d.render_resolution)},
+      {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
+      {"msaa", MsaaToStr(d.metal_msaa)},
+      {"aa", AaToStr(d.antialiasing)},
+      {"fullscreen", d.fullscreen},
+      {"vsync", d.vsync},
+      {"hud", d.metal_hud},
+      {"mute", d.audio_mute},
+      {"gameRoot", model.GameRoot().string()},
+      {"verified", model.Verified()},
+      {"busy", model.Busy()},
+      {"canPlay", model.CanPlay()},
+      {"unsaved", model.UnsavedChanges()},
+      {"message", model.Message()},
+      {"error", model.Error()},
+      {"locked", {
+          {"backend", model.Locked(Field::GraphicsBackend)},
+          {"res", model.Locked(Field::RenderResolution)},
+          {"fps", model.Locked(Field::FrameRateMode)},
+          {"msaa", model.Locked(Field::MetalMsaa)},
+          {"aa", model.Locked(Field::Antialiasing)},
+          {"fullscreen", model.Locked(Field::Fullscreen)},
+          {"vsync", model.Locked(Field::Vsync)},
+          {"hud", model.Locked(Field::MetalHud)},
+          {"mute", model.Locked(Field::AudioMute)},
+          {"gameRoot", model.Locked(Field::GameDataRoot)},
+      }},
+  };
+  return j.dump();
+}
+
+static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    --win-bg: #111312;
+    --sidebar-bg: #0c0e0d;
+    --card-bg: #161917;
+    --card-border: rgba(255, 255, 255, 0.08);
+    --divider: rgba(255, 255, 255, 0.07);
+    --text: #eef2ef;
+    --muted: #8b948d;
+    --accent: #2ee636;
+    --accent-dim: rgba(46, 230, 54, 0.45);
+    --accent-soft: rgba(46, 230, 54, 0.10);
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --radius: 10px;
+    --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    --font-head: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    font-family: var(--font-ui);
+    background: var(--win-bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; background: none; border: none; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .app { display: flex; width: 100%; height: 100%; }
+
+  /* Full-height macOS Sidebar */
+  .sidebar {
+    width: 224px; flex-shrink: 0; position: relative;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--divider);
+    padding: 46px 14px 16px;
+    display: flex; flex-direction: column;
+  }
+  .sidebar-drag {
+    position: absolute; top: 0; left: 0; right: 0; height: 40px;
+    -webkit-app-region: drag;
+  }
+  .brand-box {
+    display: flex; align-items: center; gap: 11px;
+    padding: 4px 6px 18px;
+    border-bottom: 1px solid var(--divider);
+    margin-bottom: 14px;
+  }
+  .omni-badge { width: 38px; height: 38px; flex-shrink: 0; }
+  .brand-name {
+    font-family: var(--font-head);
+    font-size: 17px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--text); line-height: 1.1;
+  }
+  .brand-sub {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.10em; text-transform: uppercase;
+    color: var(--accent); margin-top: 3px;
+  }
+
+  .nav-list { display: flex; flex-direction: column; gap: 4px; }
+  .nav-btn {
+    position: relative; width: 100%; text-align: left;
+    padding: 9px 11px 9px 14px;
+    border-radius: var(--radius);
+    font-size: 12px; font-weight: 600; letter-spacing: 0.03em;
+    color: var(--muted); cursor: pointer;
+    border: 1px solid transparent;
+    display: flex; align-items: center; justify-content: space-between;
+    transition: background 0.14s, color 0.14s;
+  }
+  .nav-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .nav-btn.active {
+    background: var(--accent-soft);
+    border-color: rgba(46,230,54,0.22);
+    color: var(--accent);
+  }
+  .nav-btn.active::before {
+    content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px;
+    background: var(--accent); border-radius: 0 2px 2px 0;
+  }
+
+  .status-card {
+    margin-top: auto;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: 12px;
+  }
+  .status-head {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  .status-led { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .led-ok { background: var(--accent); }
+  .led-warn { background: var(--warn); }
+  .led-err { background: var(--err); }
+  .status-meta { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+
+  /* Right Main Pane */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .main-topbar {
+    height: 38px; flex-shrink: 0;
+    border-bottom: 1px solid var(--divider);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 24px;
+    -webkit-app-region: drag;
+  }
+  .tb-title {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .content { padding: 18px 24px 20px; flex: 1; overflow-y: auto; }
+  .pane-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+  .pane-title {
+    font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  /* Presets */
+  .presets { display: flex; gap: 10px; margin-bottom: 18px; }
+  .preset {
+    flex: 1; text-align: left;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: 11px 13px;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .preset:hover { border-color: rgba(255,255,255,0.18); }
+  .preset.active {
+    background: linear-gradient(180deg, var(--accent-soft), var(--card-bg));
+    border-color: var(--accent);
+  }
+  .preset-name {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600; letter-spacing: 0.02em;
+    color: var(--text); font-variant-numeric: tabular-nums;
+  }
+  .preset.active .preset-name { color: var(--accent); }
+  .preset-desc { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
+
+  /* Cards */
+  .card {
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: 10px 16px;
+    margin-bottom: 14px;
+  }
+  .row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,0.05); gap: 16px;
+  }
+  .row:first-child { padding-top: 2px; }
+  .row:last-child { border-bottom: none; padding-bottom: 2px; }
+  .row-title { font-size: 13px; font-weight: 500; color: var(--text); }
+  .row-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .path-text {
+    font-size: 12px; color: var(--text); word-break: break-all;
+    background: #0d100e; border: 1px solid var(--card-border); border-radius: 7px;
+    padding: 8px 10px; margin-top: 8px; font-family: ui-monospace, Menlo, monospace;
+    user-select: text; -webkit-user-select: text; cursor: text;
+  }
+
+  /* Concentric Segmented Control (outer 8px = inner 5px + padding 3px) */
+  .seg {
+    display: inline-flex; background: #0c0e0d; padding: 3px;
+    border-radius: 8px; border: 1px solid var(--card-border); gap: 2px; flex-shrink: 0;
+  }
+  .seg-opt {
+    padding: 5px 11px; border-radius: 5px; font-size: 11px; font-weight: 600;
+    color: var(--muted); cursor: pointer; font-variant-numeric: tabular-nums;
+    transition: background 0.12s, color 0.12s;
+  }
+  .seg-opt:hover { color: var(--text); }
+  .seg-opt.active { background: var(--accent); color: #051406; }
+  .seg.disabled { opacity: 0.45; pointer-events: none; }
+
+  /* Switch */
+  .switch {
+    width: 38px; height: 22px; border-radius: 999px; background: #262b28;
+    border: 1px solid rgba(255,255,255,0.10); position: relative; cursor: pointer; flex-shrink: 0;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .switch.on { background: var(--accent); border-color: var(--accent); }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+    border-radius: 50%; background: #f2f5f3; transition: transform 0.15s;
+  }
+  .switch.on::after { transform: translateX(16px); background: #051406; }
+  .switch.disabled { opacity: 0.45; pointer-events: none; }
+
+  /* Footer */
+  .footer {
+    padding: 13px 24px; flex-shrink: 0;
+    background: var(--sidebar-bg);
+    border-top: 1px solid var(--divider);
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .footer-meta {
+    font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .footer-meta span { color: var(--text); font-weight: 600; }
+  .footer-meta.err { color: var(--err); user-select: text; -webkit-user-select: text; cursor: text; }
+  .footer-btns { display: flex; gap: 8px; flex-shrink: 0; }
+  .btn-sec {
+    background: transparent; border: 1px solid var(--card-border); color: var(--muted);
+    padding: 8px 13px; border-radius: 7px; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.04em; cursor: pointer; transition: color 0.12s, border-color 0.12s;
+  }
+  .btn-sec:hover:not(:disabled) { color: var(--text); border-color: rgba(255,255,255,0.22); }
+  .btn-sec:disabled { opacity: 0.38; cursor: default; }
+  .btn-play {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: var(--accent); color: #051406; border: none;
+    padding: 8px 20px; border-radius: 7px; font-family: var(--font-head);
+    font-size: 12px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 0, 0, 0.45);
+    transition: filter 0.12s;
+  }
+  .btn-play:hover:not(:disabled) { filter: brightness(1.07); }
+  .btn-play:disabled { opacity: 0.38; box-shadow: none; cursor: default; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="sidebar-drag"></div>
+    <div class="brand-box">
+      <svg class="omni-badge" viewBox="0 0 64 64" fill="none">
+        <circle cx="32" cy="32" r="29" fill="#111512" stroke="var(--accent)" stroke-width="2.4"/>
+        <circle cx="32" cy="32" r="23" fill="#0c0e0d" stroke="rgba(255,255,255,0.12)" stroke-width="1.2"/>
+        <polygon points="15,15 49,15 32,32" fill="var(--accent)"/>
+        <polygon points="15,49 49,49 32,32" fill="var(--accent)"/>
+        <polygon points="15,18 29,32 15,46" fill="#0c0e0d"/>
+        <polygon points="49,18 35,32 49,46" fill="#0c0e0d"/>
+      </svg>
+      <div>
+        <div class="brand-name">COSMICR</div>
+        <div class="brand-sub">ULTIMATE ALIEN</div>
+      </div>
+    </div>
+
+    <nav class="nav-list">
+      <button type="button" class="nav-btn active" id="nav-video" onclick="setTab('video')">
+        <span>Video &amp; Metal</span>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
+      <button type="button" class="nav-btn" id="nav-files" onclick="setTab('files')">
+        <span>Game Files</span>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
+    </nav>
+
+    <div class="status-card" id="statusCard"></div>
+  </aside>
+
+  <div class="main">
+    <div class="main-topbar">
+      <span class="tb-title" id="tbTitle">COSMICR · NATIVE METAL</span>
+    </div>
+    <div class="content" id="content"></div>
+    <div class="footer">
+      <div class="footer-meta" id="footerMeta"></div>
+      <div class="footer-btns">
+        <button type="button" class="btn-sec" id="btnReset" onclick="send({action:'reset'})">Reset</button>
+        <button type="button" class="btn-sec" id="btnSave" onclick="send({action:'save'})">Save</button>
+        <button type="button" class="btn-play" id="btnPlay" onclick="send({action:'play'})">
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1.8v8.4l7.5-4.2z"/></svg>
+          <span id="btnPlayLabel">Launch Game</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ICONS = {
+  bolt: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z"/></svg>',
+  diamond: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5L14 8l-6 6.5L2 8z"/></svg>',
+  moon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 9.8A5.5 5.5 0 016.2 2.5a5.5 5.5 0 107.3 7.3z"/></svg>',
+  check: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>'
+};
+
+let tab = 'video';
+let st = {
+  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', aa: 'FXAA',
+  fullscreen: true, vsync: false, hud: false, mute: false,
+  gameRoot: '', verified: false, busy: false, canPlay: false, unsaved: false,
+  message: 'Loading preferences...', error: '', locked: {}
+};
+
+function send(msg) {
+  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cosmic) {
+    window.webkit.messageHandlers.cosmic.postMessage(msg);
+  }
+}
+function setTab(t) {
+  tab = t;
+  document.getElementById('nav-video').classList.toggle('active', t === 'video');
+  document.getElementById('nav-files').classList.toggle('active', t === 'files');
+  render();
+}
+function setField(field, value) { send({ action: 'set', field, value }); }
+function seg(field, current, opts, locked) {
+  return `<div class="seg ${locked?'disabled':''}">${opts.map(o =>
+    `<button type="button" class="seg-opt ${current===o?'active':''}" onclick="setField('${field}','${o}')">${o}</button>`
+  ).join('')}</div>`;
+}
+function sw(field, on, locked) {
+  return `<button type="button" role="switch" aria-checked="${on}" class="switch ${on?'on':''} ${locked?'disabled':''}" onclick="setField('${field}',${!on})"></button>`;
+}
+function esc(s) { return String(s||'').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+function render() {
+  const isMetal = st.backend === 'Metal';
+  const lk = st.locked || {};
+  document.getElementById('tbTitle').textContent = `COSMICR · ${isMetal ? 'NATIVE METAL' : 'VULKAN'}`;
+
+  const ledClass = st.verified ? 'led-ok' : (st.gameRoot ? 'led-warn' : 'led-err');
+  const ledColor = st.verified ? 'var(--accent)' : (st.gameRoot ? 'var(--warn)' : 'var(--err)');
+  const ledTitle = st.busy ? 'Verifying...' : (st.verified ? 'XEX Verified' : (st.gameRoot ? 'Ready to Verify' : 'No Game Folder'));
+  const titleLine = st.verified ? 'Title ID: 445007F7<br/>' : 'Title ID: Unverified<br/>';
+  document.getElementById('statusCard').innerHTML = `
+    <div class="status-head" style="color:${ledColor}"><span class="status-led ${ledClass}"></span><span>${ledTitle}</span></div>
+    <div class="status-meta">
+      ${titleLine}
+      Apple Silicon · ${esc(st.backend)}<br/>
+      ${st.unsaved ? 'Unsaved changes' : 'Preferences synced'}
+    </div>`;
+
+  const c = document.getElementById('content');
+  const prevScroll = c.scrollTop;
+  if (tab === 'files') {
+    c.innerHTML = `
+      <div class="pane-header"><div class="pane-title">Xbox 360 Game Files</div></div>
+      <div class="card">
+        <div class="row" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <div>
+              <div class="row-title">Game Folder</div>
+              <div class="row-sub">Must contain default.xex and complete Xbox 360 asset folders</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn-sec" ${lk.gameRoot||st.busy?'disabled':''} onclick="send({action:'chooseFolder'})">Choose Folder…</button>
+              <button type="button" class="btn-sec" ${!st.gameRoot||st.busy?'disabled':''} onclick="send({action:'verify'})">Verify</button>
+            </div>
+          </div>
+          <div class="path-text">${st.gameRoot ? esc(st.gameRoot) : 'No folder selected'}</div>
+        </div>
+        <div class="row">
+          <div><div class="row-title">Verification Status</div><div class="row-sub">${esc(st.error || st.message)}</div></div>
+          <span style="display:inline-flex;align-items:center;gap:4px;color:${ledColor};font-size:11px;font-weight:600;letter-spacing:0.04em;">${st.verified ? ICONS.check + ' READY' : (st.gameRoot ? 'PENDING' : 'MISSING')}</span>
+        </div>
+      </div>`;
+  } else {
+    const p1 = isMetal && st.res==='1440p' && st.fps==='180' && st.msaa==='Auto';
+    const p2 = isMetal && st.res==='1440p' && st.fps==='120' && st.msaa==='2x';
+    const p3 = isMetal && st.res==='720p' && st.fps==='60';
+    c.innerHTML = `
+      <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
+      <div class="presets">
+        <button type="button" class="preset ${p1?'active':''}" onclick="send({action:'preset',name:'1440p180'})">
+          <div class="preset-name">${ICONS.bolt} 1440p · 180 Hz</div>
+          <div class="preset-desc">Native Metal · Auto MSAA</div>
+        </button>
+        <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1440p2x'})">
+          <div class="preset-name">${ICONS.diamond} 1440p · 2× MSAA</div>
+          <div class="preset-desc">Sharper edges · 120 Hz</div>
+        </button>
+        <button type="button" class="preset ${p3?'active':''}" onclick="send({action:'preset',name:'720p60'})">
+          <div class="preset-name">${ICONS.moon} 720p · Quiet</div>
+          <div class="preset-desc">Low power · 60 Hz</div>
+        </button>
+      </div>
+
+      <div class="pane-header"><div class="pane-title">Graphics &amp; Engine</div></div>
+      <div class="card">
+        <div class="row">
+          <div><div class="row-title">Graphics Backend</div><div class="row-sub">Native Apple Silicon Metal or Vulkan fallback</div></div>
+          ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">Internal Resolution</div><div class="row-sub">${isMetal ? 'Native 1× (720p) or 2× (1440p) render scale' : 'Internal Vulkan render scale'}</div></div>
+          ${seg('res', st.res, isMetal ? ['720p', '1440p'] : ['720p', '1080p', '1440p', 'auto'], lk.res)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">Frame Rate Target</div><div class="row-sub">Guest presentation refresh cadence</div></div>
+          ${seg('fps', st.fps, ['30', '60', '120', '180', '240'], lk.fps)}
+        </div>
+        ${isMetal ? `
+        <div class="row">
+          <div><div class="row-title">Native Metal MSAA</div><div class="row-sub">Auto selects 1× at 1440p and 2× at 720p</div></div>
+          ${seg('msaa', st.msaa, ['Auto', '1x', '2x'], lk.msaa)}
+        </div>` : `
+        <div class="row">
+          <div><div class="row-title">Antialiasing</div><div class="row-sub">Vulkan post-process antialiasing</div></div>
+          ${seg('aa', st.aa, ['Off', 'FXAA', 'SMAA'], lk.aa)}
+        </div>`}
+      </div>
+
+      <div class="pane-header"><div class="pane-title">Display &amp; Audio</div></div>
+      <div class="card" style="margin-bottom:0">
+        <div class="row">
+          <div><div class="row-title">Fullscreen</div><div class="row-sub">Launch directly into fullscreen</div></div>
+          ${sw('fullscreen', st.fullscreen, lk.fullscreen)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">VSync</div><div class="row-sub">Display sync pacing</div></div>
+          ${sw('vsync', st.vsync, lk.vsync)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">Metal Performance HUD</div><div class="row-sub">Apple native FPS &amp; GPU frame-time overlay</div></div>
+          ${sw('hud', st.hud, lk.hud)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">Mute Audio</div><div class="row-sub">Silences output while keeping guest audio clock active</div></div>
+          ${sw('mute', st.mute, lk.mute)}
+        </div>
+      </div>`;
+  }
+  c.scrollTop = prevScroll;
+
+  const fm = document.getElementById('footerMeta');
+  if (st.error) {
+    fm.className = 'footer-meta err';
+    fm.textContent = st.error;
+  } else {
+    fm.className = 'footer-meta';
+    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${esc(st.res)} · ${esc(st.fps)} Hz · ${isMetal ? 'MSAA '+esc(st.msaa) : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
+  }
+  document.getElementById('btnSave').disabled = st.busy || !!st.error || !st.unsaved;
+  document.getElementById('btnReset').disabled = st.busy;
+  document.getElementById('btnPlay').disabled = !st.canPlay;
+  document.getElementById('btnPlayLabel').textContent = st.busy ? 'Checking...' : 'Launch Game';
+}
+
+window.__updateState = function(next) {
+  st = next;
+  render();
+};
+
+render();
+send({ action: 'ready' });
+</script>
+</body>
+</html>)HTML";
+
+}  // namespace
+
+struct WebViewWindow::Impl {
+  NSWindow* host_window = nil;
+  NSWindow* panel_window = nil;
+  WKWebView* webview = nil;
+  NSTimer* tick_timer = nil;
+  id delegate = nil;
+  std::shared_ptr<Model> model;
+  std::function<void()> on_quit;
+  std::string last_json;
+  bool closing_for_launch = false;
+
+  void PushState(bool force = false) {
+    if (!webview || !model) return;
+    std::string json = BuildStateJson(*model);
+    if (!force && json == last_json) return;
+    last_json = json;
+    NSString* js = [NSString stringWithFormat:@"if(window.__updateState){window.__updateState(%s);}", json.c_str()];
+    [webview evaluateJavaScript:js completionHandler:nil];
+  }
+
+  void HandleMessage(NSDictionary* dict) {
+    if (!model || ![dict isKindOfClass:[NSDictionary class]]) return;
+    NSString* action = dict[@"action"];
+    if (![action isKindOfClass:[NSString class]]) return;
+
+    if ([action isEqualToString:@"ready"]) {
+      PushState(true);
+      return;
+    }
+    if ([action isEqualToString:@"set"]) {
+      NSString* field = dict[@"field"];
+      id val = dict[@"value"];
+      auto& d = model->Draft();
+      if ([field isEqualToString:@"backend"] && [val isKindOfClass:[NSString class]]) {
+        d.graphics_backend = [(NSString*)val isEqualToString:@"Metal"] ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
+        if (d.graphics_backend == GraphicsBackend::Metal && d.render_resolution == RenderResolution::Native1080)
+          d.render_resolution = RenderResolution::Native1440;
+      } else if ([field isEqualToString:@"res"] && [val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"720p"]) d.render_resolution = RenderResolution::Native720;
+        else if ([s isEqualToString:@"1080p"]) d.render_resolution = RenderResolution::Native1080;
+        else if ([s isEqualToString:@"1440p"]) d.render_resolution = RenderResolution::Native1440;
+        else if ([s isEqualToString:@"auto"]) d.render_resolution = RenderResolution::Automatic;
+      } else if ([field isEqualToString:@"fps"] && [val isKindOfClass:[NSString class]]) {
+        int r = [(NSString*)val intValue];
+        if (r == 30) d.frame_rate_mode = FrameRateMode::Fps30;
+        else if (r == 60) d.frame_rate_mode = FrameRateMode::Fps60;
+        else if (r == 120) d.frame_rate_mode = FrameRateMode::Fps120;
+        else if (r == 180) d.frame_rate_mode = FrameRateMode::Fps180;
+        else if (r == 240) d.frame_rate_mode = FrameRateMode::Uncapped240;
+      } else if ([field isEqualToString:@"msaa"] && [val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"1x"]) d.metal_msaa = MetalMsaa::Msaa1x;
+        else if ([s isEqualToString:@"2x"]) d.metal_msaa = MetalMsaa::Msaa2x;
+        else d.metal_msaa = MetalMsaa::Auto;
+      } else if ([field isEqualToString:@"aa"] && [val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"Off"]) d.antialiasing = Antialiasing::Off;
+        else if ([s isEqualToString:@"SMAA"]) d.antialiasing = Antialiasing::Smaa;
+        else d.antialiasing = Antialiasing::Fxaa;
+      } else if ([field isEqualToString:@"fullscreen"] && [val isKindOfClass:[NSNumber class]]) {
+        d.fullscreen = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"vsync"] && [val isKindOfClass:[NSNumber class]]) {
+        d.vsync = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"hud"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_hud = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"mute"] && [val isKindOfClass:[NSNumber class]]) {
+        d.audio_mute = [(NSNumber*)val boolValue];
+      }
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"preset"]) {
+      NSString* name = dict[@"name"];
+      auto& d = model->Draft();
+      if ([name isEqualToString:@"1440p180"]) {
+        d.graphics_backend = GraphicsBackend::Metal;
+        d.render_resolution = RenderResolution::Native1440;
+        d.frame_rate_mode = FrameRateMode::Fps180;
+        d.metal_msaa = MetalMsaa::Auto;
+        d.vsync = false;
+      } else if ([name isEqualToString:@"1440p2x"]) {
+        d.graphics_backend = GraphicsBackend::Metal;
+        d.render_resolution = RenderResolution::Native1440;
+        d.frame_rate_mode = FrameRateMode::Fps120;
+        d.metal_msaa = MetalMsaa::Msaa2x;
+      } else if ([name isEqualToString:@"720p60"]) {
+        d.graphics_backend = GraphicsBackend::Metal;
+        d.render_resolution = RenderResolution::Native720;
+        d.frame_rate_mode = FrameRateMode::Fps60;
+        d.metal_msaa = MetalMsaa::Msaa2x;
+      }
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"reset"]) {
+      auto root = model->Draft().game_data_root;
+      model->Draft() = Values{};
+      model->Draft().game_data_root = root;
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"save"]) {
+      model->Save();
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"verify"]) {
+      model->Verify();
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"play"]) {
+      model->Play();
+      PushState();
+      return;
+    }
+    if ([action isEqualToString:@"chooseFolder"]) {
+      NSOpenPanel* panel = [NSOpenPanel openPanel];
+      [panel setTitle:@"Choose your Cosmic Destruction game folder"];
+      [panel setCanChooseDirectories:YES];
+      [panel setCanChooseFiles:NO];
+      [panel setAllowsMultipleSelection:NO];
+      [panel setCanCreateDirectories:NO];
+      [panel beginSheetModalForWindow:panel_window completionHandler:^(NSModalResponse resp) {
+        if (resp == NSModalResponseOK) {
+          const char* p = [[[panel URLs] firstObject] fileSystemRepresentation];
+          if (p && *p && model) {
+            model->SelectGameFolder(std::filesystem::path(p));
+            model->Verify();
+            PushState(true);
+          }
+        }
+      }];
+      return;
+    }
+    if ([action isEqualToString:@"quit"]) {
+      if (model) model->Cancel();
+      if (on_quit) on_quit();
+    }
+  }
+};
+
+}  // namespace cosmic::launcher
+
+@interface CosmicLauncherWebDelegate : NSObject <WKScriptMessageHandler, NSWindowDelegate>
+@property (nonatomic, assign) cosmic::launcher::WebViewWindow::Impl* impl;
+@end
+
+@implementation CosmicLauncherWebDelegate
+- (void)userContentController:(WKUserContentController*)userContentController
+      didReceiveScriptMessage:(WKScriptMessage*)message {
+  (void)userContentController;
+  if (self.impl && [message.body isKindOfClass:[NSDictionary class]]) {
+    self.impl->HandleMessage((NSDictionary*)message.body);
+  }
+}
+- (void)windowWillClose:(NSNotification*)notification {
+  (void)notification;
+  if (self.impl && !self.impl->closing_for_launch) {
+    if (self.impl->model) self.impl->model->Cancel();
+    if (self.impl->on_quit) self.impl->on_quit();
+  }
+}
+@end
+
+namespace cosmic::launcher {
+
+WebViewWindow::WebViewWindow(void* host_native_view, std::shared_ptr<Model> model, std::function<void()> on_quit)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->model = std::move(model);
+  impl_->on_quit = std::move(on_quit);
+  if (host_native_view) {
+    NSView* view = (__bridge NSView*)host_native_view;
+    impl_->host_window = view.window;
+  }
+}
+
+WebViewWindow::~WebViewWindow() {
+  CloseAndRestoreHost();
+}
+
+void WebViewWindow::Show() {
+  @autoreleasepool {
+    if (impl_->panel_window) return;
+    if (impl_->host_window) [impl_->host_window orderOut:nil];
+
+    CosmicLauncherWebDelegate* del = [[CosmicLauncherWebDelegate alloc] init];
+    del.impl = impl_.get();
+    impl_->delegate = del;
+
+    WKWebViewConfiguration* cfg = [[WKWebViewConfiguration alloc] init];
+    [cfg.userContentController addScriptMessageHandler:del name:@"cosmic"];
+
+    const NSRect frame = NSMakeRect(0, 0, 960, 620);
+    const NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
+    NSWindow* win = [[NSWindow alloc] initWithContentRect:frame styleMask:mask backing:NSBackingStoreBuffered defer:NO];
+    win.title = @"cosmicR";
+    win.titleVisibility = NSWindowTitleHidden;
+    win.titlebarAppearsTransparent = YES;
+    win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    win.backgroundColor = [NSColor colorWithSRGBRed:0.027 green:0.039 blue:0.031 alpha:1.0];
+    win.movableByWindowBackground = YES;
+    win.releasedWhenClosed = NO;
+    win.delegate = del;
+    [win center];
+
+    WKWebView* wv = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [wv setValue:@NO forKey:@"drawsBackground"];
+    [wv loadHTMLString:kLauncherHtml baseURL:nil];
+    win.contentView = wv;
+
+    impl_->panel_window = win;
+    impl_->webview = wv;
+
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    auto* raw_impl = impl_.get();
+    impl_->tick_timer = [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer*) {
+      if (raw_impl->model) {
+        raw_impl->model->Tick();
+        raw_impl->PushState();
+      }
+    }];
+  }
+}
+
+void WebViewWindow::CloseAndRestoreHost() {
+  @autoreleasepool {
+    if (impl_->tick_timer) {
+      [impl_->tick_timer invalidate];
+      impl_->tick_timer = nil;
+    }
+    if (impl_->webview) {
+      [impl_->webview.configuration.userContentController removeScriptMessageHandlerForName:@"cosmic"];
+      impl_->webview = nil;
+    }
+    if (impl_->panel_window) {
+      impl_->closing_for_launch = true;
+      impl_->panel_window.delegate = nil;
+      [impl_->panel_window orderOut:nil];
+      [impl_->panel_window close];
+      impl_->panel_window = nil;
+    }
+    impl_->delegate = nil;
+    if (impl_->host_window) {
+      [impl_->host_window makeKeyAndOrderFront:nil];
+      impl_->host_window = nil;
+    }
+  }
+}
+
+}  // namespace cosmic::launcher

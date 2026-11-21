@@ -52,9 +52,19 @@ bool SetMetalHudVisible(void* native_view, bool enabled) {
     NSMutableArray<CAMetalLayer*>* layers = [NSMutableArray array];
     CollectViews(view, layers);
     if (!layers.count) return false;
-    // NativeX uses the content view's own layer; before handoff, the SDK uses
-    // its first Metal child. Hide inactive layers so they do not duplicate HUDs.
-    CAMetalLayer* primary = [view.layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer*)view.layer : layers.firstObject;
+    // Native Metal attaches a child NSView with its own CAMetalLayer on top of
+    // the SDK content view; NativeX replaces view.layer directly. Prefer a
+    // child subview's CAMetalLayer (Native Metal) over view.layer (NativeX),
+    // and fall back to layers.firstObject (SDK pre-handoff).
+    CAMetalLayer* child_subview_layer = nil;
+    for (NSView* subview in view.subviews) {
+      if ([subview.layer isKindOfClass:[CAMetalLayer class]]) {
+        child_subview_layer = (CAMetalLayer*)subview.layer;
+      }
+    }
+    CAMetalLayer* primary = child_subview_layer
+        ? child_subview_layer
+        : ([view.layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer*)view.layer : layers.firstObject);
     for (CAMetalLayer* layer in layers)
       if (!ConfigureMetalHudLayer((__bridge void*)layer, enabled && layer == primary, layer == primary)) return false;
     return true;

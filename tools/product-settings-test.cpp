@@ -50,6 +50,7 @@ int main() {
           "CLI ownership must survive saved preference loading");
     Temporary temp;
     Values baseline;
+    baseline.vsync = true;
     baseline.output_width = 2560; baseline.output_height = 1440;
     baseline.frame_rate_mode = FrameRateMode::Fps120;
     baseline.game_data_root = temp.path / "game with spaces and \"quotes\"";
@@ -135,8 +136,10 @@ int main() {
     Check(!bad.Load().ok() && !bad.Save().ok() && Read(bad_config) == "schema_version=2\n", "future schema was overwritten");
     Write(bad_config, "schema_version=1\n[video\n");
     Check(!bad.Load().ok() && bad.Read().desired == baseline, "malformed TOML escaped or mutated state");
+    Write(bad_config, "schema_version=1\n[video]\nframe_rate_mode=144\n");
+    Check(!bad.Load().ok(), "144 Hz silently treated as unlimited");
     Write(bad_config, "schema_version=1\n[video]\nframe_rate_mode=180\n");
-    Check(!bad.Load().ok(), "180 Hz silently treated as unlimited");
+    Check(bad.Load().ok() && bad.Read().desired.frame_rate_mode == FrameRateMode::Fps180, "180 Hz not loaded as Fps180");
 
     const auto unknown_config = temp.path / "unknown.toml";
     Write(unknown_config, "schema_version=1\nnative_x_renderer_attribution_dir='bad'\n[video]\ncapture=true\nvsync=false\n");
@@ -180,7 +183,7 @@ int main() {
     Check(!Validate(wrong_enum).ok(), "invalid typed enum accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 9, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 11, "product allowlist changed unexpectedly");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     Store metal_store(temp.path / "metal.toml", baseline);
     Check(metal_store.Apply(metal_mode).ok() && metal_store.Save().ok(), "metal backend was not supported");

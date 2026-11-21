@@ -7,6 +7,19 @@
 #include <algorithm>
 #include <map>
 namespace cosmic::metal {
+static MTLCompileOptions* MakeSafeCompileOptions() {
+  auto options = [MTLCompileOptions new];
+  if (@available(macOS 15.0, *)) {
+    options.mathMode = MTLMathModeSafe;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+  }
+  return options;
+}
+
 static id<MTLComputePipelineState> GetDepthPipeline(id<MTLDevice> device, bool multisample, std::string& error) {
   static id<MTLComputePipelineState> s_pipe_single = nil;
   static id<MTLComputePipelineState> s_pipe_multi = nil;
@@ -25,7 +38,7 @@ kernel void pack(depth%@<float, access::read> d [[texture(0)]],
   uint z24=min(uint(saturate(z)*16777215.0f+0.5f),0xFFFFFFu);
   out[xy.y*p.x+xy.x]=(z24<<8)|(s.read(%@).r&255u);
 })",multisample?@"2d_ms":@"2d",multisample?@"2d_ms":@"2d",multisample?@"xy+r.xy,p.z":@"xy+r.xy",multisample?@"xy+r.xy,p.z":@"xy+r.xy"];
-  NSError* failure=nil;auto options=[MTLCompileOptions new];options.fastMathEnabled=NO;
+  NSError* failure=nil;auto options=MakeSafeCompileOptions();
   auto library=[device newLibraryWithSource:source options:options error:&failure];
   auto pipeline=library?[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack"] error:&failure]:nil;
   if(!pipeline){error="native depth pack compilation failed: "+std::string(failure.localizedDescription.UTF8String ?: "unknown");return nil;}
@@ -113,7 +126,7 @@ kernel void pack_scatter(depth%@<float, access::read> d [[texture(0)]],
   uint offset=offsets[guest_xy.y*r.z+guest_xy.x];
   guest[(dest.y+offset)/4]=word;
 })",multisample?@"2d_ms":@"2d",multisample?@"2d_ms":@"2d",multisample?@"host_xy,dest.x":@"host_xy",multisample?@"host_xy,dest.x":@"host_xy"];
-  NSError* failure=nil;auto options=[MTLCompileOptions new];options.fastMathEnabled=NO;
+  NSError* failure=nil;auto options=MakeSafeCompileOptions();
   auto library=[device newLibraryWithSource:source options:options error:&failure];
   auto pipeline=library?[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack_scatter"] error:&failure]:nil;
   if(!pipeline){error="native depth scatter pipeline failed: "+std::string(failure.localizedDescription.UTF8String ?: "unknown");return nil;}
@@ -277,8 +290,7 @@ fragment float4 depth_resolve_fs(VertexOut in [[stage_in]],
 }
 )";
       NSError* failure = nil;
-      auto options = [MTLCompileOptions new];
-      options.fastMathEnabled = NO;
+      auto options = MakeSafeCompileOptions();
       auto library = [device newLibraryWithSource:text options:options error:&failure];
       if (!library) {
         error = "native render depth resolve shader compilation failed: " + std::string(failure.localizedDescription.UTF8String ?: "unknown");

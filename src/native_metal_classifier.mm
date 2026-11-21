@@ -4,7 +4,6 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <fstream>
-#include <iostream>
 
 namespace cosmic::metal {
 
@@ -16,8 +15,8 @@ namespace tu = rg::texture_util;
 std::vector<std::string> ClassifyCommand(
     const native_x_renderer::Command& c,
     const rex::graphics::RegisterFile& regs,
-    const uint8_t* guest_memory,
-    const std::vector<ResolvedTexture>& resolved) {
+    const uint8_t* /*guest_memory*/,
+    const std::vector<ResolvedTexture>& /*resolved*/) {
   std::vector<std::string> errors;
 
   switch (c.type) {
@@ -154,7 +153,6 @@ std::vector<std::string> ClassifyCommand(
       break;
     }
     case native_x_renderer::Command::Type::kResolve: {
-      const uint32_t flags = c.r[1];
       const uint32_t endian = c.dest_info & 7;
       if (endian != 0 && endian != 2) {
         errors.push_back("Resolve destination endian " + std::to_string(endian) + " unsupported (0 or 2 only)");

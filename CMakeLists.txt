@@ -264,10 +264,11 @@ target_link_libraries(cosmic_settings_runtime PUBLIC cosmic_settings PRIVATE rex
 target_link_libraries(cosmic_destruct PRIVATE cosmic_settings_runtime)
 include(cmake/game-manifest.cmake)
 add_library(cosmic_launcher STATIC src/launcher_model.cpp src/launcher_view.cpp
-    src/game_validation.cpp src/launcher_host.cpp src/launcher_platform.mm)
+    src/game_validation.cpp src/launcher_host.cpp src/launcher_platform.mm src/launcher_webview.mm)
 target_include_directories(cosmic_launcher PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src" PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/launcher-generated" "${REXSDK_DIR}/thirdparty/imgui")
-target_link_libraries(cosmic_launcher PUBLIC cosmic_settings_runtime PRIVATE rex::runtime "-framework AppKit" "-framework QuartzCore")
+    "${CMAKE_CURRENT_BINARY_DIR}/launcher-generated" "${REXSDK_DIR}/thirdparty/imgui"
+    "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+target_link_libraries(cosmic_launcher PUBLIC cosmic_settings_runtime PRIVATE rex::runtime "-framework AppKit" "-framework QuartzCore" "-framework WebKit")
 set_target_properties(cosmic_launcher PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
 target_link_libraries(cosmic_destruct PRIVATE cosmic_launcher)
 add_executable(launcher_test EXCLUDE_FROM_ALL tools/launcher-test.cpp)
@@ -360,11 +361,13 @@ if(APPLE)
 endif()
 
 add_executable(native_shader_memory_test "${CMAKE_CURRENT_LIST_DIR}/tools/native-shader-memory-test.cpp")
-add_executable(face_lod_shader_test EXCLUDE_FROM_ALL tools/face-lod-shader-test.cpp
-    "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
-target_include_directories(face_lod_shader_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-target_link_libraries(face_lod_shader_test PRIVATE native_x_renderer_sdk rex::runtime)
-target_link_options(face_lod_shader_test PRIVATE -Wl,-dead_strip)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/face-lod-shader-test.cpp")
+    add_executable(face_lod_shader_test EXCLUDE_FROM_ALL tools/face-lod-shader-test.cpp
+        "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
+    target_include_directories(face_lod_shader_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
+    target_link_libraries(face_lod_shader_test PRIVATE native_x_renderer_sdk rex::runtime)
+    target_link_options(face_lod_shader_test PRIVATE -Wl,-dead_strip)
+endif()
 target_include_directories(native_shader_memory_test PRIVATE
     "${NATIVEX_ROOT}/NativeXRenderer/src")
 target_link_libraries(native_shader_memory_test PRIVATE native_x_renderer rex::runtime
