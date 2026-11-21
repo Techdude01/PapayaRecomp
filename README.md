@@ -108,6 +108,10 @@ Full toolchain notes, the renderer dependency and the exact SDK pin:
 | --- | --- |
 | [docs/GAME-FILES.md](docs/GAME-FILES.md) | What counts as a supported copy, folder layout, troubleshooting |
 | [docs/BUILDING.md](docs/BUILDING.md) | Toolchain, codegen, packaging, tests |
+| [docs/RUNNING.md](docs/RUNNING.md) | Run profiles, replays, and diagnostic captures |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | ReXGlue, Native Metal, and NativeX/Vulkan rendering layout |
+| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Current performance baselines, clocks, and A/B policy |
+| [docs/DEBUGGING.md](docs/DEBUGGING.md) | Diagnostics, PPC lookup helpers, and troubleshooting tips |
 | [docs/supported-hashes.json](docs/supported-hashes.json) | Verified `default.xex` hashes |
 | [docs/rexglue-pin.md](docs/rexglue-pin.md) | Exact ReXGlue revision this build depends on |
 | [docs/dependencies.md](docs/dependencies.md) | Third-party components, licenses, provenance |
