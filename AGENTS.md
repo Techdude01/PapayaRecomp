@@ -18,7 +18,7 @@ Static recompilation of *Ben 10: Ultimate Alien — Cosmic Destruction* (Xbox 36
 | `src/` | App entry, launcher/settings, Native Metal renderer (`native_metal_*`), NativeX Ben 10 seam |
 | `codegen/` | ReXGlue codegen config (`*.toml`) |
 | `tools/` | Runner (`run-game`, `run-cvar`), `metal-ab`, `metal-test`, `encoder-census`, `verify-game`, `package-app`, `storage-gc` |
-| `docs/` | Current build, run, architecture, benchmarking, and debugging guides (`docs/archive/` = historical) |
+| `docs/` | Current build, run, architecture, benchmarking, and debugging guides |
 | `external/rexglue-sdk/` | Pinned ReXGlue submodule (`docs/rexglue-pin.md`) |
 | `game/`, `generated/`, `out/`, `evidence/`, `external/nativex/` | Ignored local inputs, derived codegen, run outputs, and read-only evidence |
 

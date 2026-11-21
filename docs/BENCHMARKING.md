@@ -28,4 +28,4 @@ Coalesced presents (`presentedTime == 0`) and dropped presents (`dropped_busy_sl
 
 ## Historical baselines (archived)
 
-Older KosmicKrisp/NativeX 120 Hz and 180 Hz AA+vertex baselines (`aa-vertex-combo-20261112.md`) and FSR 3.1 1080p→1440p records live under `docs/archive/`. Do not mix NativeX `[NXR_PERF]` intervals with Native Metal timing summaries.
+Older KosmicKrisp/NativeX 120 Hz and 180 Hz AA+vertex baselines and FSR 3.1 1080p→1440p records are preserved in git history. Do not mix NativeX `[NXR_PERF]` intervals with Native Metal timing summaries.

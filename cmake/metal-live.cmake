@@ -11,7 +11,7 @@ set(live_msc "${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib/libmeta
 if(NOT EXISTS "${live_dxil}" OR NOT EXISTS "${live_msc}")
     message(FATAL_ERROR "Existing milestone-1 converter libraries missing; no dependency changes permitted")
 endif()
-add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp tools/msc-spike/logging.cpp
+add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp src/native_metal_logging.cpp
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/dxbc_to_dxil_converter.cc"
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/metal_shader_converter.cc")
 foreach(part dxbc dxbc_translator dxbc_translator_alu dxbc_translator_fetch dxbc_translator_memexport dxbc_translator_om)

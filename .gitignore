@@ -29,3 +29,7 @@ __pycache__/
 .qoder/
 .cursor/
 
+# Local headers referenced only by ignored generated/ codegen output
+/src/adaptive_guest_spin.h
+/src/cosmic_string_guard.h
+

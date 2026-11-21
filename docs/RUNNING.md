@@ -87,4 +87,4 @@ See [BENCHMARKING.md](BENCHMARKING.md) for clocks, variance caveats, and accepta
 - **Game fails to start / unsupported hash:** Run `tools/verify-game "/path/to/game"` and check [GAME-FILES.md](GAME-FILES.md).
 - **Game freezes around frame 600:** Make sure `SDL_AUDIODRIVER=dummy` is **not** set — the guest waits on real audio completion events.
 - **No graphics / black window on direct CLI launch:** Ensure `--gpu_plugin=xenos` is passed (`tools/run-game` adds it automatically).
-- **Legacy Vulkan / KosmicKrisp / FSR profiles:** Historical experiments and older 720p/120 Hz Vulkan profiles are archived under `docs/archive/`.
+- **Legacy Vulkan / KosmicKrisp / FSR profiles:** Historical experiments and older 720p/120 Hz Vulkan profiles are preserved in git history.

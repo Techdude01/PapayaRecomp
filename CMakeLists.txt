@@ -46,9 +46,6 @@ set(COSMICDESTRUCT_SOURCES
 )
 
 add_subdirectory("${NATIVEX_ROOT}/NativeXRenderer" "${CMAKE_BINARY_DIR}/native_x_renderer" EXCLUDE_FROM_ALL)
-if(COSMICR_MSC_SPIKE)
-    include(cmake/msc-fixture.cmake)
-endif()
 if(APPLE)
     target_sources(Diligent-GraphicsEngineVk-static PRIVATE
         "${NATIVEX_ROOT}/DiligentCore/Graphics/GraphicsEngineVulkan/src/AsyncSubmissionApple.mm")
@@ -145,31 +142,6 @@ if(APPLE)
     target_compile_options(native_metal_color_test PRIVATE -fobjc-arc)
     target_link_libraries(native_metal_color_test PRIVATE cosmic_native_metal "-framework Metal")
     set_target_properties(native_metal_color_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
-    add_executable(native_color_vulkan_oracle EXCLUDE_FROM_ALL tools/native-color-vulkan-oracle.cpp)
-    add_executable(native_stencil_vulkan_oracle EXCLUDE_FROM_ALL tools/native-stencil-vulkan-oracle.cpp)
-    target_include_directories(native_stencil_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include" "${REXSDK_DIR}/thirdparty/glslang")
-    target_link_libraries(native_stencil_vulkan_oracle PRIVATE native_x_renderer xxHash::xxhash
-        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
-        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
-    add_executable(native_coverage_vulkan_oracle EXCLUDE_FROM_ALL tools/native-coverage-vulkan-oracle.cpp)
-    target_include_directories(native_coverage_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include" "${REXSDK_DIR}/thirdparty/glslang")
-    target_link_libraries(native_coverage_vulkan_oracle PRIVATE native_x_renderer xxHash::xxhash
-        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
-        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
-    add_executable(native_present_vulkan_oracle EXCLUDE_FROM_ALL tools/native-present-vulkan-oracle.cpp)
-    target_include_directories(native_present_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-    target_link_libraries(native_present_vulkan_oracle PRIVATE native_x_renderer
-        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
-        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
-    target_include_directories(native_color_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-    target_link_libraries(native_color_vulkan_oracle PRIVATE native_x_renderer
-        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
-        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
-    add_executable(native_depth_vulkan_oracle EXCLUDE_FROM_ALL tools/native-depth-vulkan-oracle.cpp)
-    target_include_directories(native_depth_vulkan_oracle PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-    target_link_libraries(native_depth_vulkan_oracle PRIVATE native_x_renderer
-        Diligent-GraphicsEngineVk-static Diligent-GraphicsEngineVkInterface
-        Diligent-GraphicsEngineInterface Diligent-PlatformInterface Diligent-Common)
     add_executable(native_metal_guest_test EXCLUDE_FROM_ALL tools/native-metal-guest-test.mm)
     add_executable(native_metal_draw_replay_test EXCLUDE_FROM_ALL tools/native-metal-draw-replay-test.mm)
     add_executable(native_metal_stencil_test EXCLUDE_FROM_ALL tools/native-metal-stencil-test.mm)
@@ -316,9 +288,6 @@ add_executable(native_menu_text_test EXCLUDE_FROM_ALL tools/native-menu-text-tes
     "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
 target_include_directories(native_menu_text_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
 target_compile_features(native_menu_text_test PRIVATE cxx_std_17)
-
-add_executable(pink_pixels EXCLUDE_FROM_ALL tools/pink-pixels.cpp)
-target_compile_features(pink_pixels PRIVATE cxx_std_17)
 
 add_executable(native_draw_cache_test EXCLUDE_FROM_ALL tools/native-draw-cache-test.cpp)
 add_executable(native_aa_scratch_test EXCLUDE_FROM_ALL tools/native-aa-scratch-test.cpp)
