@@ -352,8 +352,11 @@ bool BlitResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,Rect host_rect,
  if(!source||!target||source.sampleCount!=1||target.sampleCount!=1||
     !Bounds(source,host_rect)||
     uint64_t(host_dx)+host_rect.width>target.width||uint64_t(host_dy)+host_rect.height>target.height||
-    source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
-   e="Blit single-sample color resolve contract invalid";return false;
+    source.pixelFormat!=target.pixelFormat||
+    (source.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
+     source.pixelFormat!=MTLPixelFormatDepth32Float_Stencil8 &&
+     source.pixelFormat!=MTLPixelFormatDepth32Float)){
+   e="Blit single-sample resolve contract invalid";return false;
  }
  auto command=BatchCommand(q,/*keep_render=*/false,/*keep_compute=*/false);
  auto blit=[command blitCommandEncoder];

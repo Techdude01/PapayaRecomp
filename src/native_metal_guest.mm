@@ -51,6 +51,8 @@ REXCVAR_DEFINE_BOOL(native_metal_defer_tiled_ram_scatter, true, "Performance",
                    "Defer guest-RAM compute scatter on full-width horizontal tile resolves (dx==0, w==pitch, dy+h<=dh)");
 REXCVAR_DEFINE_BOOL(native_metal_swizzle_rb_resolves, true, "Performance",
                    "Use hardware blit + texture swizzle view for swap_rb color resolves instead of fragment pass");
+REXCVAR_DEFINE_BOOL(native_metal_blit_depth_resolves, true, "Performance",
+                   "Use hardware MTLBlitCommandEncoder copy for single-sample depth resolves instead of fragment pass");
 REXCVAR_DEFINE_BOOL(native_metal_small_constant_ring, false, "Performance",
                    "Allocate a 4 MiB constant ring per in-flight Metal submission");
 REXCVAR_DECLARE(bool, native_metal_capture_gameplay_frame);
@@ -1247,12 +1249,18 @@ struct GuestExecutor::Impl {
       for(auto& r:resolved)if(r.address==base&&r.format==22)target=&r;
       if(target)depth_trace.coverage_before={target->covered_min_x,target->covered_min_y,target->covered_max_x,target->covered_max_y};
       const bool needs_immediate_depth_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dest_height);
+      const bool use_blit_depth = REXCVAR_GET(native_metal_blit_depth_resolves) &&
+          fast_path && !retain_all && !needs_immediate_depth_ram &&
+          source.sampleCount == 1 && uint32_t(h) == dest_height;
       if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dest_height, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
-        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:host_w height:backing_height*eff_scale mipmapped:NO];
+        const MTLPixelFormat depth_fmt = use_blit_depth ? source.pixelFormat : MTLPixelFormatR32Float;
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth_fmt width:host_w height:backing_height*eff_scale mipmapped:NO];
         td.storageMode=MTLStorageModePrivate;
-        td.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
-        if (!REXCVAR_GET(native_metal_compressed_resolves) || source.sampleCount > 1 || needs_immediate_depth_ram) {
+        td.usage=use_blit_depth
+            ? (MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView)
+            : (MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView);
+        if (!use_blit_depth && (!REXCVAR_GET(native_metal_compressed_resolves) || source.sampleCount > 1 || needs_immediate_depth_ram)) {
           td.usage |= MTLTextureUsageShaderWrite;
         }
         auto texture=[device newTextureWithDescriptor:td];if(!texture){error="resolved depth sampling allocation failed";return false;}
@@ -1265,39 +1273,53 @@ struct GuestExecutor::Impl {
         if (!GrowResolveBacking(*target, uint32_t(dy+h), error)) return false;
         target->IncludeCoverage(dx,dy,dx+w,dy+h);target->last_resolve_sequence=sequence;target->dirty_by_cpu=false;
       }
-      if (!existing->second.stencil_view) {
-        existing->second.stencil_view = [source newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
-        if (!existing->second.stencil_view) { error="native depth/stencil aspect view unavailable"; return false; }
-        timing::CountStencilViewCreation();
-      } else {
-        timing::CountStencilViewHit();
+      if (!use_blit_depth) {
+        if (!existing->second.stencil_view) {
+          existing->second.stencil_view = [source newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+          if (!existing->second.stencil_view) { error="native depth/stencil aspect view unavailable"; return false; }
+          timing::CountStencilViewCreation();
+        } else {
+          timing::CountStencilViewHit();
+        }
       }
       encode_timing.Stop();
       if (needs_immediate_depth_ram) {
         timing::Scope write_scope(timing::ResolveGuestWrite);
         if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
       }
-      if (fast_path && !retain_all && !needs_immediate_depth_ram && source.sampleCount == 1 && target && target->texture) {
+      if (use_blit_depth && target && target->texture &&
+          ((__bridge id<MTLTexture>)target->texture).pixelFormat == source.pixelFormat) {
+        const Rect host_rect{uint32_t(x)*eff_scale, uint32_t(y)*eff_scale, uint32_t(w)*eff_scale, uint32_t(h)*eff_scale};
+        if (!BlitResolveColorPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
+                                     target->texture, host_rect, uint32_t(dx)*eff_scale, uint32_t(dy)*eff_scale,
+                                     error, defer_depth)) return false;
+      } else if (fast_path && !retain_all && !needs_immediate_depth_ram && source.sampleCount == 1 && target && target->texture) {
         if (!RenderResolveDepthPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
                                        target->texture, x, y, w, h, dx, dy, eff_scale, error, defer_depth)) return false;
       } else {
         if (target && target->texture) {
           id<MTLTexture> old_tex = (__bridge id<MTLTexture>)target->texture;
-          if (!(old_tex.usage & MTLTextureUsageShaderWrite)) {
+          if (old_tex.pixelFormat != MTLPixelFormatR32Float || !(old_tex.usage & MTLTextureUsageShaderWrite)) {
             auto owner = std::find(resolved_owners.begin(), resolved_owners.end(), old_tex);
             if (owner == resolved_owners.end()) { error = "resolved depth backing owner missing"; return false; }
-            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:old_tex.pixelFormat width:old_tex.width height:old_tex.height mipmapped:NO];
+            auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:old_tex.width height:old_tex.height mipmapped:NO];
             td.storageMode = MTLStorageModePrivate;
-            td.usage = old_tex.usage | MTLTextureUsageShaderWrite;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView | MTLTextureUsageShaderWrite;
             auto upgraded = [device newTextureWithDescriptor:td];
             if (!upgraded) { error = "upgraded resolved depth allocation failed"; return false; }
-            auto cmd = BatchCommand(queue);
-            auto blit = [cmd blitCommandEncoder];
-            [blit copyFromTexture:old_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                       sourceSize:MTLSizeMake(old_tex.width,old_tex.height,1) toTexture:upgraded
-                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-            [blit endEncoding];
-            if (!FinishBatchCommand(cmd, error, active_submission != nullptr)) return false;
+            if (old_tex.pixelFormat == MTLPixelFormatR32Float) {
+              auto cmd = BatchCommand(queue);
+              auto blit = [cmd blitCommandEncoder];
+              [blit copyFromTexture:old_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                         sourceSize:MTLSizeMake(old_tex.width,old_tex.height,1) toTexture:upgraded
+                   destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+              [blit endEncoding];
+              if (!FinishBatchCommand(cmd, error, active_submission != nullptr)) return false;
+            } else {
+              if (!RenderResolveDepthPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)old_tex,
+                                             (__bridge void*)upgraded, 0, 0, uint32_t(old_tex.width), uint32_t(old_tex.height),
+                                             0, 0, 1, error, active_submission != nullptr)) return false;
+            }
             *owner = upgraded;
             target->texture = (__bridge void*)upgraded;
           }

@@ -95,6 +95,7 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
     present_cpu = statistics.mean(r.get("cpu_wall_ms_inclusive", {}).get("present", 0.0) for r in heavy_rows)
 
     spans = []
+    span_frames = set()
     enc_count = None
     census_path = run_dir / "diagnostics/gpu-census.jsonl"
     if census_path.is_file():
@@ -109,18 +110,19 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
                     s_ns, e_ns = rec.get("gpu_start_ns", 0), rec.get("gpu_end_ns", 0)
                     if s_ns > 0 and e_ns >= s_ns:
                         spans.append((s_ns, e_ns))
+                        span_frames.add(rec["frame"])
                 elif t == "frame" and rec.get("frame") == enc_frame:
                     enc_count = rec.get("encoder_count")
 
     union_per_f = None
-    if spans:
+    if spans and span_frames:
         spans.sort()
         union_ns = 0
         last_end = 0
         for s_ns, e_ns in spans:
             union_ns += max(0, e_ns - max(s_ns, last_end))
             last_end = max(last_end, e_ns)
-        union_per_f = (union_ns / 1e6) / len(heavy_frames)
+        union_per_f = (union_ns / 1e6) / len(span_frames)
 
     vis = run_dir / "diagnostics/gameplay-later.png"
     vis_ok = vis.is_file() and vis.stat().st_size > 0

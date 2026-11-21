@@ -169,8 +169,9 @@ struct Backend::Impl {
   std::array<id<MTLBuffer>, kSlotCount> present_raw{};
   std::array<id<MTLBuffer>, kSlotCount> readbacks{};
   std::array<uint32_t,256> last_gamma{};
-  std::array<uint32_t,1024> gamma_lut{};
-  bool gamma_valid=false;
+  id<MTLTexture> gamma_tex = nil;
+  bool gamma_valid = false;
+  bool gamma_identity = false;
   std::vector<Completion> ready;
 
   // Retire in submission order even when callbacks arrive out of order.
@@ -565,13 +566,23 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           out.uv = uv[vid];
           return out;
         }
-        fragment float4 ps(VertexOut in [[stage_in]], texture2d<float,access::sample> tex [[texture(0)]],
-                           constant uint* lut [[buffer(0)]], constant uint& sw [[buffer(1)]]) {
+        fragment half4 ps(VertexOut in [[stage_in]],
+                          texture2d<half,access::sample> tex [[texture(0)]],
+                          texture2d<half,access::read> lut [[texture(1)]],
+                          constant uint2& params [[buffer(0)]]) {
           constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-          float4 c=tex.sample(s,in.uv);
-          uint3 index;
-          for(uint i=0;i<3;i++) { uint ch=(sw>>(3*i))&7; index[i]=ch<4 ? uint(round(c[ch]*255.0f)) : ((ch&1)*255); }
-          return float4(float(lut[index.x*4])/255.0f,float(lut[index.y*4+1])/255.0f,float(lut[index.z*4+2])/255.0f,1);
+          half4 c = tex.sample(s, in.uv);
+          const uint sw = params.x;
+          half3 swz;
+          for (uint i = 0; i < 3; ++i) {
+            uint ch = (sw >> (3 * i)) & 7;
+            swz[i] = ch < 4 ? c[ch] : half(ch & 1);
+          }
+          if (params.y != 0) return half4(swz, half(1.0));
+          uint3 idx = uint3(round(swz * half(255.0)));
+          return half4(lut.read(uint2(idx.x, 0)).r,
+                       lut.read(uint2(idx.y, 0)).g,
+                       lut.read(uint2(idx.z, 0)).b, half(1.0));
         }
       )";
       NSError* n = nil;
@@ -622,15 +633,40 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       [enc setViewport:{letterbox_rect[0], letterbox_rect[1], letterbox_rect[2], letterbox_rect[3], 0.0, 1.0}];
     }
     [enc setFragmentTexture:src_tex atIndex:0];
-    if(!impl_->gamma_valid || impl_->last_gamma!=gamma){
-    for(unsigned v=0;v<256;++v)for(unsigned c=0;c<3;++c){
-      float half_value=float(_Float16(float((gamma[v]>>(20-10*c))&1023)/1023.0f));
-      impl_->gamma_lut[v*4+c]=uint32_t(std::clamp(int(half_value*255.0f+0.5f),0,255));
+    if (!impl_->gamma_valid || impl_->last_gamma != gamma || !impl_->gamma_tex) {
+      std::array<uint8_t, 256 * 4> lut_bytes{};
+      bool is_identity = true;
+      for (unsigned v = 0; v < 256; ++v) {
+        for (unsigned c = 0; c < 3; ++c) {
+          float half_value = float(_Float16(float((gamma[v] >> (20 - 10 * c)) & 1023) / 1023.0f));
+          uint8_t q = uint8_t(std::clamp(int(half_value * 255.0f + 0.5f), 0, 255));
+          lut_bytes[v * 4 + c] = q;
+          if (q != v) is_identity = false;
+        }
+        lut_bytes[v * 4 + 3] = 255;
+      }
+      if (!impl_->gamma_tex) {
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                     width:256 height:1 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        impl_->gamma_tex = [impl_->device newTextureWithDescriptor:td];
+        if (!impl_->gamma_tex) {
+          error = "Native Metal gamma LUT texture allocation failed";
+          return SubmitResult::error;
+        }
+      }
+      [impl_->gamma_tex replaceRegion:MTLRegionMake2D(0, 0, 256, 1)
+                           mipmapLevel:0
+                             withBytes:lut_bytes.data()
+                           bytesPerRow:256 * 4];
+      impl_->last_gamma = gamma;
+      impl_->gamma_identity = is_identity;
+      impl_->gamma_valid = true;
     }
-    impl_->last_gamma=gamma;impl_->gamma_valid=true;
-    }
-    [enc setFragmentBytes:impl_->gamma_lut.data() length:sizeof(impl_->gamma_lut) atIndex:0];
-    [enc setFragmentBytes:&swizzle length:sizeof(swizzle) atIndex:1];
+    [enc setFragmentTexture:impl_->gamma_tex atIndex:1];
+    uint32_t present_params[2] = {swizzle, impl_->gamma_identity ? 1u : 0u};
+    [enc setFragmentBytes:present_params length:sizeof(present_params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 
@@ -1072,6 +1108,9 @@ bool Backend::Shutdown(std::string& error) {
     [impl_->child removeFromSuperview];
     impl_->child.layer = nil;
     impl_->layer.device = nil;
+    impl_->gamma_tex = nil;
+    impl_->gamma_valid = false;
+    impl_->gamma_identity = false;
     impl_->child = nil;
     impl_->layer = nil;
     impl_->readbacks.fill(nil);

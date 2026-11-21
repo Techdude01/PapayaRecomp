@@ -387,6 +387,8 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "native_metal_compressed_resolves", "true");
     add(Field::GraphicsBackend, "native_metal_defer_tiled_ram_scatter", "true");
     add(Field::GraphicsBackend, "native_metal_swizzle_rb_resolves", "true");
+    add(Field::GraphicsBackend, "native_metal_blit_depth_resolves", "true");
+    add(Field::GraphicsBackend, "native_metal_trust_dxt_write_watch", "true");
     add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
   } else {

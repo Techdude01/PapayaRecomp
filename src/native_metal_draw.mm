@@ -29,6 +29,8 @@ REXCVAR_DEFINE_BOOL(native_metal_capture_gameplay_frame, false, "Diagnostic",
                    "Save one GPU trace document after 25 steady gameplay presents");
 REXCVAR_DEFINE_BOOL(native_metal_private_guest_textures, true, "Performance",
                    "Stage decoded guest textures into private Metal textures for deferred draws");
+REXCVAR_DEFINE_BOOL(native_metal_trust_dxt_write_watch, true, "Performance",
+                   "Trust physical memory write-watch for block-compressed DXT1/DXT4_5 guest textures instead of rehashing every frame");
 namespace cosmic::metal {
 namespace rg=rex::graphics;namespace reg=rex::graphics::reg;namespace x=rex::graphics::xenos;
 namespace {
@@ -391,9 +393,11 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::xe_gpu_texture_
    lock.unlock();
    (*arm_watch)(uint32_t(base_origin), base_extent);
    if (mip_extent) (*arm_watch)(uint32_t(mip_origin), mip_extent);
+   const bool is_dxt = (fetch.format == x::TextureFormat::k_DXT1 || fetch.format == x::TextureFormat::k_DXT4_5);
    const auto& coverage = active_submission->texture_write_coverage;
-   watch_covers_writes = coverage && coverage(uint32_t(base_origin), base_extent) &&
-                         (!mip_extent || coverage(uint32_t(mip_origin), mip_extent));
+   watch_covers_writes = (is_dxt && REXCVAR_GET(native_metal_trust_dxt_write_watch)) ||
+                         (coverage && coverage(uint32_t(base_origin), base_extent) &&
+                          (!mip_extent || coverage(uint32_t(mip_origin), mip_extent)));
    lock.lock();
    it = s_tex_cache.find(tkey);
  }
@@ -1250,7 +1254,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
      }
    } else if(fetch.format==x::TextureFormat::k_24_8||fetch.format==x::TextureFormat::k_24_8_FLOAT){
      if(source){
-       view_format=MTLPixelFormatR32Float;
+       id<MTLTexture> st = (__bridge id<MTLTexture>)source->texture;
+       view_format = st ? st.pixelFormat : MTLPixelFormatR32Float;
      } else {
        if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
        view_format=MTLPixelFormatR32Float;
