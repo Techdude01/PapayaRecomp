@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 831.03 1121.00" style="max-width: 831.03px; background-color: transparent;" font-family="&quot;trebuchet ms&quot;, verdana, arial, sans-serif" font-size="16.00">
+  <defs>
+    <marker id="arrowhead" viewBox="0 0 10.00 10.00" refX="5.00" refY="5.00" markerWidth="8.00" markerHeight="8.00" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M 0 0 L 10.00 5.00 L 0 10.00 z" fill="#333" />
+    </marker>
+  </defs>
+  <g transform="translate(0.00,0.00)">
+    <g class="edgePaths">
+      <path d="M294.55,86.00 L294.55,107.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M583.51,86.00 L583.51,210.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.00,4.00" marker-end="url(#arrowhead)" />
+      <path d="M211.64,189.00 L211.64,538.40 Q211.64,543.40 216.64,543.40 L242.95,543.40 Q247.95,543.40 247.95,548.40 L247.95,569.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M586.92,292.00 L586.92,338.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M723.62,420.00 L723.62,423.00 Q723.62,426.00 720.62,426.00 L517.03,426.00 Q512.03,426.00 512.03,431.00 L512.03,441.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M450.22,420.00 L290.24,420.00 Q285.24,420.00 285.24,425.00 L285.24,549.00 Q285.24,554.00 290.24,554.00 L619.55,554.00 Q624.55,554.00 624.55,559.00 L624.55,569.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2.00,4.00" marker-end="url(#arrowhead)" />
+      <path d="M436.25,651.00 L436.25,697.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M249.59,779.00 L249.59,782.00 Q249.59,785.00 252.59,785.00 L351.51,785.00 Q356.51,785.00 356.51,790.00 L356.51,800.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M622.91,779.00 L622.91,793.20 Q622.91,798.20 617.91,798.20 L569.58,798.20 Q564.58,798.20 564.58,803.20 L564.58,903.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M307.92,882.00 L307.92,1031.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+      <path d="M525.48,985.00 L525.48,991.40 Q525.48,996.40 530.48,996.40 L586.05,996.40 Q591.05,996.40 591.05,1001.40 L591.05,1031.00" stroke="#333" stroke-width="1.00" fill="none" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrowhead)" />
+    </g>
+    <g class="nodes">
+      <g class="node default" id="DISP" data-id="DISP" data-look="classic">
+        <rect x="273.45" y="1035.00" width="325.59" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="436.25" y="1062.00" text-anchor="middle" dominant-baseline="middle" fill="#333">5. CAMetalLayer + AppKit Main</text>
+        <text x="436.25" y="1086.00" text-anchor="middle" dominant-baseline="middle" fill="#333">3 drawables | Poll/Retire (slot_mutex)</text>
+      </g>
+      <g class="node default" id="EXEC" data-id="EXEC" data-look="classic">
+        <rect x="241.59" y="701.00" width="389.33" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="436.25" y="728.00" text-anchor="middle" dominant-baseline="middle" fill="#333">GuestExecutor::Execute</text>
+        <text x="436.25" y="752.00" text-anchor="middle" dominant-baseline="middle" fill="#333">Draw 2.78ms | Resolve 0.45ms | Hash 0.75ms</text>
+      </g>
+      <g class="node default" id="GATE" data-id="GATE" data-look="classic">
+        <rect x="442.22" y="342.00" width="289.41" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="586.92" y="369.00" text-anchor="middle" dominant-baseline="middle" fill="#333">PassSignalGate -&gt; WaitIdle()</text>
+        <text x="586.92" y="393.00" text-anchor="middle" dominant-baseline="middle" fill="#333">Coarse rptr sync [SWAPPABLE]</text>
+      </g>
+      <g class="node default" id="GPU" data-id="GPU" data-look="classic">
+        <rect x="395.83" y="907.00" width="337.50" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="564.58" y="934.00" text-anchor="middle" dominant-baseline="middle" fill="#333">4. Metal GPU (99% OCC, 8.14 ms/f)</text>
+        <text x="564.58" y="958.00" text-anchor="middle" dominant-baseline="middle" fill="#333">41 encoders; [12]+[10] = 4.23ms (51%)</text>
+      </g>
+      <g class="node default" id="HOOK" data-id="HOOK" data-look="classic">
+        <rect x="8.00" y="111.00" width="407.29" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="211.64" y="138.00" text-anchor="middle" dominant-baseline="middle" fill="#333">NativeX Hook + StateTracker</text>
+        <text x="211.64" y="162.00" text-anchor="middle" dominant-baseline="middle" fill="#333">ScanPackets + g_capture_mutex [SWAPPABLE]</text>
+      </g>
+      <g class="node default" id="MMIO" data-id="MMIO" data-look="classic">
+        <rect x="293.24" y="445.00" width="346.31" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="466.39" y="472.00" text-anchor="middle" dominant-baseline="middle" fill="#333">Guest Writebacks / IRQs / 180Hz VSync</text>
+        <text x="466.39" y="496.00" text-anchor="middle" dominant-baseline="middle" fill="#333">MMIO + fence safety [KEEP]</text>
+      </g>
+      <g class="node default" id="PM4" data-id="PM4" data-look="classic">
+        <rect x="350.82" y="214.00" width="472.21" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="586.92" y="241.00" text-anchor="middle" dominant-baseline="middle" fill="#333">2. PM4 Thread (GPU Commands)</text>
+        <text x="586.92" y="265.00" text-anchor="middle" dominant-baseline="middle" fill="#333">VulkanCommandProcessor + LoadShader [SWAPPABLE]</text>
+      </g>
+      <g class="node default" id="PPC" data-id="PPC" data-look="classic">
+        <rect x="284.40" y="8.00" width="303.70" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="436.25" y="35.00" text-anchor="middle" dominant-baseline="middle" fill="#333">1. Guest PPC Thread (XThread)</text>
+        <text x="436.25" y="59.00" text-anchor="middle" dominant-baseline="middle" fill="#333">Unmodified __imp__sub_* [KEEP]</text>
+      </g>
+      <g class="node default" id="PRES" data-id="PRES" data-look="classic">
+        <rect x="144.75" y="804.00" width="326.34" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="307.92" y="831.00" text-anchor="middle" dominant-baseline="middle" fill="#333">Backend::PresentQuad</text>
+        <text x="307.92" y="855.00" text-anchor="middle" dominant-baseline="middle" fill="#333">slot_mutex + AcquirePacing (1.77ms)</text>
+      </g>
+      <g class="node default" id="Q" data-id="Q" data-look="classic">
+        <rect x="239.95" y="573.00" width="392.59" height="78.00" fill="white" stroke="#333" stroke-width="1.00" stroke-linejoin="round" />
+        <text x="436.25" y="600.00" text-anchor="middle" dominant-baseline="middle" fill="#333">3. NativeXRenderer Thread</text>
+        <text x="436.25" y="624.00" text-anchor="middle" dominant-baseline="middle" fill="#333">CommandQueue SPSC (4096) [SWAPPABLE]</text>
+      </g>
+    </g>
+    <g class="edgeLabels">
+      <rect x="547.50" y="136.00" width="72.02" height="28.00" fill="white" />
+      <text x="583.51" y="150.00" text-anchor="middle" dominant-baseline="middle" fill="#333">PM4 ring</text>
+      <rect x="181.41" y="197.50" width="60.48" height="28.00" fill="white" />
+      <text x="211.64" y="211.50" text-anchor="middle" dominant-baseline="middle" fill="#333">Publish</text>
+      <rect x="280.00" y="540.00" width="65.80" height="28.00" fill="white" />
+      <text x="312.90" y="554.00" text-anchor="middle" dominant-baseline="middle" fill="#333">WaitIdle</text>
+      <rect x="520.12" y="799.83" width="88.91" height="28.00" fill="white" />
+      <text x="564.58" y="813.83" text-anchor="middle" dominant-baseline="middle" fill="#333">1 CB/frame</text>
+      <rect x="255.00" y="944.50" width="105.83" height="28.00" fill="white" />
+      <text x="307.92" y="958.50" text-anchor="middle" dominant-baseline="middle" fill="#333">nextDrawable</text>
+    </g>
+  </g>
+</svg>

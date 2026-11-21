@@ -2,6 +2,9 @@
 """Reclaim regenerable cosmicR / gpu-bridge storage.
 
 Default is dry-run. Pass --apply to delete.
+Use --artifacts-only for managed run retention: abandoned runs after two
+hours, images after one day, and GPU dumps, packed writes, and logs after
+seven days. Summaries and pinned baseline runs are retained.
 
 Policy (also in AGENTS.md + .cursor/rules/provenance-storage.mdc):
   - Never delete: game/, generated PPC, active build binary trees wholesale,
@@ -20,13 +23,232 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import fcntl
+import json
 import os
 import shutil
+import stat
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER_BRIDGE = Path.home() / "Projects" / "cosmicR-gpu-runner" / ".gpu-bridge"
+DAY = 24 * 60 * 60
+ABANDONED_AFTER = 2 * 60 * 60
+PINNED_RUNS = {
+    "20261111T234445Z-amazon-spin-control-15ae14",
+    "20261113T032200Z-amazon-next-aa-vertex-combo-180-f4a90a",
+    "20261120T041455Z-metal-native-1440p-direct-resolve-d3d12d",
+    "20261120T043835Z-metal-native-1440p-direct-resolve-df75d8",
+    "20261120T132525Z-metal-native-1440p-bandwidth-5903b8",
+}
+IMAGE_SUFFIXES = {".ppm", ".png", ".bgra", ".rgba", ".bmp", ".jpg", ".jpeg", ".tiff", ".webp"}
+GPU_SUFFIXES = {".packed", ".writes", ".r8", ".rgba8", ".r32f", ".bc1", ".bc3"}
+LOG_SUFFIXES = {".log", ".jsonl", ".xml"}
+
+
+def abandoned_run(run: Path, cutoff: float) -> bool:
+    if run.name in PINNED_RUNS or run.is_symlink() or not run.is_dir():
+        return False
+    if (run / "summary.json").exists():
+        return False
+    manifest_path = run / "manifest.json"
+    receipt_path = run / "launch.json"
+    try:
+        if max(run.stat().st_mtime, manifest_path.stat().st_mtime) > cutoff:
+            return False
+        manifest = json.loads(manifest_path.read_text())
+        if manifest["id"] != run.name or manifest["status"] != "preparing":
+            return False
+        if manifest.get("started_at", 0) > cutoff:
+            return False
+        if receipt_path.is_file():
+            if receipt_path.stat().st_mtime > cutoff:
+                return False
+            pid = json.loads(receipt_path.read_text()).get("pid")
+            if type(pid) is int and pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    return False  # A game process may outlive its runner.
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def reap_abandoned_runs(apply: bool) -> int:
+    runs = ROOT / "out" / "runs"
+    if not runs.is_dir() or runs.resolve() != runs:
+        return 0
+    with (runs / ".runner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        cutoff = time.time() - ABANDONED_AFTER
+        expired = [run for run in sorted(runs.iterdir()) if abandoned_run(run, cutoff)]
+        if not expired:
+            return 0
+        before = shutil.disk_usage(ROOT).free
+        removed = set()
+        print(f"[{'APPLY' if apply else 'DRY-RUN'}] {len(expired)} abandoned managed runs", flush=True)
+        for run in expired:
+            print(f"  {run}", flush=True)
+            if not apply:
+                continue
+            try:
+                shutil.rmtree(run)
+            except OSError as error:
+                print(f"skip {run}: {error}", file=sys.stderr)
+            else:
+                removed.add(run)
+        if not apply:
+            return 0
+
+        latest = runs / "latest.json"
+        try:
+            latest_run = Path(json.loads(latest.read_text())["directory"])
+        except (OSError, ValueError, KeyError, TypeError):
+            latest_run = None
+        if latest_run in removed:
+            newest = next((run for run in sorted(runs.iterdir(), reverse=True)
+                           if not run.is_symlink() and (run / "manifest.json").is_file()), None)
+            if newest is None:
+                latest.unlink()
+            else:
+                temp = latest.with_suffix(f".tmp.{os.getpid()}")
+                temp.write_text(json.dumps({"directory": str(newest)}) + "\n")
+                temp.replace(latest)
+        delta = shutil.disk_usage(ROOT).free - before
+        print(f"Removed {len(removed)} abandoned runs; free-space change {delta:+,} bytes")
+        return int(len(expired) != len(removed))
+
+
+def retained_run_artifacts(now: float, *, backfill: bool = False, keep_runs=()):
+    runs = ROOT / "out" / "runs"
+    if not runs.is_dir() or runs.resolve() != runs:
+        return
+    image_cutoff = now if backfill else now - DAY
+    dump_cutoff = now if backfill else now - 7 * DAY
+    protected = PINNED_RUNS.union(keep_runs)
+    for run in sorted(runs.iterdir()):
+        if run.name in protected or run.is_symlink() or not run.is_dir():
+            continue
+        try:
+            summary = run / "summary.json"
+            if summary.is_symlink() or summary.stat().st_mtime > image_cutoff:
+                continue
+            manifest = json.loads((run / "manifest.json").read_text())
+            if not isinstance(manifest, dict) or manifest.get("status") not in {"captured", "failed"}:
+                continue
+            ended = manifest.get("ended_at", summary.stat().st_mtime)
+            if not isinstance(ended, (int, float)) or ended > image_cutoff:
+                continue
+        except (OSError, ValueError):
+            continue
+        for parent, dirs, names in os.walk(run):
+            parent = Path(parent)
+            for name in dirs[:]:
+                path = parent / name
+                if path.is_symlink() or path.suffix.lower() not in {".trace", ".gputrace"}:
+                    continue
+                # Treat capture bundles as indivisible and leave replay trace files alone.
+                dirs.remove(name)
+                try:
+                    expired = path.stat().st_mtime <= dump_cutoff
+                except FileNotFoundError:
+                    continue
+                if ended <= dump_cutoff and expired:
+                    yield path, "GPU dumps", du_bytes(path)
+            for name in names:
+                path = parent / name
+                suffix = path.suffix.lower()
+                if suffix == ".gz":
+                    suffix = path.with_suffix("").suffix.lower()
+                if suffix in IMAGE_SUFFIXES:
+                    category, cutoff = "Images", image_cutoff
+                elif suffix in GPU_SUFFIXES:
+                    category, cutoff = "GPU dumps and packed writes", dump_cutoff
+                elif suffix in LOG_SUFFIXES:
+                    category, cutoff = "Logs and telemetry", dump_cutoff
+                else:
+                    continue
+                if ended > cutoff:
+                    continue
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_mtime <= cutoff:
+                    yield path, category, info.st_size
+
+
+def run_artifact_gc(apply: bool, *, backfill: bool = False, keep_runs=()) -> int:
+    if not (ROOT / "out" / "runs").is_dir():
+        return 0
+    now = time.time()
+    candidates = list(retained_run_artifacts(now, backfill=backfill, keep_runs=keep_runs))
+    counts = Counter()
+    sizes = Counter()
+    for _, category, size in candidates:
+        counts[category] += 1
+        sizes[category] += size
+    mode = "backfill" if backfill else "retention"
+    print(f"[{'APPLY' if apply else 'DRY-RUN'}] Managed run artifacts ({mode})")
+    for category in sorted(counts):
+        print(f"  {category}: {counts[category]:,} paths, ~{fmt(sizes[category])}")
+    if not apply:
+        print("Add --apply to delete.")
+        return 0
+
+    before = shutil.disk_usage(ROOT).free
+    removed = failed = 0
+    for path, category, _ in candidates:
+        try:
+            if path.resolve() != path:
+                continue
+            cutoff = now if backfill else now - (DAY if category == "Images" else 7 * DAY)
+            if path.lstat().st_mtime > cutoff:
+                continue
+            if category == "GPU dumps":
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"skip {path}: {error}", file=sys.stderr)
+            failed += 1
+    delta = shutil.disk_usage(ROOT).free - before
+    print(f"Removed {removed:,} paths; {failed:,} failed; free-space change {delta:+,} bytes")
+    return int(failed != 0)
+
+
+def daily_artifact_gc() -> int:
+    abandoned_status = reap_abandoned_runs(apply=True)
+    stamp = ROOT / "out" / ".artifact-gc-stamp"
+    try:
+        if time.time() - stamp.stat().st_mtime < DAY:
+            return abandoned_status
+    except FileNotFoundError:
+        pass
+    with stamp.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return abandoned_status
+        if stamp.exists() and time.time() - stamp.stat().st_mtime < DAY:
+            return abandoned_status
+        status = run_artifact_gc(apply=True)
+        if status == 0:
+            stamp.touch()
+        return max(status, abandoned_status)
 
 
 def du_bytes(path: Path) -> int:
@@ -85,6 +307,8 @@ def plan_deletes(keep_logs: int, keep_jobs: int, keep_routes: int, *, include_br
     for trace in ROOT.glob("out/**/*.trace"):
         # Instruments stores a directory bundle. Replay inputs use the same
         # suffix, but are irreplaceable files and must never be GC candidates.
+        if (ROOT / "out" / "runs") in trace.parents:
+            continue  # Managed runs use age-based retention.
         if trace.is_dir() and not trace.is_symlink():
             targets.append(trace)
 
@@ -139,10 +363,30 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--apply", action="store_true", help="Actually delete")
     ap.add_argument("--repo-only", action="store_true", help="Leave sibling gpu-runner jobs and routes untouched")
+    ap.add_argument("--artifacts-only", action="store_true", help="Only collect expired managed-run artifacts")
+    ap.add_argument("--daily", action="store_true",
+                    help="Check abandoned runs now and other managed artifacts at most once per day")
+    ap.add_argument("--backfill", action="store_true",
+                    help="One-time collection of managed run artifacts regardless of age")
+    ap.add_argument("--keep-run", action="append", default=[], metavar="RUN_ID",
+                    help="Preserve this run during a backfill (repeatable)")
     ap.add_argument("--keep-logs", type=int, default=15)
     ap.add_argument("--keep-jobs", type=int, default=20)
     ap.add_argument("--keep-routes", type=int, default=10)
     args = ap.parse_args()
+    if args.keep_run and not args.backfill:
+        ap.error("--keep-run requires --backfill")
+    if args.backfill:
+        if not args.artifacts_only or args.daily:
+            ap.error("--backfill requires --artifacts-only and cannot be combined with --daily")
+        return run_artifact_gc(args.apply, backfill=True, keep_runs=args.keep_run)
+    if args.daily:
+        if not (args.artifacts_only and args.apply):
+            ap.error("--daily requires --artifacts-only --apply")
+        return daily_artifact_gc()
+    artifact_status = max(reap_abandoned_runs(args.apply), run_artifact_gc(args.apply))
+    if args.artifacts_only:
+        return artifact_status
 
     targets = plan_deletes(args.keep_logs, args.keep_jobs, args.keep_routes, include_bridge=not args.repo_only)
     total = sum(du_bytes(t) for t in targets)
@@ -169,7 +413,7 @@ def main() -> int:
         freed += n
         print(f"removed {t}")
     print(f"Freed ~{fmt(freed)}")
-    return 0
+    return artifact_status
 
 
 if __name__ == "__main__":

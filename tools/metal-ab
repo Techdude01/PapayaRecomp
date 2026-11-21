@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Compact A/B comparison of two Native Metal runs in out/runs/."""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNS = ROOT / "out/runs"
+
+
+def is_valid_run(p: Path) -> bool:
+    s = p / "summary.json"
+    if not p.is_dir() or not s.is_file():
+        return False
+    try:
+        data = json.loads(s.read_text())
+        return bool(data.get("valid_capture")) and (p / "diagnostics/frame-timing.jsonl").is_file()
+    except Exception:
+        return False
+
+
+def valid_runs() -> list[Path]:
+    if not RUNS.is_dir():
+        return []
+    return sorted((p for p in RUNS.iterdir() if is_valid_run(p)), key=lambda p: p.name, reverse=True)
+
+
+def resolve_run(spec: str, exclude: Path | None = None) -> Path:
+    runs = valid_runs()
+    if spec == "latest":
+        if not runs:
+            raise FileNotFoundError("no valid runs in out/runs")
+        return runs[0]
+    if spec == "prev":
+        candidates = [r for r in runs if r != exclude] if exclude else runs[1:]
+        if not candidates:
+            raise FileNotFoundError("no previous valid run in out/runs")
+        if exclude and exclude in runs:
+            idx = runs.index(exclude)
+            if idx + 1 < len(runs):
+                return runs[idx + 1]
+        return candidates[0]
+    p = Path(spec).expanduser()
+    if p.is_dir():
+        return p.resolve()
+    cand = RUNS / spec
+    if cand.is_dir():
+        return cand.resolve()
+    matches = sorted(
+        (d for d in RUNS.iterdir() if d.is_dir() and (d.name.endswith(f"-{spec}") or d.name.endswith(spec))),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    if not matches:
+        raise FileNotFoundError(f"run not found: {spec}")
+    return matches[0].resolve()
+
+
+def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
+    summary = json.loads((run_dir / "summary.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text()) if (run_dir / "manifest.json").is_file() else {}
+    timing = summary.get("timing", {})
+    full_iv = timing.get("interval_ms", {})
+    trace = manifest.get("settings", {}).get("trace") or "-"
+    if trace != "-":
+        trace_p = Path(trace)
+        trace = f"{trace_p.parent.name}/{trace_p.name}"
+
+    heavy_rows = []
+    with (run_dir / "diagnostics/frame-timing.jsonl").open() as f:
+        for line in f:
+            r = json.loads(line)
+            if r.get("complete_present") and r.get("frame", -1) >= heavy_frame:
+                heavy_rows.append(r)
+    if not heavy_rows:
+        raise ValueError(f"{run_dir.name}: no complete_present frames >= {heavy_frame}")
+
+    heavy_frames = {r["frame"] for r in heavy_rows}
+    intervals = [r["interval_ms"] for r in heavy_rows]
+    heavy_mean = statistics.mean(intervals)
+    heavy_med = statistics.median(intervals)
+    heavy_fps = 1000.0 / heavy_mean if heavy_mean > 0 else 0.0
+    gpu_env = statistics.mean(
+        r.get("gpu_envelope_ms", r.get("executor_command_buffer_envelope_ms", r.get("gpu_execution_ms", 0.0)))
+        for r in heavy_rows
+    )
+    draw_cpu = statistics.mean(r.get("cpu_wall_ms_inclusive", {}).get("draw", 0.0) for r in heavy_rows)
+    present_cpu = statistics.mean(r.get("cpu_wall_ms_inclusive", {}).get("present", 0.0) for r in heavy_rows)
+
+    spans = []
+    enc_count = None
+    census_path = run_dir / "diagnostics/gpu-census.jsonl"
+    if census_path.is_file():
+        with census_path.open() as f:
+            for line in f:
+                rec = json.loads(line)
+                t = rec.get("type")
+                if t == "submission" and rec.get("presentation") is False and rec.get("frame") in heavy_frames:
+                    s_ns, e_ns = rec.get("gpu_start_ns", 0), rec.get("gpu_end_ns", 0)
+                    if s_ns > 0 and e_ns >= s_ns:
+                        spans.append((s_ns, e_ns))
+                elif t == "frame" and rec.get("frame") == enc_frame:
+                    enc_count = rec.get("encoder_count")
+
+    union_per_f = None
+    if spans:
+        spans.sort()
+        union_ns = 0
+        last_end = 0
+        for s_ns, e_ns in spans:
+            union_ns += max(0, e_ns - max(s_ns, last_end))
+            last_end = max(last_end, e_ns)
+        union_per_f = (union_ns / 1e6) / len(heavy_frames)
+
+    vis = run_dir / "diagnostics/gameplay-later.png"
+    vis_ok = vis.is_file() and vis.stat().st_size > 0
+    vis_str = f"ok({vis.stat().st_size // 1024}K)" if vis_ok else "MISSING"
+
+    return {
+        "name": run_dir.name,
+        "short": run_dir.name[-6:],
+        "trace": trace,
+        "full_mean": full_iv.get("mean", 0.0),
+        "full_med": full_iv.get("median", 0.0),
+        "full_fps": timing.get("aggregate_guest_present_fps", 0.0),
+        "n": len(heavy_rows),
+        "heavy_mean": heavy_mean,
+        "heavy_med": heavy_med,
+        "heavy_fps": heavy_fps,
+        "gpu_env": gpu_env,
+        "union_per_f": union_per_f,
+        "draw_cpu": draw_cpu,
+        "present_cpu": present_cpu,
+        "enc": enc_count,
+        "vis": vis_str,
+    }
+
+
+def fmt_delta(b: float | None, a: float | None, unit: str = "ms", prec: int = 3) -> str:
+    if b is None or a is None:
+        return "n/a"
+    d = b - a
+    return f"{d:+.{prec}f}{unit}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("run_b", nargs="?", default="latest", help="candidate run (default: latest)")
+    ap.add_argument("run_a", nargs="?", default="prev", help="baseline/control run (default: prev)")
+    ap.add_argument("--heavy-frame", type=int, default=4800, help="start frame for heavy gameplay slice (default: 4800)")
+    ap.add_argument("--enc-frame", type=int, default=5200, help="frame for encoder count lookup (default: 5200)")
+    args = ap.parse_args()
+
+    try:
+        path_b = resolve_run(args.run_b)
+        path_a = resolve_run(args.run_a, exclude=path_b)
+        b = load_run(path_b, args.heavy_frame, args.enc_frame)
+        a = load_run(path_a, args.heavy_frame, args.enc_frame)
+    except Exception as exc:
+        print(f"metal-ab: {exc}", file=sys.stderr)
+        return 2
+
+    d_mean = b["heavy_mean"] - a["heavy_mean"]
+    d_med = b["heavy_med"] - a["heavy_med"]
+    d_env = b["gpu_env"] - a["gpu_env"]
+    d_union = (b["union_per_f"] - a["union_per_f"]) if (b["union_per_f"] is not None and a["union_per_f"] is not None) else None
+
+    if d_mean <= -0.05:
+        verdict = "ACCEPT"
+    elif d_env < 0 or (d_union is not None and d_union < 0) or d_med < 0:
+        verdict = "KEEP/MIXED"
+    else:
+        verdict = "REJECT"
+
+    ub = f"{b['union_per_f']:.3f}" if b["union_per_f"] is not None else "n/a"
+    ua = f"{a['union_per_f']:.3f}" if a["union_per_f"] is not None else "n/a"
+    eb = str(b["enc"]) if b["enc"] is not None else "n/a"
+    ea = str(a["enc"]) if a["enc"] is not None else "n/a"
+
+    print(f"B: {b['name']}  trace={b['trace']}")
+    print(f"A: {a['name']}  trace={a['trace']}")
+    print(f"{'Metric':<18} {'B ('+b['short']+')':>14} {'A ('+a['short']+')':>14} {'Delta (B-A)':>14}")
+    print(f"{'Full mean/med':<18} {b['full_mean']:>6.3f}/{b['full_med']:<6.3f} {a['full_mean']:>6.3f}/{a['full_med']:<6.3f} {fmt_delta(b['full_mean'], a['full_mean']):>14}")
+    print(f"{'Heavy mean(n=' + str(b['n']) + ')':<18} {b['heavy_mean']:>11.3f} ms {a['heavy_mean']:>11.3f} ms {fmt_delta(b['heavy_mean'], a['heavy_mean']):>14}")
+    print(f"{'Heavy med / FPS':<18} {b['heavy_med']:>6.3f}/{b['heavy_fps']:<5.1f}  {a['heavy_med']:>6.3f}/{a['heavy_fps']:<5.1f}  {fmt_delta(b['heavy_med'], a['heavy_med']):>14}")
+    print(f"{'GPU env / union/f':<18} {b['gpu_env']:>6.3f}/{ub:<6} {a['gpu_env']:>6.3f}/{ua:<6} {fmt_delta(b['gpu_env'], a['gpu_env'], ''):>6}/{fmt_delta(b['union_per_f'], a['union_per_f'], '')}")
+    print(f"{'CPU draw / pres':<18} {b['draw_cpu']:>6.3f}/{b['present_cpu']:<6.3f} {a['draw_cpu']:>6.3f}/{a['present_cpu']:<6.3f} {fmt_delta(b['draw_cpu'], a['draw_cpu']):>14}")
+    print(f"{'enc@' + str(args.enc_frame) + ' / vis':<18} {eb:>4}/{b['vis']:<9} {ea:>4}/{a['vis']:<9} {'':>14}")
+    print(f"VERDICT: {verdict} (heavy_mean_delta={d_mean:+.3f}ms, threshold=-0.050ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

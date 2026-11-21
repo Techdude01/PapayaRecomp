@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Compact encoder census table joining encoder-attribution.json and gpu-census.jsonl."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNS = ROOT / "out/runs"
+
+BREAK_REASONS = {
+    0: "init",
+    1: "attach",
+    2: "compute",
+    3: "p_clear",
+    4: "f_clear",
+    5: "crop",
+    6: "submit",
+    7: "other",
+}
+LOAD_MAP = {0: "D", 1: "L", 2: "C"}   # DontCare, Load, Clear
+STORE_MAP = {0: "D", 1: "S", 2: "M", 3: "R", 4: "S"}  # DontCare, Store, MSAA, Resolve, StoreAndMSAA
+FMT_MAP = {
+    0: "-",
+    10: "R8",
+    70: "RGBA8",
+    71: "RGBA8s",
+    80: "BGRA8",
+    81: "BGRA8s",
+    90: "BGR10A2",
+    115: "RGBA16F",
+    125: "RGBA32F",
+    252: "D32F",
+    255: "D24S8",
+    260: "D32FS8",
+}
+
+
+def resolve_run(spec: str) -> Path:
+    if spec == "latest":
+        runs = sorted((p for p in RUNS.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+        if not runs:
+            raise FileNotFoundError("no runs in out/runs")
+        return runs[0]
+    p = Path(spec).expanduser()
+    if p.is_dir():
+        return p.resolve()
+    cand = RUNS / spec
+    if cand.is_dir():
+        return cand.resolve()
+    matches = sorted(
+        (d for d in RUNS.iterdir() if d.is_dir() and (d.name.endswith(f"-{spec}") or d.name.endswith(spec))),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    if not matches:
+        raise FileNotFoundError(f"run not found: {spec}")
+    return matches[0].resolve()
+
+
+def fmt_name(code: int) -> str:
+    return FMT_MAP.get(code, str(code))
+
+
+def fmt_ls(load: list[int], store: list[int]) -> str:
+    l0 = LOAD_MAP.get(load[0], str(load[0])) if load else "?"
+    s0 = STORE_MAP.get(store[0], str(store[0])) if store else "?"
+    ld = LOAD_MAP.get(load[1], str(load[1])) if len(load) > 1 else "?"
+    sd = STORE_MAP.get(store[1], str(store[1])) if len(store) > 1 else "?"
+    return f"{l0}/{s0},{ld}/{sd}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("run_dir", nargs="?", default="latest", help="run dir, basename, suffix, or 'latest'")
+    ap.add_argument("--frame", type=int, default=None, help="frame number from gpu-census.jsonl")
+    ap.add_argument("--top", type=int, default=20, help="max encoders to display (default: 20)")
+    args = ap.parse_args()
+
+    try:
+        run_dir = resolve_run(args.run_dir)
+    except Exception as exc:
+        print(f"encoder-census: {exc}", file=sys.stderr)
+        return 2
+
+    ea_path = run_dir / "encoder-attribution.json"
+    if not ea_path.is_file():
+        ea_path = run_dir / "diagnostics/encoder-attribution.json"
+    ea = json.loads(ea_path.read_text()) if ea_path.is_file() else {}
+
+    attr_by_idx: dict[int, dict] = {}
+    for k, v in ea.get("gpu_active_ms_by_encoder", {}).items():
+        m = re.match(r"\[(\d+)\]", k)
+        if m:
+            attr_by_idx[int(m.group(1))] = v
+
+    frame_rec = None
+    census_path = run_dir / "diagnostics/gpu-census.jsonl"
+    if args.frame is not None and census_path.is_file():
+        with census_path.open() as f:
+            for line in f:
+                r = json.loads(line)
+                if r.get("type") == "frame" and r.get("frame") == args.frame:
+                    frame_rec = r
+                    break
+    if frame_rec is None and "representative_census" in ea:
+        rc = ea["representative_census"]
+        if args.frame is None or rc.get("frame") == args.frame:
+            frame_rec = rc
+    if frame_rec is None and census_path.is_file():
+        with census_path.open() as f:
+            for line in f:
+                r = json.loads(line)
+                if r.get("type") == "frame":
+                    frame_rec = r
+
+    if frame_rec is None:
+        print(f"encoder-census: no census frame found in {run_dir.name}", file=sys.stderr)
+        return 2
+
+    encoders = frame_rec.get("encoders", [])
+    rows = []
+    for idx, enc in enumerate(encoders):
+        a = attr_by_idx.get(idx)
+        rows.append((idx, enc, a))
+
+    if attr_by_idx:
+        rows.sort(key=lambda r: (r[2]["union"] if r[2] else -1.0), reverse=True)
+    rows = rows[: args.top]
+
+    print(f"Run: {run_dir.name}  frame={frame_rec.get('frame')}  encoders={len(encoders)}  top={len(rows)}")
+    print(f"{'idx':>3} {'union':>6} {'frag':>6} {'vert':>6} {'size':>10} {'formats':>15} {'msaa':>4} {'L/S(c,d)':>9} {'break'}")
+    for idx, enc, a in rows:
+        u = f"{a['union']:.3f}" if a else "-"
+        fr = f"{a.get('Fragment', 0.0):.3f}" if a else "-"
+        vt = f"{a.get('Vertex', 0.0):.3f}" if a else "-"
+        sz = f"{enc['size'][0]}x{enc['size'][1]}"
+        fmts = f"{fmt_name(enc.get('color_format', 0))}/{fmt_name(enc.get('depth_format', 0))}"
+        msaa = f"{enc.get('samples', 1)}x"
+        ls = fmt_ls(enc.get("load", []), enc.get("store", []))
+        brk = BREAK_REASONS.get(enc.get("break_reason", 7), str(enc.get("break_reason")))
+        print(f"{idx:>3} {u:>6} {fr:>6} {vt:>6} {sz:>10} {fmts:>15} {msaa:>4} {ls:>9} {brk}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

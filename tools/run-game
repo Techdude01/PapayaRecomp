@@ -194,6 +194,8 @@ def resolve_diagnostic_paths(profile: dict, directory: Path) -> None:
 def launch_environment(profile: dict, directory: Path, trace: Path, game: Path, build: Path) -> dict:
     env = {key: value for key, value in os.environ.items() if key not in LAUNCH_ENV}
     env.pop("PINK_CAPTURE_PROFILE", None)
+    if profile["cvars"].get("native_metal_capture_gameplay_frame"):
+        env["MTL_CAPTURE_ENABLED"] = "1"
     env.update({"PRESET": "mac-arm64-release", "BUILD_DIR": str(build), "OPEN_APP": str(build / "cosmicR.app"),
                 "REFRESH": str(profile["refresh"]), "RESOLUTION_SCALE": str(profile["scale"]),
                 "GAME_DATA_ROOT": str(game), "FULLSCREEN": str(profile["fullscreen"]).lower(),
@@ -975,9 +977,20 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             heavy_start = None
             while time.monotonic() < deadline:
                 if profile.get("metal_guest"):
+                    if profile["cvars"].get("native_metal_capture_gameplay_frame"):
+                        receipt_path = directory / "diagnostics/gpu-frame-capture.json"
+                        if receipt_path.exists():
+                            capture = read_json(receipt_path)
+                            if not capture.get("success"):
+                                raise ValueError(capture.get("error") or "Metal GPU frame capture failed")
+                            if not (directory / "diagnostics/gameplay.gputrace").exists():
+                                raise ValueError("Metal GPU frame capture receipt has no trace")
+                            manifest["gpu_frame_capture"] = capture
+                            manifest["status"] = "captured"
+                            break
                     target_presents = profile.get("metal_timing_presents", 0)
                     tail_presents = profile.get("metal_replay_tail_presents", 0)
-                    if target_presents or tail_presents:
+                    if target_presents or tail_presents or profile.get("metal_combined_capture"):
                         timing_path = directory / "diagnostics/frame-timing.jsonl"
                         if timing_path.exists():
                             lines = timing_path.read_text().splitlines()
@@ -1032,6 +1045,9 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                                     profile["cpu_sample_seconds"], profile["metal_trace_seconds"]) + 2)
                             if manifest["diagnostic_recording_complete"]:
                                 manifest["diagnostic_capture"]["end_frame"] = records[-1]["frame"]
+                                if not tail_presents and tracer.poll() is not None:
+                                    manifest["status"] = "captured"
+                                    break
                     if (profile.get("metal_replay_tail_presents") and
                             (not profile.get("metal_combined_capture") or manifest.get("diagnostic_recording_complete")) and
                             metal_replay_tail_ready(records, manifest.get("replay_completed_at_present"), profile["metal_replay_tail_presents"])):
@@ -1087,7 +1103,9 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                     print("Replay complete; recording the settled scene.", flush=True)
                 if error := input_trace_error(text):
                     raise ValueError(f"input trace failed: {error}")
-                if profile.get("metal_guest") and marker.exists() and not profile.get("metal_replay_tail_presents"):
+                if (profile.get("metal_guest") and marker.exists() and
+                        not profile.get("metal_replay_tail_presents") and not profile.get("metal_combined_capture") and
+                        not profile["cvars"].get("native_metal_capture_gameplay_frame")):
                     manifest["status"] = "captured"
                     break
                 capture = directory / "intervals.csv"
@@ -1198,6 +1216,13 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                 except Exception:
                     pass
             valid_timing = bool(profile.get("metal_timing_presents") and manifest["status"] == "captured" and timing_summary and timing_summary["completed_presents"] >= profile["metal_timing_presents"])
+            if profile["cvars"].get("native_metal_capture_gameplay_frame"):
+                valid_timing = bool(manifest["status"] == "captured" and manifest.get("gpu_frame_capture", {}).get("success"))
+            if profile.get("metal_combined_capture") and not profile.get("metal_replay_tail_presents"):
+                valid_timing = bool(manifest["status"] == "captured" and
+                                    manifest.get("diagnostic_recording_complete") and
+                                    manifest.get("metal_trace", {}).get("returncode") == 0 and
+                                    manifest.get("cpu_sample", {}).get("returncode") == 0)
             if tail := profile.get("metal_replay_tail_presents"):
                 valid_timing = bool(manifest.get("replay_tail_complete") and manifest["status"] == "captured" and
                                     marker.exists() and result.exists() and read_json(result).get("success") and
@@ -1411,6 +1436,7 @@ def main() -> int:
         p = sub.add_parser(name, help="print settings without launching" if name == "plan" else "launch one managed profile")
         p.add_argument("profile", choices=profiles())
         p.add_argument("--trace", type=lambda s: Path(s).expanduser().resolve(), help="override the profile's recorded route")
+        p.add_argument("--cvar", action="append", default=[], metavar="K=V", help="override a profile cvar in memory")
         p.add_argument("--game-data", type=lambda s: Path(s).expanduser().resolve(), default=ROOT / "game")
         p.add_argument("--build-dir", type=lambda s: Path(s).expanduser().resolve(), default=BUILD)
     p = sub.add_parser("summary", help="summarize saved artifacts")
@@ -1425,6 +1451,21 @@ def main() -> int:
                 print(f"{name:18} {profile['description']}")
         elif args.command in ("plan", "run"):
             profile = profiles()[args.profile]
+            for item in args.cvar:
+                if "=" not in item:
+                    raise ValueError(f"invalid --cvar {item!r}; expected key=value")
+                k, v = item.split("=", 1)
+                if v == "true":
+                    parsed: object = True
+                elif v == "false":
+                    parsed = False
+                elif re.fullmatch(r"-?\d+", v):
+                    parsed = int(v)
+                elif re.fullmatch(r"-?\d+\.\d+", v):
+                    parsed = float(v)
+                else:
+                    parsed = v
+                profile["cvars"][k] = parsed
             metal_probe = profile.get("metal_lifecycle_probe", False)
             if args.trace is None and not metal_probe:
                 args.trace = (ROOT / profile["trace"]).resolve()
@@ -1441,12 +1482,21 @@ def main() -> int:
                             game_verification=False)
             print(json.dumps(plan, indent=2), flush=True)
             if args.command == "run":
-                return run_profile(args.profile, profile, args)
+                status = run_profile(args.profile, profile, args)
+                if not profile["visible"]:
+                    try:
+                        subprocess.run([str(ROOT / "tools/storage-gc"), "--artifacts-only",
+                                        "--apply", "--daily"], check=True)
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f"run-game: artifact cleanup failed: {error}", file=sys.stderr)
+                return status
         elif args.command == "summary":
             directory = resolve_directory(args.directory)
             manifest = read_json(directory / "manifest.json")
+            saved_summary = directory / "summary.json"
             print(json.dumps({"profile": manifest["profile"], "status": manifest["status"],
-                              "summary": textured_draw_probe_summary(directory, manifest) if manifest["settings"].get("textured_draw_probe") else
+                              "summary": read_json(saved_summary) if saved_summary.is_file() else
+                              textured_draw_probe_summary(directory, manifest) if manifest["settings"].get("textured_draw_probe") else
                               single_draw_summary(directory, manifest) if manifest["settings"].get("single_draw_fixture") else inspect_capture(directory, manifest)}, indent=2))
         else:
             result = compare(resolve_directory(args.control), resolve_directory(args.candidate))

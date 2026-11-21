@@ -17,7 +17,7 @@ Static recompilation of *Ben 10: Ultimate Alien — Cosmic Destruction* (Xbox 36
 | :--- | :--- |
 | `src/` | App entry, launcher/settings, Native Metal renderer (`native_metal_*`), NativeX Ben 10 seam |
 | `codegen/` | ReXGlue codegen config (`*.toml`) |
-| `tools/` | Runner (`run-game`), `verify-game`, `package-app`, `bench-verdict`, `storage-gc`, focused tests |
+| `tools/` | Runner (`run-game`, `run-cvar`), `metal-ab`, `metal-test`, `encoder-census`, `verify-game`, `package-app`, `storage-gc` |
 | `docs/` | Current build, run, architecture, benchmarking, and debugging guides (`docs/archive/` = historical) |
 | `external/rexglue-sdk/` | Pinned ReXGlue submodule (`docs/rexglue-pin.md`) |
 | `game/`, `generated/`, `out/`, `evidence/`, `external/nativex/` | Ignored local inputs, derived codegen, run outputs, and read-only evidence |
@@ -28,8 +28,9 @@ Static recompilation of *Ben 10: Ultimate Alien — Cosmic Destruction* (Xbox 36
 - **Build:** `cmake --preset mac-arm64-release && cmake --build --preset mac-arm64-release`
 - **Regenerate PPC codegen:** `cmake --build build --target cosmic_destruct_codegen`
 - **Run / replay / benchmark:** `tools/run-game list` → `tools/run-game plan <profile>` → `tools/run-game run <profile>`
+- **Cvar A/B & Metal perf:** `tools/run-cvar <profile> --cvar k=v` · `tools/metal-ab [b] [a]` · `tools/encoder-census [run]`
+- **Metal unit tests:** `tools/metal-test [target...|all] [--no-build]`
 - **Package app:** `tools/package-app` (outputs `build/cosmicR.app`)
-- **Benchmark triage:** `tools/bench-verdict [arm_b_dir] [arm_a_dir]`
 - **Storage cleanup:** `tools/storage-gc` (dry-run), then `tools/storage-gc --apply`
 
 ## Active runtime & policy rules

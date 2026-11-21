@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Build and run Native Metal C++/ObjC++ unit tests with compact PASS/FAIL output."""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = ROOT / "out/build/mac-arm64-release"
+DEFAULT_TARGETS = [
+    "native_metal_backend_test",
+    "native_metal_guest_test",
+    "native_metal_resolve_sampling_test",
+]
+
+
+def discover_all_targets() -> list[str]:
+    text = (ROOT / "CMakeLists.txt").read_text()
+    return sorted(set(re.findall(r"add_executable\((native_metal_\w+_test)\b", text)))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("targets", nargs="*", help="test targets or 'all' (default: 3 core metal tests)")
+    ap.add_argument("--no-build", action="store_true", help="skip cmake build step")
+    ap.add_argument("--verbose", action="store_true", help="show full build/test output")
+    args = ap.parse_args()
+
+    if not args.targets:
+        targets = list(DEFAULT_TARGETS)
+    elif args.targets == ["all"]:
+        targets = discover_all_targets()
+    else:
+        targets = args.targets
+
+    if not args.no_build:
+        build_targets = ["cosmic_destruct", *targets]
+        cmd = ["cmake", "--build", "--preset", "mac-arm64-release", "--target", *build_targets]
+        t0 = time.monotonic()
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=not args.verbose, text=True)
+        dt = time.monotonic() - t0
+        if proc.returncode != 0:
+            print(f"BUILD FAIL ({dt:.2f}s)")
+            if not args.verbose:
+                combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                errs = [ln for ln in combined.splitlines() if "error:" in ln or "fatal error:" in ln]
+                for ln in (errs if errs else combined.splitlines()[-20:]):
+                    print(ln)
+            return proc.returncode
+        print(f"BUILD OK ({dt:.2f}s)")
+
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="metal-test-") as tmpdir:
+        for target in targets:
+            binary = BUILD_DIR / target
+            if not binary.is_file():
+                print(f"FAIL {target} (missing binary: {binary})")
+                failures += 1
+                continue
+            t0 = time.monotonic()
+            ev_dir = Path(tmpdir) / target
+            proc = subprocess.run([str(binary), str(ev_dir)], cwd=ROOT, capture_output=True, text=True)
+            dt = time.monotonic() - t0
+            if proc.returncode == 0:
+                print(f"PASS {target} ({dt:.2f}s)")
+                if args.verbose and proc.stdout.strip():
+                    print(proc.stdout.strip())
+            else:
+                print(f"FAIL {target} ({dt:.2f}s, exit={proc.returncode})")
+                failures += 1
+                out = (proc.stdout + "\n" + proc.stderr).strip()
+                if out:
+                    print("\n".join(out.splitlines()[-20:]))
+
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

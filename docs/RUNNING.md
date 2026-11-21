@@ -219,6 +219,21 @@ Interactive profiles save launch metadata but do not promise capture files or co
 the app remains running until you close it. `latest.json` points to the last launch. Keep the
 printed run directories for comparisons; do not use `latest` to identify both arms later.
 
+After hidden runs, the runner removes abandoned runs that have been inactive for
+two hours. It checks completed runs at most once per day and keeps their images
+for one day and GPU dumps, packed writes, and logs for seven days. Completed run
+manifests, saved summaries, replay inputs, and pinned baselines are retained.
+Use `tools/storage-gc --artifacts-only` to preview and add `--apply` to clean up
+without launching the game. For a one-time cleanup that ignores artifact age,
+add `--backfill`. Pass `--keep-run RUN_ID` for any additional run you want to
+keep during that backfill.
+
+Native Metal profiles with GPU census and frame timing enabled can be checked
+with `tools/metal-present-audit out/runs/<run-id>`. Add
+`--frames-out <new-file.jsonl>` to save the joined guest and drawable timeline.
+The audit reports callbacks still pending at the end of the capture and GPU
+command-buffer envelope union, which includes gaps inside command buffers.
+
 Hidden runs arm their own marker from their **unique copied trace path**, capture, then stop only
 their own receipt PID. Timeout/early exit produces a failed run with retained artifacts. No manual
 `watch-replay`, marker touching, background `&`, log-number guessing, or broad `pkill` is needed.

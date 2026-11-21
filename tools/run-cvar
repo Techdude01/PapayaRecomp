@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run or dry-run a tools/run-game profile with in-memory --cvar overrides."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUN_GAME = ROOT / "tools/run-game"
+LATEST_JSON = ROOT / "out/runs/latest.json"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("profile", help="base profile name from tools/run-profiles.toml")
+    ap.add_argument("--cvar", action="append", default=[], metavar="K=V", help="override cvar without mutating toml")
+    ap.add_argument("--trace", help="override replay trace path")
+    ap.add_argument("--dry-run", action="store_true", help="plan only, do not launch")
+    args = ap.parse_args()
+
+    cmd = [str(RUN_GAME), "plan" if args.dry_run else "run", args.profile]
+    for item in args.cvar:
+        cmd.extend(["--cvar", item])
+    if args.trace:
+        cmd.extend(["--trace", args.trace])
+
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    elapsed = time.monotonic() - t0
+
+    run_dir = "-"
+    trace_str = args.trace or "-"
+    m_art = re.search(r"^Artifacts:\s*(.+)$", proc.stdout, re.MULTILINE)
+    if m_art:
+        run_dir = m_art.group(1).strip()
+    elif args.dry_run:
+        run_dir = "(dry-run)"
+    elif LATEST_JSON.is_file():
+        try:
+            run_dir = json.loads(LATEST_JSON.read_text()).get("directory", "-")
+        except Exception:
+            pass
+
+    if trace_str == "-":
+        try:
+            plan_end = proc.stdout.find("\nArtifacts:")
+            plan_txt = proc.stdout[:plan_end] if plan_end != -1 else proc.stdout
+            plan_obj = json.loads(plan_txt)
+            if plan_obj.get("trace"):
+                trace_str = plan_obj["trace"]
+        except Exception:
+            pass
+
+    valid_capture = "n/a"
+    if not args.dry_run and run_dir not in ("-", "(dry-run)"):
+        summary_p = Path(run_dir) / "summary.json"
+        if summary_p.is_file():
+            try:
+                valid_capture = str(json.loads(summary_p.read_text()).get("valid_capture", "n/a"))
+            except Exception:
+                pass
+
+    ov_str = ", ".join(args.cvar) if args.cvar else "(none)"
+    print(f"profile: {args.profile}  cvars: {ov_str}")
+    print(f"trace:   {trace_str}")
+    print(f"run_dir: {run_dir}")
+    print(f"status:  valid_capture={valid_capture}  exit={proc.returncode}  elapsed={elapsed:.2f}s")
+
+    if proc.returncode != 0 and proc.stderr.strip():
+        print(proc.stderr.strip(), file=sys.stderr)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
