@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <native_x_renderer/native_x_renderer.h>
-#include <rex/system/xmemory.h>
+#include <rex/memory/mapped_ptr.h>
 
 namespace cosmic_destruct {
 

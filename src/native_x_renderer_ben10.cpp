@@ -2,17 +2,15 @@
 
 #include "native_x_renderer_ben10.h"
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
 
 #include <native_x_renderer/hooks.h>
 #include <native_x_renderer/native_x_renderer.h>
 
 #include <atomic>
 #include <cstring>
-#include <fmt/format.h>
 
 namespace cosmic_destruct {
 

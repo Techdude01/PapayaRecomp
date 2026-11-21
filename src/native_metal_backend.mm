@@ -1,6 +1,6 @@
 #include "native_metal_backend.h"
 #include "native_metal_census.h"
-#include <rex/cvar.h>
+#include "native_metal_settings.h"
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
@@ -22,11 +22,6 @@
 #if !__has_feature(objc_arc)
 #error "native_metal_backend.mm requires target-local ARC"
 #endif
-
-REXCVAR_DEFINE_UINT32(native_metal_pacing_depth, 2, "Performance",
-                      "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
-REXCVAR_DEFINE_BOOL(native_metal_metalfx, false, "Performance",
-                    "Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
 
 namespace cosmic::metal {
 namespace {
@@ -276,7 +271,7 @@ struct Backend::Impl {
   bool AcquirePacing(bool& reserved, std::string& error) {
     reserved = false;
     const uint32_t pacing_depth =
-        std::clamp<uint32_t>(REXCVAR_GET(native_metal_pacing_depth), 1u,
+        std::clamp<uint32_t>(GetNativeMetalSettings().pacing_depth.Get(), 1u,
                              static_cast<uint32_t>(kSlotCount));
     std::unique_lock<std::mutex> lock(book->mutex);
     const bool slot_ready = book->cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
@@ -356,8 +351,10 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.maximumDrawableCount = kSlotCount;
     layer.allowsNextDrawableTimeout = NO;  // Non-blocking acquisition; drops frame rather than stalling under slot_mutex.
     layer.presentsWithTransaction = NO;
+    auto present_mode = REX_SETTINGS().Find("nxr.present_mode");
     layer.displaySyncEnabled =
-        (rex::cvar::GetFlagByName("native_x_renderer_present_mode") == "vsync") ? YES : NO;
+        (present_mode.has_value() && present_mode.value() &&
+         present_mode.value()->GetText() == "vsync") ? YES : NO;
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
     layer.colorspace = nullptr;
@@ -632,7 +629,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     const uint32_t out_h = (letterbox_rect.size() >= 4 && letterbox_rect[3] >= 1.0f)
                                ? uint32_t(letterbox_rect[3] + 0.5f)
                                : impl_->height;
-    if (REXCVAR_GET(native_metal_metalfx) && capture.empty() && src_tex &&
+    if (GetNativeMetalSettings().metalfx.Get() && capture.empty() && src_tex &&
         src_tex.storageMode == MTLStorageModePrivate &&
         out_w > uint32_t(src_tex.width) && out_h > uint32_t(src_tex.height) &&
         [MTLFXSpatialScalerDescriptor supportsDevice:impl_->device]) {

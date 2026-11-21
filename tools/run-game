@@ -232,7 +232,7 @@ def validate_hidden_launch(argv: list[str], env: dict, diagnostics: Path) -> dic
     """Check the final assembled argv, not just profile overrides (last wins)."""
     effective = {}
     for arg in argv:
-        if not isinstance(arg, str) or not re.fullmatch(r"--[a-zA-Z0-9_]+=[^\x00\n]+", arg):
+        if not isinstance(arg, str) or not re.fullmatch(r"--[a-zA-Z0-9_.]+=[^\x00\n]+", arg):
             raise ValueError(f"offscreen capture launch: ambiguous/empty argument {arg!r}")
         key, value = arg[2:].split("=", 1)
         effective[key] = value
@@ -466,8 +466,10 @@ def inspect_capture(directory: Path, manifest: dict) -> dict:
     if profile.get("metal_trace_seconds", 0) and manifest.get("metal_trace", {}).get("returncode") != 0:
         issues.append("Instruments trace missing or failed; inspect metal-trace-command.log")
     process_log = directory / "process.log"
-    if process_log.exists() and "cvar: CLI11  parse error:" in process_log.read_text(errors="replace"):
-        issues.append("runtime rejected command-line settings; inspect process.log")
+    if process_log.exists():
+        log_text = process_log.read_text(errors="replace")
+        if "cvar: CLI11  parse error:" in log_text or "command line failed:" in log_text:
+            issues.append("runtime rejected command-line settings; inspect process.log")
     if metrics["rows"] != profile["frames"] or not metrics["contiguous"]:
         issues.append("incomplete or noncontiguous capture")
     if metrics["draw_min"] < profile["minimum_draws"] or metrics["draw_max"] > profile["maximum_draws"]:
@@ -1069,8 +1071,10 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                             write_json(receipt_path, {"command": command, "returncode": capture.returncode,
                                                     "stderr": capture.stderr, "exists": target.exists()})
                 process_log = directory / "process.log"
-                if process_log.exists() and "cvar: CLI11  parse error:" in process_log.read_text(errors="replace"):
-                    raise ValueError("runtime rejected command-line settings; inspect process.log")
+                if process_log.exists():
+                    log_text = process_log.read_text(errors="replace")
+                    if "cvar: CLI11  parse error:" in log_text or "command line failed:" in log_text:
+                        raise ValueError("runtime rejected command-line settings; inspect process.log")
                 if name == PINK_PROFILE:
                     manifest["storage_current"] = storage_check(update_investigation())
                 if profile.get("textured_draw_probe"):

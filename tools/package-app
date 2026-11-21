@@ -60,8 +60,12 @@ mkdir -p "$MACOS" "$RESOURCES" "$MACOS/vulkan/lib" "$MACOS/userdata" "$MACOS/log
 
 # Binary + runtime deps (Diligent volk needs libvulkan.1 next to the exe)
 cp "$BUILD/cosmic_destruct" "$MACOS/cosmicR"
-cp "$BUILD/librexruntime.dylib" "$MACOS/librexruntime.dylib"
-cp "$BUILD/librexgpu-xenos.dylib" "$MACOS/librexgpu-xenos.dylib"
+for dylib in "$ROOT/external/rexglue-sdk/out/mac-arm64"/lib*.dylib "$BUILD"/lib*.dylib; do
+  if [[ -f "$dylib" ]]; then
+    [[ "$dylib" != "$BUILD/"* ]] && cp "$dylib" "$BUILD/$(basename "$dylib")"
+    cp "$dylib" "$MACOS/$(basename "$dylib")"
+  fi
+done
 chmod +x "$MACOS/cosmicR"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"

@@ -372,32 +372,32 @@ LaunchPlan Store::BuildLaunchPlan() const {
       v.render_resolution == RenderResolution::Native720 ? "1" :
       v.render_resolution == RenderResolution::Native1080 ? "1.5" :
       v.render_resolution == RenderResolution::Native4K ? "3" : "2";
-  add(Field::RenderResolution, "native_x_renderer_resolution_scale", scale);
-  add(Field::OutputSize, "window_width", std::to_string(v.output_width));
-  add(Field::OutputSize, "window_height", std::to_string(v.output_height));
-  add(Field::Fullscreen, "fullscreen", v.fullscreen ? "true" : "false");
-  add(Field::Antialiasing, "native_x_renderer_antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
-  add(Field::FrameRateMode, "video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
-  add(Field::Vsync, "native_x_renderer_present_mode", v.vsync ? "vsync" : "mailbox");
+  add(Field::RenderResolution, "nxr.resolution_scale", scale);
+  add(Field::OutputSize, "ui.window_width", std::to_string(v.output_width));
+  add(Field::OutputSize, "ui.window_height", std::to_string(v.output_height));
+  add(Field::Fullscreen, "ui.fullscreen", v.fullscreen ? "true" : "false");
+  add(Field::Antialiasing, "nxr.antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
+  add(Field::FrameRateMode, "ui.video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
+  add(Field::Vsync, "nxr.present_mode", v.vsync ? "vsync" : "mailbox");
   if (v.graphics_backend == GraphicsBackend::Metal) {
-    add(Field::GraphicsBackend, "native_x_renderer", "true");
-    add(Field::GraphicsBackend, "native_x_renderer_backend", "metal");
-    add(Field::GraphicsBackend, "native_metal_guest", "true");
-    add(Field::GraphicsBackend, "native_metal_perf_profile", "full");
+    add(Field::GraphicsBackend, "nxr.enabled", "true");
+    add(Field::GraphicsBackend, "cosmic.backend", "metal");
+    add(Field::GraphicsBackend, "cosmic.metal_guest", "true");
+    add(Field::GraphicsBackend, "cosmic.metal_perf_profile", "full");
     const bool enable_mfx =
         v.metal_fx && (v.render_resolution == RenderResolution::Native1440 ||
                        v.render_resolution == RenderResolution::Native4K ||
                        v.render_resolution == RenderResolution::Native1080);
-    add(Field::MetalFx, "native_metal_metalfx", enable_mfx ? "true" : "false");
-    add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
-    add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
+    add(Field::MetalFx, "native_metal.metalfx", enable_mfx ? "true" : "false");
+    add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
+    add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));
   } else {
-    add(Field::GraphicsBackend, "native_x_renderer", "true");
-    add(Field::GraphicsBackend, "native_x_renderer_backend", "vulkan");
-    add(Field::GraphicsBackend, "native_metal_guest", "false");
+    add(Field::GraphicsBackend, "nxr.enabled", "true");
+    add(Field::GraphicsBackend, "cosmic.backend", "vulkan");
+    add(Field::GraphicsBackend, "cosmic.metal_guest", "false");
   }
-  add(Field::AudioMute, "audio_mute", v.audio_mute ? "true" : "false");
-  if (!v.game_data_root.empty()) add(Field::GameDataRoot, "game_data_root", v.game_data_root.string());
+  add(Field::AudioMute, "apu.mute", v.audio_mute ? "true" : "false");
+  if (!v.game_data_root.empty()) add(Field::GameDataRoot, "title.game_root", v.game_data_root.string());
   if (!Locked(session_, Field::MetalHud)) plan.metal_hud = v.metal_hud;
   return plan;
 }

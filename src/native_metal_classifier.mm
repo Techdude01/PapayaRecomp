@@ -1,20 +1,18 @@
 #include "native_metal_classifier.h"
-#include <rex/graphics/registers.h>
-#include <rex/graphics/util/draw.h>
-#include <rex/graphics/pipeline/texture/util.h>
-#include <rex/graphics/pipeline/texture/info.h>
+#include <rex/xenos/register.h>
+#include <rex/xenos/texture.h>
+#include "gpu/xenos/draw_state.h"
 #include <fstream>
 
 namespace cosmic::metal {
 
-namespace rg = rex::graphics;
-namespace reg = rex::graphics::reg;
-namespace x = rex::graphics::xenos;
-namespace tu = rg::texture_util;
+namespace reg = rex::xenos::reg;
+namespace x = rex::xenos;
+namespace tu = rex::xenos;
 
 std::vector<std::string> ClassifyCommand(
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs,
+    const rex::xenos::RegisterFile& regs,
     const uint8_t* /*guest_memory*/,
     const std::vector<ResolvedTexture>& /*resolved*/) {
   std::vector<std::string> errors;
@@ -111,8 +109,8 @@ std::vector<std::string> ClassifyCommand(
       }
 
       // Check rasterizer registers
-      if (regs.values[rg::XE_GPU_REG_PA_SC_WINDOW_OFFSET] != 0) {
-        errors.push_back("Nonzero PA_SC_WINDOW_OFFSET unsupported: 0x" + std::to_string(regs.values[rg::XE_GPU_REG_PA_SC_WINDOW_OFFSET]));
+      if (regs[x::Register::PA_SC_WINDOW_OFFSET] != 0) {
+        errors.push_back("Nonzero PA_SC_WINDOW_OFFSET unsupported: 0x" + std::to_string(regs[x::Register::PA_SC_WINDOW_OFFSET]));
       }
 
       // Check all active fetch textures
@@ -199,7 +197,7 @@ std::vector<std::string> ClassifyCommand(
 CommandSignature ExtractSignature(
     uint32_t sequence,
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs) {
+    const rex::xenos::RegisterFile& regs) {
   CommandSignature sig{};
   sig.sequence = sequence;
   sig.command_type = static_cast<uint8_t>(c.type);
@@ -248,7 +246,7 @@ bool WriteFailureReceipt(
     const std::filesystem::path& dir,
     uint32_t sequence,
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs,
+    const rex::xenos::RegisterFile& regs,
     const uint8_t* guest_memory,
     const std::vector<std::string>& errors,
     std::string& write_error) {
@@ -277,7 +275,7 @@ bool WriteFailureReceipt(
     }
     auto init = regs.Get<reg::VGT_DRAW_INITIATOR>();
     if (init.source_select == x::SourceSelect::kDMA) {
-      uint32_t dma_base = regs.values[rg::XE_GPU_REG_VGT_DMA_BASE];
+      uint32_t dma_base = regs[x::Register::VGT_DMA_BASE];
       size_t byte_count = init.num_indices * (init.index_size == x::IndexFormat::kInt16 ? 2 : 4);
       if (guest_memory && dma_base + byte_count <= (512u << 20)) {
         std::ofstream dma_file(dir / "dma-indices.bin", std::ios::binary);

@@ -7,8 +7,8 @@
 #include <unordered_map>
 #include <filesystem>
 #include <nlohmann/json.hpp>
-#include <rex/graphics/register_file.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/register.h>
+#include <rex/xenos/state.h>
 #include "commands.h"
 #include "native_metal_draw.h"
 
@@ -153,21 +153,21 @@ class SignatureTracker {
 // Pure read-only capability classifier: inspects all requirements and returns ALL missing/unsupported features.
 std::vector<std::string> ClassifyCommand(
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs,
+    const rex::xenos::RegisterFile& regs,
     const uint8_t* guest_memory,
     const std::vector<ResolvedTexture>& resolved);
 
 CommandSignature ExtractSignature(
     uint32_t sequence,
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs);
+    const rex::xenos::RegisterFile& regs);
 
 // Flushes a failure bundle to directory on failure, even when bulk evidence is disabled.
 bool WriteFailureReceipt(
     const std::filesystem::path& dir,
     uint32_t sequence,
     const native_x_renderer::Command& c,
-    const rex::graphics::RegisterFile& regs,
+    const rex::xenos::RegisterFile& regs,
     const uint8_t* guest_memory,
     const std::vector<std::string>& errors,
     std::string& write_error);

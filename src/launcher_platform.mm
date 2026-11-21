@@ -140,12 +140,15 @@ void RelaunchWithMetalHud(bool enable_metal_hud, bool skip_launcher) {
     NSArray* currentArgs = [[NSProcessInfo processInfo] arguments];
     for (NSUInteger i = 1; i < [currentArgs count]; ++i) {
       NSString* arg = [currentArgs objectAtIndex:i];
-      if (![arg hasPrefix:@"--cosmic_launcher="] && ![arg hasPrefix:@"--native_x_renderer="]) {
+      if (![arg hasPrefix:@"--cosmic_launcher="] &&
+          ![arg hasPrefix:@"--cosmic.launcher="] &&
+          ![arg hasPrefix:@"--native_x_renderer="] &&
+          ![arg hasPrefix:@"--nxr.enabled="]) {
         [args addObject:arg];
       }
     }
     if (skip_launcher) {
-      [args addObject:@"--cosmic_launcher=false"];
+      [args addObject:@"--cosmic.launcher=false"];
     }
 
     std::vector<char*> c_argv;
@@ -164,4 +167,53 @@ void RelaunchWithMetalHud(bool enable_metal_hud, bool skip_launcher) {
     exit(0);
   }
 }
+
+void* ContentViewFromNativeWindow(void* ns_window) {
+  if (!ns_window) return nullptr;
+  @autoreleasepool {
+    NSWindow* win = (__bridge NSWindow*)ns_window;
+    NSView* view = [win contentView];
+    return (__bridge void*)view;
+  }
+}
+
+void GetWindowSizes(void* ns_window, uint32_t& phys_w, uint32_t& phys_h,
+                    uint32_t& log_w, uint32_t& log_h) {
+  phys_w = phys_h = log_w = log_h = 0;
+  if (!ns_window) return;
+  @autoreleasepool {
+    NSWindow* win = (__bridge NSWindow*)ns_window;
+    NSView* view = [win contentView];
+    if (!view) return;
+    const NSRect bounds = [view bounds];
+    const NSRect backing = [view convertRectToBacking:bounds];
+    log_w = bounds.size.width > 0 ? static_cast<uint32_t>(bounds.size.width + 0.5) : 0;
+    log_h = bounds.size.height > 0 ? static_cast<uint32_t>(bounds.size.height + 0.5) : 0;
+    phys_w = backing.size.width > 0 ? static_cast<uint32_t>(backing.size.width + 0.5) : 0;
+    phys_h = backing.size.height > 0 ? static_cast<uint32_t>(backing.size.height + 0.5) : 0;
+  }
+}
+
+bool SetWindowLogicalSize(void* ns_window, uint32_t w, uint32_t h) {
+  if (!ns_window || w == 0 || h == 0) return false;
+  @autoreleasepool {
+    NSWindow* win = (__bridge NSWindow*)ns_window;
+    if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+      return true;
+    }
+    const NSPoint origin = [win frame].origin;
+    [win setContentSize:NSMakeSize(static_cast<CGFloat>(w), static_cast<CGFloat>(h))];
+    [win setFrameOrigin:origin];
+    return true;
+  }
+}
+
+void SetWindowTitle(void* ns_window, const char* title) {
+  if (!ns_window || !title) return;
+  @autoreleasepool {
+    NSWindow* win = (__bridge NSWindow*)ns_window;
+    [win setTitle:[NSString stringWithUTF8String:title]];
+  }
+}
+
 }  // namespace cosmic::launcher

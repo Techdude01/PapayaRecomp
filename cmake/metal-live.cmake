@@ -31,17 +31,19 @@ add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp src/native_me
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/dxbc_to_dxil_converter.cc"
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/metal_shader_converter.cc")
 foreach(part dxbc dxbc_translator dxbc_translator_alu dxbc_translator_fetch dxbc_translator_memexport dxbc_translator_om)
-    target_sources(cosmic_metal_shader PRIVATE "${REXSDK_DIR}/src/graphics/pipeline/shader/${part}.cpp")
+    target_sources(cosmic_metal_shader PRIVATE "${REXSDK_DIR}/src/gpu/xenos/pipeline/shader/${part}.cpp")
 endforeach()
 target_sources(cosmic_metal_shader PRIVATE "${REXSDK_DIR}/thirdparty/dxbc/DXBCChecksum.cpp")
-target_include_directories(cosmic_metal_shader PRIVATE "${REXSDK_DIR}" "${COSMICR_MACXENOS}" "${COSMICR_MACXENOS}/src"
+target_include_directories(cosmic_metal_shader PUBLIC "${REXSDK_DIR}/src"
+    PRIVATE "${REXSDK_DIR}" "${COSMICR_MACXENOS}" "${COSMICR_MACXENOS}/src"
     "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/projects/dxilconv/include"
     "${COSMICR_MACXENOS}/third_party/fmt/include" "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/include"
     "${COSMICR_MACXENOS}/third_party/DirectX-Headers/include" "${COSMICR_MACXENOS}/third_party/DirectX-Headers/include/wsl"
     "${COSMICR_METAL_IRCONVERTER_INC}")
-target_link_libraries(cosmic_metal_shader PUBLIC native_x_renderer_sdk PRIVATE xxHash::xxhash "${live_dxil}" "${live_msc}")
-target_precompile_headers(cosmic_metal_shader PRIVATE <rex/logging.h>)
+target_link_libraries(cosmic_metal_shader PUBLIC rex::sdk native_x_renderer_sdk PRIVATE xxHash::xxhash "${live_dxil}" "${live_msc}")
+target_precompile_headers(cosmic_metal_shader PRIVATE <rex/logging/log_category.h>)
 target_compile_features(cosmic_metal_shader PUBLIC cxx_std_23)
+target_compile_definitions(cosmic_metal_shader PRIVATE FMT_HEADER_ONLY=1)
 target_sources(cosmic_metal_shader PRIVATE src/native_metal_draw.mm src/native_metal_census.mm src/native_metal_deferred_clear.mm)
 set_source_files_properties(src/native_metal_draw.mm src/native_metal_census.mm src/native_metal_deferred_clear.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_PRECOMPILE_HEADERS ON)
 target_include_directories(cosmic_metal_shader PRIVATE "${REXSDK_DIR}/thirdparty/inja/third_party/include")

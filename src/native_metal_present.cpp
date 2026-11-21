@@ -1,6 +1,7 @@
 #include "native_metal_present.h"
-#include <rex/graphics/pipeline/texture/util.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/texture.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -10,7 +11,7 @@
 namespace cosmic::metal {
 bool DecodeFrontBuffer(const std::array<uint32_t,6>& words, uint32_t physical,
                        FrontBuffer& out, std::string& error) {
-  rex::graphics::xenos::xe_gpu_texture_fetch_t f{};
+  rex::xenos::TextureFetch f{};
   std::memcpy(&f,words.data(),sizeof(f));
   if (uint32_t(f.type)!=2 || uint32_t(f.format)!=6 || uint32_t(f.dimension)!=1 ||
       f.stacked || f.size_2d.stack_depth || f.num_format || f.exp_adjust ||
@@ -33,7 +34,7 @@ bool FrontBufferAddresses(const FrontBuffer& f,size_t size,std::vector<uint32_t>
   if (rel.empty()) {
     rel.resize(size_t(f.width)*f.height);
     for(uint32_t y=0;y<f.height;++y)for(uint32_t x=0;x<f.width;++x){
-      uint64_t offset=f.tiled?rex::graphics::texture_util::GetTiledOffset2D(x,y,f.pitch,2):(uint64_t(y)*f.pitch+x)*4;
+      uint64_t offset=f.tiled?rex::xenos::GetTiledOffset2D(x,y,f.pitch,2):(uint64_t(y)*f.pitch+x)*4;
       rel[size_t(y)*f.width+x]=uint32_t(offset);
     }
   }
@@ -62,10 +63,10 @@ bool ReadFrontBufferPixels(const FrontBuffer& f,std::span<const uint8_t> memory,
   const uint8_t* mem_ptr = memory.data();
   uint32_t* dst_words = reinterpret_cast<uint32_t*>(rgba.data());
   const size_t num_texels = addresses.size();
-  const auto endian = rex::graphics::xenos::Endian(f.endian);
+  const auto endian = rex::xenos::Endian(f.endian);
   for(size_t i=0;i<num_texels;++i){
     uint32_t v = *reinterpret_cast<const uint32_t*>(mem_ptr + addresses[i]);
-    dst_words[i] = rex::graphics::xenos::GpuSwap(v, endian);
+    dst_words[i] = rex::xenos::GPUSwap(v, endian);
   }
   return true;
 }

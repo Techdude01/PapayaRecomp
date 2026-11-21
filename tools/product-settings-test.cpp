@@ -1,6 +1,7 @@
 #include "product_settings.h"
 #include "settings_launch_overrides.h"
-#include <rex/cvar.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 #include <algorithm>
 #include <fstream>
@@ -13,11 +14,18 @@
 
 using namespace cosmic::settings;
 namespace fs = std::filesystem;
-// Test-only cvars exercise the real SDK registry without loading NativeX/GPU.
-REXCVAR_DEFINE_DOUBLE(native_x_renderer_resolution_scale, 1.0, "SettingsTest", "test render scale");
-REXCVAR_DEFINE_STRING(native_x_renderer_present_mode, "vsync", "SettingsTest", "test present mode");
-REXCVAR_DEFINE_DOUBLE(saved_launch_default_test, 60.0, "SettingsTest", "saved preference test");
-REXCVAR_DEFINE_DOUBLE(saved_launch_cli_test, 60.0, "SettingsTest", "explicit launch test");
+// Test-only settings exercise the real SDK registry without loading NativeX/GPU.
+namespace {
+class SettingsTestOwner final : public rex::SettingOwner {
+ public:
+  SettingsTestOwner() : rex::SettingOwner("") {}
+
+  REX_SETTING(double, nxr_resolution_scale, 1.0, "test render scale");
+  REX_SETTING(std::string, nxr_present_mode, "vsync", "test present mode");
+  REX_SETTING(double, saved_launch_default_test, 60.0, "saved preference test");
+  REX_SETTING(double, saved_launch_cli_test, 60.0, "explicit launch test");
+};
+}  // namespace
 static void Check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
@@ -41,12 +49,20 @@ struct Temporary {
 
 int main() {
   try {
+    SettingsTestOwner test_owner;
+    Check(REX_SETTINGS().Register(test_owner).has_value(), "failed to register test settings");
+    REX_SETTINGS().AddAlias("native_x_renderer_resolution_scale", "nxr_resolution_scale");
+    REX_SETTINGS().AddAlias("native_x_renderer_present_mode", "nxr_present_mode");
+    REX_SETTINGS().AddAlias("nxr.resolution_scale", "nxr_resolution_scale");
+    REX_SETTINGS().AddAlias("nxr.present_mode", "nxr_present_mode");
+
     Check(ApplySavedLaunchFlag("saved_launch_default_test", "120"), "saved preference rejected");
-    Check(rex::cvar::Query<double>("saved_launch_default_test") == 120, "saved preference must apply to default");
-    Check(rex::cvar::SetFlagFromCommandLine("saved_launch_cli_test", "180"), "CLI setup failed");
+    Check(test_owner.saved_launch_default_test.Get() == 120, "saved preference must apply to default");
+    Check(REX_SETTINGS().SetText(rex::SettingLayer::kCommandLine, "saved_launch_cli_test", "180").has_value(),
+          "CLI setup failed");
     Check(ApplySavedLaunchFlag("saved_launch_cli_test", "120"), "locked preference should be harmless");
-    Check(rex::cvar::Query<double>("saved_launch_cli_test") == 180, "saved preferences must not overwrite CLI cap");
-    Check(rex::cvar::GetFlagSource("saved_launch_cli_test") == rex::cvar::Source::kCommandLine,
+    Check(test_owner.saved_launch_cli_test.Get() == 180, "saved preferences must not overwrite CLI cap");
+    Check(test_owner.saved_launch_cli_test.GetLayer() == rex::SettingLayer::kCommandLine,
           "CLI ownership must survive saved preference loading");
     Temporary temp;
     Values baseline;
@@ -218,8 +234,10 @@ int main() {
     Check(!Has(ExplicitLaunchLocks(),Field::MetalHud), "launcher HUD capability locked visibility preference");
     if (saved_hud) setenv("MTL_HUD_ENABLED",saved_hud->c_str(),1); else unsetenv("MTL_HUD_ENABLED");
     if (saved_owner) setenv("COSMICR_HUD_CONTROL",saved_owner->c_str(),1); else unsetenv("COSMICR_HUD_CONTROL");
-    Check(rex::cvar::SetFlagFromCommandLine("native_x_renderer_resolution_scale", "2"), "real CLI source fixture rejected");
-    Check(rex::cvar::SetFlagFromCommandLine("native_x_renderer_present_mode", "mailbox"), "real present source fixture rejected");
+    Check(REX_SETTINGS().SetText(rex::SettingLayer::kCommandLine, "native_x_renderer_resolution_scale", "2").has_value(),
+          "real CLI source fixture rejected");
+    Check(REX_SETTINGS().SetText(rex::SettingLayer::kCommandLine, "native_x_renderer_present_mode", "mailbox").has_value(),
+          "real present source fixture rejected");
     const auto locks = ExplicitLaunchLocks();
     Check(Has(locks, Field::RenderResolution) && Has(locks, Field::Vsync), "SDK source priority not reflected in product locks");
     Store sdk_managed(temp.path / "sdk-managed.toml", baseline, {{}, locks});

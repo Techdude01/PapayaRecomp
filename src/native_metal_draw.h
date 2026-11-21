@@ -5,7 +5,8 @@
 #include <filesystem>
 #include <algorithm>
 #include <memory>
-#include <rex/graphics/register_file.h>
+#include <rex/xenos/register.h>
+#include <rex/xenos/fetch.h>
 #include "native_metal_shader.h"
 
 #if defined(__OBJC__)
@@ -66,15 +67,15 @@ struct DrawResult {
 // coverage-only replay with a white fragment shader. Mode 2 is for scratch
 // targets in native_metal_scene_coverage_test, never guest presentation.
 bool ExecuteDraw(void* device,void* queue,void* target,const uint8_t* memory,
-  const rex::graphics::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
+  const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
   uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,
   const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,bool verify_pixels=true,void* depth=nullptr,uint32_t diagnostic_mode=0,uint32_t render_scale=1);
 // Observed depth-only EDRAM mode: no PS, depth test off, stencil Always/Replace.
 bool ExecuteStencilDraw(void* device,void* queue,void* depth,const uint8_t* memory,
-  const rex::graphics::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
+  const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
   uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<InlineCopy>& copies,
   const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,uint32_t render_scale=1);
-bool LoadGuestTexture(void* device, const uint8_t* memory, const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+bool LoadGuestTexture(void* device, const uint8_t* memory, const rex::xenos::TextureFetch& fetch,
   const std::vector<ResolvedTexture>& resolved, const std::filesystem::path& dir, void*& out_texture,
   uint32_t& levels, std::string& error, bool debug_evidence=false);
 
@@ -89,9 +90,9 @@ void ClearTextureCache();
 float DepthUnorm24ToFloat(uint32_t z24);
 float DepthFloat24ToFloat(uint32_t f24);
 #if defined(__OBJC__)
-id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const rex::graphics::RegisterFile& regs, std::string& e);
+id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const rex::xenos::RegisterFile& regs, std::string& e);
 void* PrepareResolvedSampling(void* device,void* queue,const ResolvedTexture&,
                               uint32_t width,uint32_t height,std::string& error);
-id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const rex::graphics::RegisterFile& regs, size_t& out_offset, std::string& e);
+id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const rex::xenos::RegisterFile& regs, size_t& out_offset, std::string& e);
 #endif
 }

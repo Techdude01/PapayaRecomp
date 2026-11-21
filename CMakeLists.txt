@@ -36,7 +36,10 @@ if(NOT EXISTS "${COSMICR_GAME_DIR}/default.xex")
         "See docs/GAME-FILES.md.")
 endif()
 
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/rexglue.cmake")
+add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+rexglue_project(cosmic_destruct
+    OUTPUT_DIR generated/default
+    MANIFEST "${CMAKE_CURRENT_LIST_DIR}/codegen/cosmic_destruct_manifest.toml")
 
 
 # Sources
@@ -57,7 +60,7 @@ else()
     add_executable(cosmic_destruct ${COSMICDESTRUCT_SOURCES})
 endif()
 
-rexglue_setup_target(cosmic_destruct GPU_PLUGINS xenos)
+rexglue_setup_target(cosmic_destruct)
 target_link_libraries(cosmic_destruct PRIVATE native_x_renderer)
 
 if(APPLE)
@@ -232,7 +235,7 @@ add_library(cosmic_settings STATIC src/product_settings.cpp)
 target_include_directories(cosmic_settings PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src")
 target_link_libraries(cosmic_settings PRIVATE tomlplusplus)
 add_library(cosmic_settings_runtime STATIC src/settings_launch_overrides.cpp)
-target_link_libraries(cosmic_settings_runtime PUBLIC cosmic_settings PRIVATE rex::runtime)
+target_link_libraries(cosmic_settings_runtime PUBLIC cosmic_settings PRIVATE rex::sdk)
 target_link_libraries(cosmic_destruct PRIVATE cosmic_settings_runtime)
 include(cmake/game-manifest.cmake)
 add_library(cosmic_launcher STATIC src/launcher_model.cpp src/launcher_view.cpp
@@ -240,7 +243,7 @@ add_library(cosmic_launcher STATIC src/launcher_model.cpp src/launcher_view.cpp
 target_include_directories(cosmic_launcher PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src" PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/launcher-generated" "${REXSDK_DIR}/thirdparty/imgui"
     "${REXSDK_DIR}/thirdparty/inja/third_party/include")
-target_link_libraries(cosmic_launcher PUBLIC cosmic_settings_runtime PRIVATE rex::runtime "-framework AppKit" "-framework QuartzCore" "-framework WebKit")
+target_link_libraries(cosmic_launcher PUBLIC cosmic_settings_runtime PRIVATE rex::sdk "-framework AppKit" "-framework QuartzCore" "-framework WebKit")
 set_target_properties(cosmic_launcher PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
 target_link_libraries(cosmic_destruct PRIVATE cosmic_launcher)
 add_executable(launcher_test EXCLUDE_FROM_ALL tools/launcher-test.cpp)
@@ -248,7 +251,7 @@ add_executable(launcher_hud_test EXCLUDE_FROM_ALL tools/launcher-hud-test.mm)
 target_link_libraries(launcher_hud_test PRIVATE cosmic_launcher)
 target_link_options(launcher_hud_test PRIVATE -Wl,-dead_strip)
 set_target_properties(launcher_hud_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
-target_link_libraries(launcher_test PRIVATE cosmic_launcher rex::runtime)
+target_link_libraries(launcher_test PRIVATE cosmic_launcher rex::sdk)
 target_include_directories(launcher_test PRIVATE "${REXSDK_DIR}/thirdparty/imgui")
 if(APPLE)
     target_link_options(launcher_test PRIVATE -Wl,-dead_strip)
@@ -257,7 +260,7 @@ add_executable(product_settings_test EXCLUDE_FROM_ALL tools/product-settings-tes
 add_executable(game_data_paths_test EXCLUDE_FROM_ALL tools/game-data-paths-test.cpp)
 target_include_directories(game_data_paths_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(game_data_paths_test PRIVATE cxx_std_17)
-target_link_libraries(product_settings_test PRIVATE cosmic_settings_runtime rex::runtime)
+target_link_libraries(product_settings_test PRIVATE cosmic_settings_runtime rex::sdk)
 if(APPLE)
     target_link_options(product_settings_test PRIVATE -Wl,-dead_strip)
 endif()
@@ -270,7 +273,7 @@ target_include_directories(cosmic_destruct PRIVATE
 # into the host as well. That duplicates cvar registration and storage, so
 # command-line cvars (e.g. --fullscreen, --window_width) are applied to the
 # dylib's copy while the running Window code reads the host's defaults.
-# Access to rex::ui headers still comes transitively from rex::runtime; imgui
+# Access to rex::ui headers still comes transitively from rex::sdk; imgui
 # headers are not, so add only their include directory (headers, not objects).
 target_include_directories(cosmic_destruct PRIVATE
     ${REXSDK_DIR}/thirdparty/imgui
@@ -302,17 +305,17 @@ target_include_directories(native_dynamic_state_test PRIVATE
     $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,INCLUDE_DIRECTORIES>)
 target_compile_definitions(native_dynamic_state_test PRIVATE
     $<TARGET_PROPERTY:Diligent-GraphicsEngineVk-static,COMPILE_DEFINITIONS>)
-target_link_libraries(native_dynamic_state_test PRIVATE native_x_renderer rex::runtime)
+target_link_libraries(native_dynamic_state_test PRIVATE native_x_renderer rex::sdk)
 if(APPLE)
     target_link_options(native_dynamic_state_test PRIVATE -Wl,-dead_strip)
 endif()
 add_executable(register_debug_test EXCLUDE_FROM_ALL tools/register-debug-test.cpp)
-target_link_libraries(register_debug_test PRIVATE native_x_renderer rex::runtime)
+target_link_libraries(register_debug_test PRIVATE native_x_renderer rex::sdk)
 if(APPLE)
     target_link_options(register_debug_test PRIVATE -Wl,-dead_strip)
 endif()
 target_include_directories(native_draw_cache_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-target_link_libraries(native_draw_cache_test PRIVATE native_x_renderer rex::runtime)
+target_link_libraries(native_draw_cache_test PRIVATE native_x_renderer rex::sdk)
 if(APPLE)
     target_link_options(native_draw_cache_test PRIVATE -Wl,-dead_strip)
 endif()
@@ -323,8 +326,8 @@ add_executable(ben10_surface_profile_test
 target_include_directories(ben10_surface_profile_test PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/src"
     "${NATIVEX_ROOT}/NativeXRenderer/src")
-target_link_libraries(ben10_surface_profile_test PRIVATE native_x_renderer rex::runtime
-    Diligent-GraphicsEngineInterface Diligent-Common fmt::fmt)
+target_link_libraries(ben10_surface_profile_test PRIVATE native_x_renderer rex::sdk
+    Diligent-GraphicsEngineInterface Diligent-Common)
 if(APPLE)
     target_link_options(ben10_surface_profile_test PRIVATE -Wl,-dead_strip)
 endif()
@@ -334,13 +337,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/face-lod-shader-test.cpp")
     add_executable(face_lod_shader_test EXCLUDE_FROM_ALL tools/face-lod-shader-test.cpp
         "${NATIVEX_ROOT}/NativeXRenderer/src/spirv_patch.cpp")
     target_include_directories(face_lod_shader_test PRIVATE "${NATIVEX_ROOT}/NativeXRenderer/src")
-    target_link_libraries(face_lod_shader_test PRIVATE native_x_renderer_sdk rex::runtime)
+    target_link_libraries(face_lod_shader_test PRIVATE native_x_renderer_sdk rex::sdk)
     target_link_options(face_lod_shader_test PRIVATE -Wl,-dead_strip)
 endif()
 target_include_directories(native_shader_memory_test PRIVATE
     "${NATIVEX_ROOT}/NativeXRenderer/src")
-target_link_libraries(native_shader_memory_test PRIVATE native_x_renderer rex::runtime
-    Diligent-GraphicsEngineInterface Diligent-Common fmt::fmt)
+target_link_libraries(native_shader_memory_test PRIVATE native_x_renderer rex::sdk
+    Diligent-GraphicsEngineInterface Diligent-Common)
 if(APPLE)
     target_link_options(native_shader_memory_test PRIVATE -Wl,-dead_strip)
 endif()
@@ -351,7 +354,7 @@ add_executable(ben10_guest_read_test "${CMAKE_CURRENT_LIST_DIR}/tools/ben10-gues
 target_include_directories(ben10_guest_read_test PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/src"
     "${NATIVEX_ROOT}/NativeXRenderer/include")
-target_link_libraries(ben10_guest_read_test PRIVATE rex::runtime)
+target_link_libraries(ben10_guest_read_test PRIVATE rex::sdk)
 if(APPLE)
     target_link_options(ben10_guest_read_test PRIVATE -Wl,-dead_strip)
 endif()
