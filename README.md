@@ -129,7 +129,13 @@ Because translation is static, guest addresses are baked into the generated
 code. That is why the exact binary matters, and why new gameplay findings have
 to be fixed in the runtime rather than "worked around".
 
-## License
+## Attribution & License
 
-cosmicR's own source is BSD-3-Clause — see [LICENSE](LICENSE). Bundled or
-linked third-party components keep their own licenses; see [NOTICE.md](NOTICE.md).
+cosmicR builds on the work of several open-source projects and tools:
+
+- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** — static PowerPC recompiler and Xbox 360 runtime (BSD-3-Clause)
+- **[Xenia](https://github.com/xenia-project/xenia) / macXenos** — Xbox 360 kernel/Xenos models and DXBC→DXIL→Metal shader translation (BSD-3-Clause)
+- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — DXIL-to-Metal AIR runtime for the Native Metal backend
+- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)**, **NativeXRenderer / [DiligentCore](https://github.com/DiligentGraphics/DiligentEngine)**, **[xxHash](https://github.com/Cyan4973/xxHash)**, **[SDL3](https://github.com/libsdl-org/SDL)**, and supporting libraries
+
+cosmicR's own source is **BSD-3-Clause** — see [LICENSE](LICENSE). Full third-party notices, licenses, and distribution status are in [NOTICE.md](NOTICE.md) and [docs/dependencies.md](docs/dependencies.md).

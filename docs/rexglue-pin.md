@@ -1,6 +1,18 @@
 # ReXGlue SDK pin
 
-## Current local pin — 2026-11-12
+## Current local pin — 2026-11-20
+
+The parent repository pins `external/rexglue-sdk` to **`f11e96d2d81ceb347fda3290e2c731af485f84a3`** (`Add GetGammaRamp, input trace finalization, bulk constant writes, and diagnostics`), with a clean submodule working tree.
+
+Changes on top of `a716bdc`:
+- `GetGammaRamp()` + atomic `gamma_ramp_version_` in `CommandProcessor` / `GraphicsSystem` (used by Native Metal direct presentation)
+- Bulk shader-constant register copy in `ExecutePacketType0`
+- Clean `END` finalization and parent-directory creation in `InputTrace`
+- Optional face-LOD probe in `SpirvShaderTranslator` and `menu.ds` readability patch in `xboxkrnl_io.cpp`
+
+> **Before publishing cosmicR publicly:** `f11e96d` (and its ancestor commits back to `28ca7d9`) live on a local branch not yet pushed to `origin`. Push this branch to your public ReXGlue fork and update `.gitmodules` to point at that fork URL so `git clone --recurse-submodules` works cleanly for external users.
+
+## Previous local pin — 2026-11-12
 
 The parent records `a716bdca44ef8210d930bc8f091fef2229ef9f00`. This adds the
 existing default-off register-diagnostic helper on top of the UI checkpoint
