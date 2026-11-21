@@ -119,7 +119,7 @@ struct TextureViewSlot {
   ViewKey key{};
   id<MTLTexture> view = nil;
 };
-static std::array<TextureViewSlot, 1024> s_texture_views;
+static std::array<TextureViewSlot, 4096> s_texture_views;
 static uint64_t s_texture_access = 0;
 static std::mutex s_tex_cache_mutex;
 
@@ -527,7 +527,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::xe_gpu_texture_
  }
   if (it != s_tex_cache.end()) {
     RemoveTextureViews(it->second.texture);
-  } else if (s_tex_cache.size() >= 1024) {
+  } else if (s_tex_cache.size() >= 2048) {
     const auto oldest = std::min_element(s_tex_cache.begin(), s_tex_cache.end(),
         [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
     RemoveTextureViews(oldest->second.texture);
@@ -1082,7 +1082,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  const bool planar = is_planar;
  bool defer_draw=active_submission && !verify_pixels && !debug_evidence && !measure_samples;
  if(timing::active){if(defer_draw)++timing::active->draws_deferred;else ++timing::active->draws_synchronous;}
- constexpr size_t kVertexRingBytes=16u<<20;
+ constexpr size_t kVertexRingBytes=32u<<20;
  std::array<uint8_t,96> vertex_slots;
  size_t vertex_slot_count = 0;
  for (uint32_t group = 0; group < 3; ++group) {

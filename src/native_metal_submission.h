@@ -198,7 +198,7 @@ struct SubmissionBatch {
 
   static constexpr size_t kFrames=4;
   static constexpr size_t kIndexRingBytes = 4u << 20;
-  static constexpr size_t kConstantRingBytes = 16u << 20;
+  static constexpr size_t kConstantRingBytes = 32u << 20;
   size_t constant_ring_bytes = kConstantRingBytes;
   std::array<id<MTLCommandBuffer>,kFrames> pending{};
   std::array<id<MTLBuffer>,kFrames> vertices{};
