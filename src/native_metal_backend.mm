@@ -670,8 +670,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           ((src_tex.usage & impl_->metalfx_scaler.colorTextureUsage) ==
            impl_->metalfx_scaler.colorTextureUsage)) {
         impl_->metalfx_scaler.colorTexture = src_tex;
-        impl_->metalfx_scaler.inputContentWidth = source_width;
-        impl_->metalfx_scaler.inputContentHeight = source_height;
+        impl_->metalfx_scaler.inputContentWidth = in_w;
+        impl_->metalfx_scaler.inputContentHeight = in_h;
         impl_->metalfx_scaler.outputTexture = impl_->metalfx_output;
         [impl_->metalfx_scaler encodeToCommandBuffer:command];
         sample_tex = impl_->metalfx_output;

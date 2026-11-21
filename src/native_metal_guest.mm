@@ -741,25 +741,30 @@ struct GuestExecutor::Impl {
             c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,
             !fast_path||retain_all,need_measure,(__bridge void*)target,0,eff_scale))return false;
       }
+      const RenderScale eff_rs{eff_scale};
       if(result.pending||result.passing_samples){
         if(!fast_path || retain_all || track_msaa_clear_aliases) {
           timing::Scope edram_scope(timing::EdramUpdates);
-          cleared_edram.Update(EdramLayout(s),0,0,target.width/eff_scale,target.height/eff_scale,false);
+          cleared_edram.Update(EdramLayout(s),0,0,eff_rs.GuestCoord(uint32_t(target.width)),eff_rs.GuestCoord(uint32_t(target.height)),false);
         }
       }
-      if(query_active) query_samples += result.passing_samples/(eff_scale*eff_scale);
+      if(query_active) {
+        const uint64_t n = eff_rs.Num();
+        query_samples += (result.passing_samples * 4u) / (n * n);
+      }
       ++draws;return true;
     }
     const GuestSurface s0 = EffectiveSurface(c.surfaces[0]);
     const uint32_t draw_scale = SurfaceScale(TiledSurface(s0));
+    const RenderScale draw_rs{draw_scale};
     auto target=Existing(s0);
     bool undefined = !target;
     if(!target){
       target=Target(s0,error);if(!target)return false;
       uint32_t known_color;
       if (track_msaa_clear_aliases &&
-          cleared_edram.ReadUniformColor(EdramLayout(s0), target.width / draw_scale,
-                                        target.height / draw_scale, known_color)) {
+          cleared_edram.ReadUniformColor(EdramLayout(s0), draw_rs.GuestCoord(uint32_t(target.width)),
+                                        draw_rs.GuestCoord(uint32_t(target.height)), known_color)) {
         std::array<float,4> color;
         for (unsigned i = 0; i < color.size(); ++i)
           color[i] = float((known_color >> (i * 8)) & 255) / 255.0f;
@@ -769,12 +774,12 @@ struct GuestExecutor::Impl {
         undefined = false;
       }
       std::vector<uint32_t> inherited;
-      if((!fast_path || retain_all) && cleared_edram.Read(EdramLayout(s0),target.width/draw_scale,target.height/draw_scale,inherited)){
-        if(draw_scale==2){
+      if((!fast_path || retain_all) && cleared_edram.Read(EdramLayout(s0),draw_rs.GuestCoord(uint32_t(target.width)),draw_rs.GuestCoord(uint32_t(target.height)),inherited)){
+        if(draw_rs.IsScaled()){
           std::vector<uint32_t> host_words(target.width*target.height);
-          const size_t guest_width=target.width/draw_scale;
+          const size_t guest_width=draw_rs.GuestCoord(uint32_t(target.width));
           for(size_t y=0;y<target.height;++y)for(size_t x=0;x<target.width;++x)
-            host_words[y*target.width+x]=inherited[(y/draw_scale)*guest_width+x/draw_scale];
+            host_words[y*target.width+x]=inherited[draw_rs.GuestCoord(uint32_t(y))*guest_width+draw_rs.GuestCoord(uint32_t(x))];
           inherited=std::move(host_words);
         }
         auto upload=[device newBufferWithBytes:inherited.data() length:inherited.size()*4 options:MTLResourceStorageModeShared];
@@ -868,19 +873,24 @@ struct GuestExecutor::Impl {
     if(undefined && target.sampleCount==1 && result.changed_pixels!=target.width*target.height){error="draw left diagnostic sentinel/undefined destination texels; resolve/present prohibited";return false;}
     if((!fast_path || retain_all) && (result.pending||result.passing_samples)){
       timing::Scope edram_scope(timing::EdramUpdates);
-      cleared_edram.Update(EdramLayout(c.surfaces[0]),0,0,target.width/render_scale,target.height/render_scale,false);
+      const RenderScale rs{render_scale};
+      cleared_edram.Update(EdramLayout(c.surfaces[0]),0,0,rs.GuestCoord(uint32_t(target.width)),rs.GuestCoord(uint32_t(target.height)),false);
     }
     if (track_msaa_clear_aliases) {
-      cleared_edram.Update(EdramLayout(s0), 0, 0, target.width / draw_scale,
-                           target.height / draw_scale, false);
+      const RenderScale drs{draw_scale};
+      cleared_edram.Update(EdramLayout(s0), 0, 0, drs.GuestCoord(uint32_t(target.width)),
+                           drs.GuestCoord(uint32_t(target.height)), false);
       if (depth_tex) {
         const auto ds = EffectiveSurface(c.surfaces[4]);
-        const auto ds_scale = SurfaceScale(TiledSurface(ds));
-        cleared_edram.Update(EdramLayout(ds), 0, 0, depth_tex.width / ds_scale,
-                             depth_tex.height / ds_scale, false);
+        const RenderScale ds_rs{SurfaceScale(TiledSurface(ds))};
+        cleared_edram.Update(EdramLayout(ds), 0, 0, ds_rs.GuestCoord(uint32_t(depth_tex.width)),
+                             ds_rs.GuestCoord(uint32_t(depth_tex.height)), false);
       }
     }
-    if(query_active) query_samples += result.passing_samples/(render_scale*render_scale);
+    if(query_active){
+      const uint64_t n = RenderScale{render_scale}.Num();
+      query_samples += (result.passing_samples * 4u) / (n * n);
+    }
     ++draws;return true;
   }
   GuestSurface TiledSurface(GuestSurface s) const {
@@ -919,14 +929,16 @@ struct GuestExecutor::Impl {
     int32_t x=0,y=0,w=int32_t(full.width),h=int32_t(full.height);
     if(c.has_source_rect){x=c.source_rect[0];y=c.source_rect[1];w=c.source_rect[2]-x;h=c.source_rect[3]-y;}
     int32_t dx=c.has_dest_point?c.dest_point[0]:0,dy=c.has_dest_point?c.dest_point[1]:0;
-    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>source.width/color_scale||uint64_t(y)+h>source.height/color_scale||
-       (depth&&(uint64_t(x)+w>depth.width/depth_scale||uint64_t(y)+h>depth.height/depth_scale))||uint64_t(dx)+w>pitch||uint64_t(dy)+h>dh) {
+    const RenderScale color_rs{color_scale};
+    const RenderScale depth_rs{depth_scale};
+    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>color_rs.GuestCoord(uint32_t(source.width))||uint64_t(y)+h>color_rs.GuestCoord(uint32_t(source.height))||
+       (depth&&(uint64_t(x)+w>depth_rs.GuestCoord(uint32_t(depth.width))||uint64_t(y)+h>depth_rs.GuestCoord(uint32_t(depth.height))))||uint64_t(dx)+w>pitch||uint64_t(dy)+h>dh) {
       error="color resolve rectangle outside source/destination";return false;
     }
     Rect rect{uint32_t(x),uint32_t(y),uint32_t(w),uint32_t(h)};
     if (depth && fast_path && !retain_all && REXCVAR_GET(native_metal_discard_before_full_clear) &&
         submission.current_depth_target == depth && x == 0 && y == 0 &&
-        uint32_t(w)*depth_scale == depth.width && uint32_t(h)*depth_scale == depth.height) {
+        depth_rs.HostCoord(uint32_t(w)) == depth.width && depth_rs.HostCoord(uint32_t(h)) == depth.height) {
       submission.EndRender(true, true);
     }
     uint32_t base=c.dest_base&0x1fffffff;
@@ -966,7 +978,7 @@ struct GuestExecutor::Impl {
       if(target&&(target->width!=pitch||target->height!=dh||target->endian!=endian||target->render_scale!=color_scale)){error="resolved texture size/endian/scale changed";return false;}
       if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dh, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
-        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:backing_height*color_scale mipmapped:NO];
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:color_rs.HostCoord(backing_height) mipmapped:NO];
         td.storageMode=MTLStorageModePrivate;
         td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
         if (!REXCVAR_GET(native_metal_compressed_resolves) || source.sampleCount > 1 || sample > 0) {
@@ -1011,9 +1023,10 @@ struct GuestExecutor::Impl {
         target->ram_scatter_pending = true;
         target->ram_scatter_bytes = max_offset + 4;
       } else {
-        const Rect host_rect{uint32_t(x)*color_scale, uint32_t(y)*color_scale, uint32_t(w)*color_scale, uint32_t(h)*color_scale};
-        const uint32_t host_dx = uint32_t(dx) * color_scale;
-        const uint32_t host_dy = uint32_t(dy) * color_scale;
+        Rect host_rect{};
+        color_rs.Rectangle({uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h)}, host_rect);
+        const uint32_t host_dx = color_rs.HostCoord(uint32_t(dx));
+        const uint32_t host_dy = color_rs.HostCoord(uint32_t(dy));
         const bool can_single_resolve = (source.sampleCount == 1) && (sample <= 0) &&
             target_tex && (source.pixelFormat == target_tex.pixelFormat) &&
             (host_rect.x + host_rect.width <= source.width) && (host_rect.y + host_rect.height <= source.height) &&
@@ -1114,7 +1127,7 @@ struct GuestExecutor::Impl {
           bool coalesced = false;
           const uint32_t s_scale = color_scale;
           const uint32_t pitch_tiles = ((uint32_t(c.surfaces[0].pitch()) << (c.surfaces[0].msaa() >= 2)) + 79) / 80;
-          const uint32_t height_tiles = ((uint32_t(source.height / s_scale) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
+          const uint32_t height_tiles = ((RenderScale{s_scale}.GuestCoord(uint32_t(source.height)) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
           const uint32_t tile_count = pitch_tiles * height_tiles;
           if (!deferred_clears.RecordDeferredClearColor(source, c.color, c.surfaces[0].edram_base(), tile_count, coalesced)) {
             ok = false;
@@ -1127,7 +1140,7 @@ struct GuestExecutor::Impl {
           bool coalesced = false;
           const uint32_t s_scale = depth_scale;
           const uint32_t pitch_tiles = ((uint32_t(c.surfaces[4].pitch()) << (c.surfaces[4].msaa() >= 2)) + 79) / 80;
-          const uint32_t height_tiles = ((uint32_t(depth.height / s_scale) << (c.surfaces[4].msaa() >= 1)) + 15) / 16;
+          const uint32_t height_tiles = ((RenderScale{s_scale}.GuestCoord(uint32_t(depth.height)) << (c.surfaces[4].msaa() >= 1)) + 15) / 16;
           const uint32_t tile_count = pitch_tiles * height_tiles;
           if (!deferred_clears.RecordDeferredClearDepthStencil(depth, true, qz, true, c.clear_stencil, c.surfaces[4].edram_base(), tile_count, coalesced)) {
             ok = false;
@@ -1203,7 +1216,8 @@ struct GuestExecutor::Impl {
     int32_t x=0,y=0,w=int32_t(full.width),h=int32_t(full.height);
     if(c.has_source_rect){x=c.source_rect[0];y=c.source_rect[1];w=c.source_rect[2]-x;h=c.source_rect[3]-y;}
     int32_t dx=c.has_dest_point?c.dest_point[0]:0,dy=c.has_dest_point?c.dest_point[1]:0;
-    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>source.width/eff_scale||uint64_t(y)+h>source.height/eff_scale||
+    const RenderScale eff_rs{eff_scale};
+    if(x<0||y<0||w<=0||h<=0||dx<0||dy<0||uint64_t(x)+w>eff_rs.GuestCoord(uint32_t(source.width))||uint64_t(y)+h>eff_rs.GuestCoord(uint32_t(source.height))||
        uint64_t(dx)+w>pitch||uint64_t(dy)+h>dest_height) {
       error="depth resolve rectangle outside source/destination";return false;
     }
@@ -1256,7 +1270,7 @@ struct GuestExecutor::Impl {
       if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dest_height, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
         const MTLPixelFormat depth_fmt = use_blit_depth ? source.pixelFormat : MTLPixelFormatR32Float;
-        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth_fmt width:host_w height:backing_height*eff_scale mipmapped:NO];
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depth_fmt width:host_w height:eff_rs.HostCoord(backing_height) mipmapped:NO];
         td.storageMode=MTLStorageModePrivate;
         td.usage=use_blit_depth
             ? (MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView)
@@ -1290,9 +1304,10 @@ struct GuestExecutor::Impl {
       }
       if (use_blit_depth && target && target->texture &&
           ((__bridge id<MTLTexture>)target->texture).pixelFormat == source.pixelFormat) {
-        const Rect host_rect{uint32_t(x)*eff_scale, uint32_t(y)*eff_scale, uint32_t(w)*eff_scale, uint32_t(h)*eff_scale};
+        Rect host_rect{};
+        eff_rs.Rectangle({uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h)}, host_rect);
         if (!BlitResolveColorPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
-                                     target->texture, host_rect, uint32_t(dx)*eff_scale, uint32_t(dy)*eff_scale,
+                                     target->texture, host_rect, eff_rs.HostCoord(uint32_t(dx)), eff_rs.HostCoord(uint32_t(dy)),
                                      error, defer_depth)) return false;
       } else if (fast_path && !retain_all && !needs_immediate_depth_ram && source.sampleCount == 1 && target && target->texture) {
         if (!RenderResolveDepthPrivate((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
@@ -1461,8 +1476,8 @@ struct GuestExecutor::Impl {
         bool is_partial = false;
         for (uint32_t i=0; c.has_rect && i<5; ++i) {
           if (textures[i] && (c.rect[0]!=0 || c.rect[1]!=0 ||
-                             c.rect[2]!=int32_t(textures[i].width/scales[i]) ||
-                             c.rect[3]!=int32_t(textures[i].height/scales[i]))) is_partial = true;
+                             c.rect[2]!=int32_t(RenderScale{scales[i]}.GuestCoord(uint32_t(textures[i].width))) ||
+                             c.rect[3]!=int32_t(RenderScale{scales[i]}.GuestCoord(uint32_t(textures[i].height))))) is_partial = true;
         }
         if(is_partial) {
           int32_t rx = std::max(0, c.rect[0]);
@@ -1524,7 +1539,7 @@ struct GuestExecutor::Impl {
               bool coalesced = false;
               const uint32_t s_scale = scales[i];
               const uint32_t pitch_tiles = ((uint32_t(c.surfaces[i].pitch()) << (c.surfaces[i].msaa() >= 2)) + 79) / 80;
-              const uint32_t height_tiles = ((uint32_t(textures[i].height / s_scale) << (c.surfaces[i].msaa() >= 1)) + 15) / 16;
+              const uint32_t height_tiles = ((RenderScale{s_scale}.GuestCoord(uint32_t(textures[i].height)) << (c.surfaces[i].msaa() >= 1)) + 15) / 16;
               const uint32_t tile_count = pitch_tiles * height_tiles;
               if (i < 4) {
                 if (!deferred_clears.RecordDeferredClearColor(textures[i], c.color, c.surfaces[i].edram_base(), tile_count, coalesced)) {
@@ -1613,14 +1628,14 @@ struct GuestExecutor::Impl {
           if(!FinishBatchCommand(command,error,fast_path&&!retain_all))return false;
         }
         for(uint32_t i=0;i<5;++i)if(textures[i]){
-          const uint32_t s_scale = scales[i];
+          const RenderScale s_rs{scales[i]};
           if(i<4){
             timing::Scope book_scope(timing::ClearBookkeeping);
-            if(!RecordColorClear(c.surfaces[i],textures[i],{0,0,uint32_t(textures[i].width/s_scale),uint32_t(textures[i].height/s_scale)},c.color,error))return false;
+            if(!RecordColorClear(c.surfaces[i],textures[i],{0,0,s_rs.GuestCoord(uint32_t(textures[i].width)),s_rs.GuestCoord(uint32_t(textures[i].height))},c.color,error))return false;
           } else if(!fast_path || retain_all || track_msaa_clear_aliases) {
             timing::Scope edram_scope(timing::EdramUpdates);
             cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[i])),0,0,
-                                 textures[i].width/s_scale,textures[i].height/s_scale,false);
+                                 s_rs.GuestCoord(uint32_t(textures[i].width)),s_rs.GuestCoord(uint32_t(textures[i].height)),false);
           }
         }
         for(uint32_t i=0;i<4;++i) if(captures[i]) {
@@ -1656,8 +1671,8 @@ struct GuestExecutor::Impl {
           key.output_format = (c.dest_info >> 7) & 0x3f;
           key.endian_swap = c.dest_info & 7;
           key.has_copy_clear = (c.r[1] & 0x100) != 0;
-          const uint32_t scale = SurfaceScale(TiledSurface(c.surfaces[0]));
-          uint64_t pixels = uint64_t(key.dst_width) * key.dst_height * scale * scale;
+          const RenderScale crs{SurfaceScale(TiledSurface(c.surfaces[0]))};
+          uint64_t pixels = uint64_t(crs.HostCoord(key.dst_width)) * crs.HostCoord(key.dst_height);
           uint64_t tex_bytes = pixels * 4;
           uint64_t ram_bytes = uint64_t(c.dest_pitch & 0x3fff) * key.dst_height;
           census->RecordResolve(timing_frame, key, pixels, tex_bytes, ram_bytes);
@@ -1894,7 +1909,7 @@ void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;}
 void GuestExecutor::SetPresenter(AddressTranslator translator,Presenter presenter){impl_->translator=std::move(translator);impl_->presenter=std::move(presenter);}
 void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;impl_->RefreshFrameSettings();}
 bool GuestExecutor::SetRenderScale(uint32_t scale,std::string& error){
-  if(!RenderScale{scale}.Supported()||impl_->sequence){error="render scale must be 1, 2, or 3 and fixed before commands";return false;}
+  if(!RenderScale{scale}.Supported()||impl_->sequence){error="render scale must be 1, 1.5, 2, or 3 and fixed before commands";return false;}
   impl_->render_scale=scale;impl_->RefreshFrameSettings();return true;
 }
 uint32_t GuestExecutor::GetRenderScale() const{return impl_->render_scale;}

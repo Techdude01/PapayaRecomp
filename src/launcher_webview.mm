@@ -465,8 +465,10 @@ function render() {
       ? (mfxActive ? '4K MetalFX supports up to 120 Hz' : '4K Native supports up to 60 Hz · enable MetalFX for 120 Hz')
       : 'Guest presentation refresh cadence';
     const mfxSub = is720
-      ? 'Select 1440p or 4K to enable Apple MetalFX upscaling'
-      : (is4k ? 'Upscales 720p to 4K via MetalFX · unlocks 120 Hz' : 'Upscales 720p to crisp 1440p for locked 120+ FPS');
+      ? 'Select 1080p, 1440p, or 4K to enable Apple MetalFX upscaling'
+      : (is4k ? 'Upscales native 1080p (2×) to 4K via MetalFX · unlocks 120 Hz'
+              : (st.res === '1080p' ? 'Upscales 720p to 1080p via MetalFX for max FPS'
+                                    : 'Upscales 720p to crisp 1440p for locked 120+ FPS'));
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">
@@ -495,8 +497,8 @@ function render() {
           ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
         </div>
         <div class="row">
-          <div><div class="row-title">Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1440p (2×), or 4K (3× / 2160p)' : 'Internal Vulkan render scale'}</div></div>
-          ${seg('res', st.res, isMetal ? ['720p', '1440p', '4K'] : ['720p', '1080p', '1440p', '4K', 'auto'], lk.res)}
+          <div><div class="row-title">Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1080p (1.5×), 1440p (2×), or 4K (3×)' : 'Internal Vulkan render scale'}</div></div>
+          ${seg('res', st.res, isMetal ? ['720p', '1080p', '1440p', '4K'] : ['720p', '1080p', '1440p', '4K', 'auto'], lk.res)}
         </div>
         ${isMetal ? `
         <div class="row">
@@ -611,8 +613,7 @@ struct WebViewWindow::Impl {
       };
       if ([field isEqualToString:@"backend"] && [val isKindOfClass:[NSString class]]) {
         d.graphics_backend = [(NSString*)val isEqualToString:@"Metal"] ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
-        if (d.graphics_backend == GraphicsBackend::Metal &&
-            (d.render_resolution == RenderResolution::Native1080 || d.render_resolution == RenderResolution::Automatic)) {
+        if (d.graphics_backend == GraphicsBackend::Metal && d.render_resolution == RenderResolution::Automatic) {
           d.render_resolution = RenderResolution::Native1440;
         }
         clamp4kFps();

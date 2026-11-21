@@ -1,4 +1,5 @@
 #include "native_metal_shader.h"
+#include "native_metal_scale.h"
 #include "native_metal_timing.h"
 #include <iostream>
 #include <map>
@@ -61,7 +62,7 @@ bool Convert(bool pixel,const std::vector<uint8_t>& dxbc,const std::filesystem::
 }
 const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vbe,uint64_t ph,const std::vector<uint32_t>& pbe,const std::filesystem::path& dir,std::string& e,bool evidence,uint32_t render_scale){
  timing::Scope translation_timing(timing::ShaderTranslateCompile);
- if(render_scale!=1&&render_scale!=2&&render_scale!=3){e="unsupported shader render scale";return nullptr;}
+ if(!RenderScale{render_scale}.Supported()){e="unsupported shader render scale";return nullptr;}
 
  struct PreFastSlot {
    uint64_t vh = 0, ph = 0;
@@ -156,8 +157,11 @@ const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint
  uint32_t param_gen_pos=UINT32_MAX;
  uint32_t interpolators=ps ? (vs.writes_interpolators() & ps->GetInterpolatorInputMask(program,context_misc,param_gen_pos)) : 0;
 
+ const RenderScale rs{render_scale};
+ const uint32_t int_scale = (render_scale == RenderScale::k1_5x) ? 1u : render_scale;
  rg::DxbcShaderTranslator translator(rex::ui::GraphicsProvider::GpuVendorID(0), true, false,
-                                     true, true, render_scale, render_scale);
+                                     true, true, int_scale, int_scale);
+ translator.SetShaderResolutionScale(rs.Factor(), rs.Factor());
  rg::DxbcShaderTranslator::Modification vm(translator.GetDefaultVertexShaderModification(vs.GetDynamicAddressableRegisterCount(program.vs_num_reg)));
  vm.vertex.interpolator_mask=interpolators;
  uint32_t user_clip_planes=clip.clip_disable?0:clip.ucp_ena;

@@ -110,20 +110,35 @@ kernel void pack_scatter(depth%@<float, access::read> d [[texture(0)]],
                          constant uint4& dest [[buffer(3)]],
                          constant uint4& logical [[buffer(4)]],
                          uint2 xy [[thread_position_in_grid]]) {
-  uint scale=logical.w;
+  uint scale_x2 = logical.w;
   const bool write_sampling = logical.z != 0;
-  uint2 dispatch_limit = write_sampling ? uint2(r.z*scale, r.w*scale) : uint2(r.z, r.w);
-  if(xy.x>=dispatch_limit.x || xy.y>=dispatch_limit.y) return;
-  uint2 host_xy = write_sampling ? (xy + r.xy*scale) : ((xy + r.xy)*scale + uint2(scale/2));
+  uint2 dispatch_limit = write_sampling ? uint2(r.z, r.w) : uint2(dest.w, logical.z == 0 ? r.w : r.w);
+  if(xy.x>=r.z || xy.y>=r.w) return;
+  uint2 host_xy;
+  if (write_sampling) {
+    host_xy = xy + r.xy;
+  } else {
+    uint2 gpos = xy + r.xy;
+    host_xy = ((scale_x2 & 1u) == 0u) ? (gpos * (scale_x2 >> 1u) + uint2(scale_x2 >> 2u)) : ((gpos * scale_x2 + 1u) >> 1u);
+  }
   float z=d.read(%@);
   uint z24=min(uint(saturate(z)*16777215.0f+0.5f),0xFFFFFFu);
-  if(write_sampling) sampling.write(float4(float(z24+(z24>>23u))*(1.0f/16777216.0f)),xy+logical.xy*scale);
-  if(write_sampling && any(xy%%scale!=uint2(scale/2)))return;
+  if(write_sampling) sampling.write(float4(float(z24+(z24>>23u))*(1.0f/16777216.0f)),xy+logical.xy);
+  uint2 guest_xy = xy;
+  if (write_sampling) {
+    if ((scale_x2 & 1u) == 0u) {
+      uint s = scale_x2 >> 1u;
+      if (any(xy %% s != uint2(s >> 1u))) return;
+      guest_xy = xy / s;
+    } else {
+      guest_xy = (xy * 2u) / scale_x2;
+      if (!all(((guest_xy * scale_x2 + 1u) >> 1u) == xy)) return;
+    }
+  }
   if(dest.z==0)return;
   uint word=(z24<<8)|(s.read(%@).r&255u);
   word=((word&255)<<24)|((word&65280)<<8)|((word>>8)&65280)|(word>>24);
-  uint2 guest_xy = write_sampling ? (xy/scale) : xy;
-  uint offset=offsets[guest_xy.y*r.z+guest_xy.x];
+  uint offset=offsets[guest_xy.y*dest.w+guest_xy.x];
   guest[(dest.y+offset)/4]=word;
 })",multisample?@"2d_ms":@"2d",multisample?@"2d_ms":@"2d",multisample?@"host_xy,dest.x":@"host_xy",multisample?@"host_xy,dest.x":@"host_xy"];
   NSError* failure=nil;auto options=MakeSafeCompileOptions();
@@ -149,13 +164,14 @@ bool ResolveDepthGpu(void* device_ptr, void* queue_ptr, void* depth_texture_ptr,
     id<MTLTexture> texture=(__bridge id<MTLTexture>)depth_texture_ptr;
     id<MTLBuffer> guest=(__bridge id<MTLBuffer>)guest_buffer_ptr;
     id<MTLTexture> sampling=(__bridge id<MTLTexture>)sampling_texture;
-    Rect host{};
-    if(!RenderScale{render_scale}.Rectangle({sx,sy,width,height},host)){
+    const RenderScale rs{render_scale};
+    Rect host{}, dst_host{};
+    if(!rs.Rectangle({sx,sy,width,height},host) || !rs.Rectangle({dx,dy,width,height},dst_host)){
       error="invalid scaled depth source extent";return false;
     }
     if(sampling && (sampling.device!=device || sampling.pixelFormat!=MTLPixelFormatR32Float ||
        sampling.textureType!=MTLTextureType2D || !(sampling.usage&MTLTextureUsageShaderWrite) ||
-       (uint64_t(dx)+width)*render_scale>sampling.width || (uint64_t(dy)+height)*render_scale>sampling.height)){
+       uint64_t(dst_host.x)+dst_host.width>sampling.width || uint64_t(dst_host.y)+dst_host.height>sampling.height)){
       error="invalid depth sampling destination";return false;
     }
     if(!device||!queue||!texture||!guest||texture.pixelFormat!=MTLPixelFormatDepth32Float_Stencil8 ||
@@ -213,8 +229,9 @@ bool ResolveDepthGpu(void* device_ptr, void* queue_ptr, void* depth_texture_ptr,
       }
     }
     if(!command||!encoder){error="native depth resolve encoding failed";return false;}
-    uint32_t r_params[4]={sx,sy,width,height};
-    uint32_t d_params[4]={sample,base,scatter_to_guest?1u:0u,0};
+    uint32_t r_params[4] = {sampling ? host.x : sx, sampling ? host.y : sy,
+                            sampling ? host.width : width, sampling ? host.height : height};
+    uint32_t d_params[4]={sample,base,scatter_to_guest?1u:0u,width};
     [encoder setComputePipelineState:pipeline];
     [encoder setTexture:texture atIndex:0];
     [encoder setTexture:stencil atIndex:1];
@@ -223,7 +240,7 @@ bool ResolveDepthGpu(void* device_ptr, void* queue_ptr, void* depth_texture_ptr,
     [encoder setBuffer:guest offset:0 atIndex:1];
     [encoder setBytes:r_params length:sizeof(r_params) atIndex:2];
     [encoder setBytes:d_params length:sizeof(d_params) atIndex:3];
-    uint32_t logical[4]={dx,dy,sampling?1u:0u,render_scale};
+    uint32_t logical[4]={dst_host.x,dst_host.y,sampling?1u:0u,rs.Num()};
     [encoder setBytes:logical length:sizeof(logical) atIndex:4];
     NSUInteger tg_w = 16, tg_h = 16;
     if (pipeline.maxTotalThreadsPerThreadgroup < 256) { tg_w = 8; tg_h = 8; }
@@ -253,13 +270,14 @@ bool RenderResolveDepthPrivate(void* device_ptr, void* queue_ptr, void* depth_te
       error = "Render depth resolve contract invalid";
       return false;
     }
+    const RenderScale rs{render_scale};
     Rect host{};
-    if (!RenderScale{render_scale}.Rectangle({sx, sy, width, height}, host)) {
+    if (!rs.Rectangle({sx, sy, width, height}, host)) {
       error = "invalid scaled depth source extent";
       return false;
     }
-    const uint32_t host_dx = dx * render_scale;
-    const uint32_t host_dy = dy * render_scale;
+    const uint32_t host_dx = rs.HostCoord(dx);
+    const uint32_t host_dy = rs.HostCoord(dy);
     if (uint64_t(host.x) + host.width > source.width || uint64_t(host.y) + host.height > source.height ||
         uint64_t(host_dx) + host.width > target.width || uint64_t(host_dy) + host.height > target.height) {
       error = "depth resolve rectangle outside source/destination";

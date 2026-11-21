@@ -25,6 +25,7 @@
 #include "native_metal_backend.h"
 #include "native_metal_color_ops.h"
 #include "native_metal_guest.h"
+#include "native_metal_scale.h"
 #include "native_metal_census.h"
 #include "native_metal_present.h"
 #include "external_executor.h"
@@ -90,6 +91,8 @@ REXCVAR_DEFINE_STRING(native_metal_perf_profile, "full", "Performance",
                       "Native Metal optimization preset block: full (all accepted wins), safe (core fast path only), or off (reference)");
 REXCVAR_DEFINE_BOOL(native_metal_pipelined_signal_gate, true, "Performance",
                     "Allow 1-frame producer/consumer pipelining at the GPU signal gate while keeping queries synchronous");
+REXCVAR_DEFINE_UINT32(native_metal_metalfx_base_scale, 0, "Performance",
+                      "Internal render scale (1 or 2) when MetalFX is enabled; 0 = auto");
 REXCVAR_DECLARE(bool, hidden_window);
 
 class CosmicDestructApp : public rex::ReXApp {
@@ -368,29 +371,39 @@ class CosmicDestructApp : public rex::ReXApp {
       }
       std::string error;
       window()->SetPresenter(nullptr);
-      const double requested_scale=rex::cvar::Query<double>("native_x_renderer_resolution_scale");
-      const bool use_metalfx = (rex::cvar::GetFlagByName("native_metal_metalfx") == "true") ||
-                               (requested_scale == 1.5);
-      if (use_metalfx) {
-        rex::cvar::SetFlagByName("native_metal_metalfx", "true");
-      }
+      const double requested_scale = rex::cvar::Query<double>("native_x_renderer_resolution_scale");
+      const bool use_metalfx = (rex::cvar::GetFlagByName("native_metal_metalfx") == "true");
       uint32_t metal_scale = 1u;
       if (!use_metalfx) {
         if (requested_scale >= 2.5) metal_scale = 3u;
-        else if (requested_scale >= 1.5) metal_scale = 2u;
+        else if (requested_scale >= 1.75) metal_scale = 2u;
+        else if (requested_scale >= 1.25) metal_scale = cosmic::metal::RenderScale::k1_5x;
+      } else {
+        const uint32_t base = REXCVAR_GET(native_metal_metalfx_base_scale);
+        if (requested_scale >= 2.5) {
+          // 4K MetalFX defaults to native 1080p (1.5x -> 3x = clean 2x upscale).
+          if (base == 1u) metal_scale = 1u;
+          else if (base == 2u) metal_scale = 2u;
+          else metal_scale = cosmic::metal::RenderScale::k1_5x;
+        } else {
+          metal_scale = 1u;
+        }
       }
       if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 1.5 &&
           requested_scale != 2.0 && requested_scale != 3.0) {
-        REXLOG_WARN("[METAL_GUEST] render scale {} is not directly supported on Native Metal; clamping to {}x",
+        REXLOG_WARN("[METAL_GUEST] render scale {} is not directly supported on Native Metal; clamping to {}",
                     requested_scale, metal_scale);
       }
       uint32_t target_w = 0, target_h = 0;
       if (requested_scale >= 2.5) {
         target_w = 3840;
         target_h = 2160;
-      } else if (metal_scale == 2 || (use_metalfx && requested_scale >= 1.5)) {
+      } else if (requested_scale >= 1.75) {
         target_w = 2560;
         target_h = 1440;
+      } else if (requested_scale >= 1.25) {
+        target_w = 1920;
+        target_h = 1080;
       }
       if (target_w && target_h) {
         metal_expected_width_ = target_w;
@@ -530,8 +543,9 @@ class CosmicDestructApp : public rex::ReXApp {
         if(front_texture && decode_oracle && metal_guest_.GetRenderScale()>1){
           // Validate composition against the actual high-resolution source. Guest
           // RAM retains its original dimensions and one representative host texel.
-          const uint32_t scale=metal_guest_.GetRenderScale();
-          oracle_front.width*=scale;oracle_front.height*=scale;
+          const cosmic::metal::RenderScale rs{metal_guest_.GetRenderScale()};
+          oracle_front.width = rs.HostCoord(oracle_front.width);
+          oracle_front.height = rs.HostCoord(oracle_front.height);
           std::vector<uint32_t> words;
           if(!cosmic::metal::ReadColor(metal_backend_.borrowed_device(),metal_backend_.borrowed_queue(),front_texture,
               {0,0,oracle_front.width,oracle_front.height},-1,false,words,error))return false;

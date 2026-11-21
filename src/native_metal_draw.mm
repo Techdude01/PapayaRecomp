@@ -1508,8 +1508,20 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  sys.vertex_index_offset=regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
  sys.vertex_index_min=regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
  sys.vertex_index_max=regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+ const RenderScale rs{render_scale};
+ const uint32_t int_scale = (render_scale == RenderScale::k1_5x) ? 1u : render_scale;
  rg::draw_util::ViewportInfo vp;
- rg::draw_util::GetHostViewportInfo(regs,render_scale,render_scale,true,16384,16384,true,depth,false,false,shaders.pixel_writes_depth,vp);
+ rg::draw_util::GetHostViewportInfo(regs,int_scale,int_scale,true,16384,16384,true,depth,false,false,shaders.pixel_writes_depth,vp);
+ if(render_scale == RenderScale::k1_5x){
+   for(unsigned axis=0;axis<2;++axis){
+     const int32_t x0=vp.xy_offset[axis];
+     const int32_t x1=x0+int32_t(vp.xy_extent[axis]);
+     const int32_t hx0=(x0>=0)?int32_t(rs.HostCoord(uint32_t(x0))):-int32_t(rs.HostCoord(uint32_t(-x0)));
+     const int32_t hx1=(x1>=0)?int32_t(rs.HostCoord(uint32_t(x1))):-int32_t(rs.HostCoord(uint32_t(-x1)));
+     vp.xy_offset[axis]=hx0;
+     vp.xy_extent[axis]=uint32_t(std::max(hx1-hx0,1));
+   }
+ }
  for(int i=0;i<3;++i){sys.ndc_scale[i]=vp.ndc_scale[i];sys.ndc_offset[i]=vp.ndc_offset[i];}
  auto clip_reg=regs.Get<reg::PA_CL_CLIP_CNTL>();
  if(!clip_reg.clip_disable && clip_reg.ucp_ena){
@@ -1529,14 +1541,13 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
    sys.point_vertex_diameter_max=float(pa_su_point_minmax.max_size)*(2.0f/16.0f);
    sys.point_constant_diameter[0]=float(pa_su_point_size.width)*(2.0f/16.0f);
    sys.point_constant_diameter[1]=float(pa_su_point_size.height)*(2.0f/16.0f);
-   sys.point_screen_diameter_to_ndc_radius[0]=float(render_scale)/std::max(vp.xy_extent[0],uint32_t(1));
-   sys.point_screen_diameter_to_ndc_radius[1]=float(render_scale)/std::max(vp.xy_extent[1],uint32_t(1));
+   sys.point_screen_diameter_to_ndc_radius[0]=rs.Factor()/std::max(vp.xy_extent[0],uint32_t(1));
+   sys.point_screen_diameter_to_ndc_radius[1]=rs.Factor()/std::max(vp.xy_extent[1],uint32_t(1));
  }
  rg::draw_util::Scissor sc;rg::draw_util::GetScissor(regs,sc);
-  for(unsigned axis=0;axis<2;++axis){
-    if((uint64_t(sc.offset[axis])+sc.extent[axis])*render_scale>16384){e="scaled scissor extent unsupported";return false;}
-    sc.offset[axis]*=render_scale;sc.extent[axis]*=render_scale;
-  }
+ Rect host_sc{};
+ if(!rs.Rectangle({sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]},host_sc)){e="scaled scissor extent unsupported";return false;}
+ sc.offset[0]=host_sc.x;sc.offset[1]=host_sc.y;sc.extent[0]=host_sc.width;sc.extent[1]=host_sc.height;
  uint32_t bound_w=target?uint32_t(target.width):uint32_t(depth_target.width);
  uint32_t bound_h=target?uint32_t(target.height):uint32_t(depth_target.height);
  if(!vp.xy_extent[0]||!vp.xy_extent[1]||!sc.extent[0]||!sc.extent[1]||sc.offset[0]+sc.extent[0]>bound_w||sc.offset[1]+sc.extent[1]>bound_h){e="viewport/scissor outside target";return false;}
@@ -2209,7 +2220,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const rg::Regi
  if (mode.poly_offset_front_enable || mode.poly_offset_back_enable) {
    float front_scale = regs.Get<float>(rg::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE);
    float front_offset = regs.Get<float>(rg::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET);
-   depth_slope = front_scale * x::kPolygonOffsetScaleSubpixelUnit * render_scale;
+   depth_slope = front_scale * x::kPolygonOffsetScaleSubpixelUnit * RenderScale{render_scale}.Factor();
    depth_bias = front_offset * rg::draw_util::kD3D10PolygonOffsetFactorUnorm24;
  }
  if (!can_dedup || !active_submission->encoder_state.has_depth_bias ||
@@ -2486,12 +2497,23 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const r
     }
   }
   if (defer_stencil && !active_submission->Prepare(e)) return false;
-  rg::draw_util::ViewportInfo vp;rg::draw_util::GetHostViewportInfo(regs,render_scale,render_scale,true,16384,16384,true,depth,false,false,false,vp);
-  rg::draw_util::Scissor sc;rg::draw_util::GetScissor(regs,sc);
-  for(unsigned axis=0;axis<2;++axis){
-    if((uint64_t(sc.offset[axis])+sc.extent[axis])*render_scale>16384){e="scaled scissor extent unsupported";return false;}
-    sc.offset[axis]*=render_scale;sc.extent[axis]*=render_scale;
+  const RenderScale rs{render_scale};
+  const uint32_t int_scale = (render_scale == RenderScale::k1_5x) ? 1u : render_scale;
+  rg::draw_util::ViewportInfo vp;rg::draw_util::GetHostViewportInfo(regs,int_scale,int_scale,true,16384,16384,true,depth,false,false,false,vp);
+  if(render_scale == RenderScale::k1_5x){
+    for(unsigned axis=0;axis<2;++axis){
+      const int32_t x0=vp.xy_offset[axis];
+      const int32_t x1=x0+int32_t(vp.xy_extent[axis]);
+      const int32_t hx0=(x0>=0)?int32_t(rs.HostCoord(uint32_t(x0))):-int32_t(rs.HostCoord(uint32_t(-x0)));
+      const int32_t hx1=(x1>=0)?int32_t(rs.HostCoord(uint32_t(x1))):-int32_t(rs.HostCoord(uint32_t(-x1)));
+      vp.xy_offset[axis]=hx0;
+      vp.xy_extent[axis]=uint32_t(std::max(hx1-hx0,1));
+    }
   }
+  rg::draw_util::Scissor sc;rg::draw_util::GetScissor(regs,sc);
+  Rect host_sc{};
+  if(!rs.Rectangle({sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]},host_sc)){e="scaled scissor extent unsupported";return false;}
+  sc.offset[0]=host_sc.x;sc.offset[1]=host_sc.y;sc.extent[0]=host_sc.width;sc.extent[1]=host_sc.height;
   if(!vp.xy_extent[0]||!vp.xy_extent[1]||!sc.extent[0]||!sc.extent[1]||
      uint64_t(sc.offset[0])+sc.extent[0]>target.width||uint64_t(sc.offset[1])+sc.extent[1]>target.height){e="stencil-only viewport/scissor outside target";return false;}
   rg::DxbcShaderTranslator::SystemConstants sys{};auto vte=regs.Get<reg::PA_CL_VTE_CNTL>();
@@ -2784,7 +2806,7 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const r
   if (mode.poly_offset_front_enable || mode.poly_offset_back_enable) {
     float front_scale = regs.Get<float>(rg::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_SCALE);
     float front_offset = regs.Get<float>(rg::XE_GPU_REG_PA_SU_POLY_OFFSET_FRONT_OFFSET);
-    depth_slope = front_scale * x::kPolygonOffsetScaleSubpixelUnit * render_scale;
+    depth_slope = front_scale * x::kPolygonOffsetScaleSubpixelUnit * RenderScale{render_scale}.Factor();
     depth_bias = front_offset * rg::draw_util::kD3D10PolygonOffsetFactorUnorm24;
   }
   if (!can_dedup || !active_submission->encoder_state.has_depth_bias ||

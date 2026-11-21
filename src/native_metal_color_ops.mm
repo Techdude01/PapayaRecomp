@@ -76,9 +76,10 @@ bool ResolveColorGpu(void* dp,void* qp,void* sp,void* tp,void* bp,Rect r,uint32_
  timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
  auto d=(__bridge id<MTLDevice>)dp;auto q=(__bridge id<MTLCommandQueue>)qp;
  auto source=(__bridge id<MTLTexture>)sp;auto target=(__bridge id<MTLTexture>)tp;auto guest=(__bridge id<MTLBuffer>)bp;
-  Rect host{};
-  if(!RenderScale{render_scale}.Rectangle(r,host)||!Bounds(source,host)||!target||!guest||source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm||
-     (uint64_t(dx)+r.width)*render_scale>target.width||(uint64_t(dy)+r.height)*render_scale>target.height||sample< -1||sample>=int32_t(source.sampleCount)||
+  const RenderScale rs{render_scale};
+  Rect host{}, dst_host{};
+  if(!rs.Rectangle(r,host)||!rs.Rectangle({dx,dy,r.width,r.height},dst_host)||!Bounds(source,host)||!target||!guest||source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm||
+     uint64_t(dst_host.x)+dst_host.width>target.width||uint64_t(dst_host.y)+dst_host.height>target.height||sample< -1||sample>=int32_t(source.sampleCount)||
     (endian!=0&&endian!=2)||offsets.size()!=size_t(r.width)*r.height){e="GPU color resolve contract invalid";return false;}
  if(!cached_offsets) {
    for(auto offset:offsets)if((offset&3)||uint64_t(base)+offset+4>guest.length){e="GPU color resolve guest bounds invalid";return false;}
@@ -92,63 +93,70 @@ bool ResolveColorGpu(void* dp,void* qp,void* sp,void* tp,void* bp,Rect r,uint32_
  if(!pipeline){
  NSString* text=@R"(#include <metal_stdlib>
 using namespace metal;
- void store(float4 c,uint2 p,constant uint4& r,constant uint4& dest,constant int4& options,
+ inline bool is_rep_texel(uint2 p, uint scale_x2, thread uint2& guest_p) {
+   if ((scale_x2 & 1u) == 0u) {
+     uint s = scale_x2 >> 1u;
+     if (any(p % s != uint2(s >> 1u))) return false;
+     guest_p = p / s;
+     return true;
+   }
+   guest_p = (p * 2u) / scale_x2;
+   return all(((guest_p * scale_x2 + 1u) >> 1u) == p);
+ }
+ void store(float4 c,uint2 p,constant uint4& hr,constant uint4& dest,constant int4& options,
            device const uint* offsets,device uint* guest,texture2d<float,access::write> target){
  if(options.y)c=c.bgra;
  uint4 b=uint4(rint(clamp(c,0.0f,1.0f)*255.0f));
  uint word=b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
-  uint scale=uint(options.z);
-  target.write(float4(b)/255.0f,p+dest.xy*scale);
+  target.write(float4(b)/255.0f,p+dest.xy);
   if(options.w==0)return;
-  // Guest memory retains guest resolution. For integer supersampling use the
-  // lower-right center host texel of each guest pixel, with the same selected
-  // MSAA sample/quantization as its high-resolution GPU counterpart.
-  if(any(p%scale!=uint2(scale/2)))return;
-  uint2 guest_p=p/scale;
+  uint2 guest_p;
+  if(!is_rep_texel(p, uint(options.z), guest_p)) return;
+  uint guest_w = uint(options.w);
+  if(guest_p.x>=guest_w)return;
  if(dest.w==2)word=((word&255)<<24)|((word&65280)<<8)|((word>>8)&65280)|(word>>24);
-  guest[(dest.z+offsets[guest_p.y*r.z+guest_p.x])/4]=word;
+  guest[(dest.z+offsets[guest_p.y*guest_w+guest_p.x])/4]=word;
 }
 kernel void single(texture2d<float,access::read> source [[texture(0)]],texture2d<float,access::write> target [[texture(1)]],
-  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& r [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
-  uint scale=uint(options.z);
-  if(p.x>=r.z*scale||p.y>=r.w*scale)return;store(source.read(p+r.xy*scale),p,r,dest,options,offsets,guest,target);
+  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& hr [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
+  if(p.x>=hr.z||p.y>=hr.w)return;store(source.read(p+hr.xy),p,hr,dest,options,offsets,guest,target);
 }
 // Single-sample source is already RGBA8 UNORM. Preserve its exact normalized
 // value directly; only guest RAM's representative texels need integer packing.
 kernel void single_direct(texture2d<float,access::read> source [[texture(0)]],texture2d<float,access::write> target [[texture(1)]],
-  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& r [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
-  uint scale=uint(options.z);
-  if(p.x>=r.z*scale||p.y>=r.w*scale)return;
-  float4 c=source.read(p+r.xy*scale);if(options.y)c=c.bgra;
-  target.write(c,p+dest.xy*scale);
+  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& hr [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
+  if(p.x>=hr.z||p.y>=hr.w)return;
+  float4 c=source.read(p+hr.xy);if(options.y)c=c.bgra;
+  target.write(c,p+dest.xy);
   if(options.w==0)return;
-  if(any(p%scale!=uint2(scale/2)))return;
+  uint2 guest_p;
+  if(!is_rep_texel(p, uint(options.z), guest_p)) return;
+  uint guest_w = uint(options.w);
+  if(guest_p.x>=guest_w)return;
   uint4 b=uint4(rint(clamp(c,0.0f,1.0f)*255.0f));
   uint word=b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
   if(dest.w==2)word=((word&255)<<24)|((word&65280)<<8)|((word>>8)&65280)|(word>>24);
-  uint2 guest_p=p/scale;
-  guest[(dest.z+offsets[guest_p.y*r.z+guest_p.x])/4]=word;
+  guest[(dest.z+offsets[guest_p.y*guest_w+guest_p.x])/4]=word;
 }
 // Fast vectorized 4x1 unrolled kernel for offscreen resolves without guest RAM scatter.
 kernel void single_direct_vec4(texture2d<half,access::read> source [[texture(0)]],
                                texture2d<half,access::write> target [[texture(1)]],
                                device uint* guest [[buffer(0)]],
                                device const uint* offsets [[buffer(1)]],
-                               constant uint4& r [[buffer(2)]],
+                               constant uint4& hr [[buffer(2)]],
                                constant uint4& dest [[buffer(3)]],
                                constant int4& options [[buffer(4)]],
                                uint2 gid [[thread_position_in_grid]]){
-  const uint scale = uint(options.z);
-  const uint total_w = r.z * scale;
-  const uint total_h = r.w * scale;
+  const uint total_w = hr.z;
+  const uint total_h = hr.w;
   const uint y = gid.y;
   if (y >= total_h) return;
   const uint x0 = gid.x * 4;
   if (x0 >= total_w) return;
-  const uint src_y = y + r.y * scale;
-  const uint dst_y = y + dest.y * scale;
-  const uint src_x = x0 + r.x * scale;
-  const uint dst_x = x0 + dest.x * scale;
+  const uint src_y = y + hr.y;
+  const uint dst_y = y + dest.y;
+  const uint src_x = x0 + hr.x;
+  const uint dst_x = x0 + dest.x;
   const bool swap = (options.y != 0);
 
   if (x0 + 3 < total_w) {
@@ -175,49 +183,48 @@ kernel void single_direct_vec4(texture2d<half,access::read> source [[texture(0)]
   }
 }
 kernel void multi(texture2d_ms<float,access::read> source [[texture(0)]],texture2d<float,access::write> target [[texture(1)]],
-  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& r [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
-  uint scale=uint(options.z);
-  if(p.x>=r.z*scale||p.y>=r.w*scale)return;float4 c=0;
-  if(options.x>=0)c=source.read(p+r.xy*scale,uint(options.x));else{for(uint i=0;i<source.get_num_samples();++i)c+=source.read(p+r.xy*scale,i);c/=float(source.get_num_samples());}
- store(c,p,r,dest,options,offsets,guest,target);
+  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& hr [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
+  if(p.x>=hr.z||p.y>=hr.w)return;float4 c=0;
+  if(options.x>=0)c=source.read(p+hr.xy,uint(options.x));else{for(uint i=0;i<source.get_num_samples();++i)c+=source.read(p+hr.xy,i);c/=float(source.get_num_samples());}
+ store(c,p,hr,dest,options,offsets,guest,target);
 }
 kernel void multi_direct(texture2d_ms<float,access::read> source [[texture(0)]],texture2d<float,access::write> target [[texture(1)]],
-  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& r [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
-  uint scale=uint(options.z);
-  if(p.x>=r.z*scale||p.y>=r.w*scale)return;
+  device uint* guest [[buffer(0)]],device const uint* offsets [[buffer(1)]],constant uint4& hr [[buffer(2)]],constant uint4& dest [[buffer(3)]],constant int4& options [[buffer(4)]],uint2 p [[thread_position_in_grid]]){
+  if(p.x>=hr.z||p.y>=hr.w)return;
   float4 c=0;
-  if(options.x>=0)c=source.read(p+r.xy*scale,uint(options.x));
-  else if(source.get_num_samples()==2)c=(source.read(p+r.xy*scale,0)+source.read(p+r.xy*scale,1))*0.5f;
-  else{for(uint i=0;i<source.get_num_samples();++i)c+=source.read(p+r.xy*scale,i);c/=float(source.get_num_samples());}
+  if(options.x>=0)c=source.read(p+hr.xy,uint(options.x));
+  else if(source.get_num_samples()==2)c=(source.read(p+hr.xy,0)+source.read(p+hr.xy,1))*0.5f;
+  else{for(uint i=0;i<source.get_num_samples();++i)c+=source.read(p+hr.xy,i);c/=float(source.get_num_samples());}
   if(options.y)c=c.bgra;
-  target.write(c,p+dest.xy*scale);
+  target.write(c,p+dest.xy);
   if(options.w==0)return;
-  if(any(p%scale!=uint2(scale/2)))return;
+  uint2 guest_p;
+  if(!is_rep_texel(p, uint(options.z), guest_p)) return;
+  uint guest_w = uint(options.w);
+  if(guest_p.x>=guest_w)return;
   uint4 b=uint4(rint(clamp(c,0.0f,1.0f)*255.0f));
   uint word=b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
   if(dest.w==2)word=((word&255)<<24)|((word&65280)<<8)|((word>>8)&65280)|(word>>24);
-  uint2 guest_p=p/scale;
-  guest[(dest.z+offsets[guest_p.y*r.z+guest_p.x])/4]=word;
+  guest[(dest.z+offsets[guest_p.y*guest_w+guest_p.x])/4]=word;
 }
 kernel void multi_direct_vec4(texture2d_ms<half,access::read> source [[texture(0)]],
                               texture2d<half,access::write> target [[texture(1)]],
                               device uint* guest [[buffer(0)]],
                               device const uint* offsets [[buffer(1)]],
-                              constant uint4& r [[buffer(2)]],
+                              constant uint4& hr [[buffer(2)]],
                               constant uint4& dest [[buffer(3)]],
                               constant int4& options [[buffer(4)]],
                               uint2 gid [[thread_position_in_grid]]){
-  const uint scale = uint(options.z);
-  const uint total_w = r.z * scale;
-  const uint total_h = r.w * scale;
+  const uint total_w = hr.z;
+  const uint total_h = hr.w;
   const uint y = gid.y;
   if (y >= total_h) return;
   const uint x0 = gid.x * 4;
   if (x0 >= total_w) return;
-  const uint src_y = y + r.y * scale;
-  const uint dst_y = y + dest.y * scale;
-  const uint src_x = x0 + r.x * scale;
-  const uint dst_x = x0 + dest.x * scale;
+  const uint src_y = y + hr.y;
+  const uint dst_y = y + dest.y;
+  const uint src_x = x0 + hr.x;
+  const uint dst_x = x0 + dest.x;
   const bool swap = (options.y != 0);
   const int sample_idx = options.x;
 
@@ -299,10 +306,10 @@ kernel void multi_direct_vec4(texture2d_ms<half,access::read> source [[texture(0
    }
  }
  if(!offset_buffer||!encoder){e="GPU resolve encoding allocation failed";return false;}
- uint32_t dest[4]={dx,dy,base,endian};int32_t options[4]={sample,swap,int32_t(render_scale),scatter_to_guest?1:0};
+ uint32_t dest[4]={dst_host.x,dst_host.y,base,endian};int32_t options[4]={sample,swap,int32_t(rs.Num()),scatter_to_guest?int32_t(r.width):0};
  [encoder setComputePipelineState:pipeline];[encoder setTexture:source atIndex:0];[encoder setTexture:target atIndex:1];
  [encoder setBuffer:guest offset:0 atIndex:0];[encoder setBuffer:offset_buffer offset:0 atIndex:1];
- [encoder setBytes:&r length:sizeof(r) atIndex:2];[encoder setBytes:dest length:sizeof(dest) atIndex:3];[encoder setBytes:options length:sizeof(options) atIndex:4];
+ [encoder setBytes:&host length:sizeof(host) atIndex:2];[encoder setBytes:dest length:sizeof(dest) atIndex:3];[encoder setBytes:options length:sizeof(options) atIndex:4];
  NSUInteger tg_w = 16, tg_h = 16;
  if (pipeline.maxTotalThreadsPerThreadgroup < 256) { tg_w = 8; tg_h = 8; }
  const MTLSize grid_size = can_vec4 ? MTLSizeMake((host.width + 3) / 4, host.height, 1)
@@ -479,8 +486,9 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
                              constant int4& options [[buffer(4)]],
                              uint2 gp [[thread_position_in_grid]]){
   if(gp.x>=r.z||gp.y>=r.w)return;
-  uint scale=uint(options.z);
-  uint2 hp=(gp+r.xy)*scale+uint2(scale/2);
+  uint scale_x2=uint(options.z);
+  uint2 gpos=gp+r.xy;
+  uint2 hp=((scale_x2&1u)==0u) ? (gpos*(scale_x2>>1u)+uint2(scale_x2>>2u)) : ((gpos*scale_x2+1u)>>1u);
   float4 c=source.read(hp);
   if(options.y)c=c.bgra;
   uint4 b=uint4(rint(clamp(c,0.0f,1.0f)*255.0f));
@@ -501,7 +509,7 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
    encoder=[command computeCommandEncoder];
    if(defer&&active_submission)active_submission->compute_encoder=encoder;
  }
- uint32_t dest[4]={dx,dy,base,endian};int32_t options[4]={-1,swap,int32_t(render_scale),0};
+ uint32_t dest[4]={dx,dy,base,endian};int32_t options[4]={-1,swap,int32_t(RenderScale{render_scale}.Num()),0};
  [encoder setComputePipelineState:s_scatter_pso];[encoder setTexture:source atIndex:0];
  [encoder setBuffer:guest offset:0 atIndex:0];[encoder setBuffer:offset_buffer offset:0 atIndex:1];
  [encoder setBytes:&r length:sizeof(r) atIndex:2];[encoder setBytes:dest length:sizeof(dest) atIndex:3];
