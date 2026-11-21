@@ -17,7 +17,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 11> kDefinitions{{
+constexpr std::array<Definition, 12> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -28,6 +28,7 @@ constexpr std::array<Definition, 11> kDefinitions{{
     {Field::GameDataRoot, "game_data_root", "Game files", ApplyPolicy::RestartApplication},
     {Field::GraphicsBackend, "graphics_backend", "Graphics backend", ApplyPolicy::RestartGame},
     {Field::MetalMsaa, "metal_msaa", "Native Metal MSAA", ApplyPolicy::RestartGame},
+    {Field::MetalFx, "metal_fx", "Apple MetalFX Spatial", ApplyPolicy::RestartGame},
     {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
 }};
 
@@ -43,6 +44,7 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::GameDataRoot: return a.game_data_root == b.game_data_root;
     case Field::GraphicsBackend: return a.graphics_backend == b.graphics_backend;
     case Field::MetalMsaa: return a.metal_msaa == b.metal_msaa;
+    case Field::MetalFx: return a.metal_fx == b.metal_fx;
     case Field::AudioMute: return a.audio_mute == b.audio_mute;
   }
   return false;
@@ -68,6 +70,7 @@ const char* Resolution(RenderResolution resolution) {
     case RenderResolution::Native720: return "720p";
     case RenderResolution::Native1080: return "1080p";
     case RenderResolution::Native1440: return "1440p";
+    case RenderResolution::Native4K: return "4k";
   }
   throw std::invalid_argument("unsupported render resolution");
 }
@@ -163,6 +166,7 @@ std::string Serialize(const Values& v) {
                    {"metal_hud", v.metal_hud},
                    {"graphics_backend", BackendName(v.graphics_backend)},
                    {"metal_msaa", int(v.metal_msaa)},
+                   {"metal_fx", v.metal_fx},
                    {"audio_mute", v.audio_mute}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
                    {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
@@ -205,7 +209,8 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else if (resolution == "720p") candidate.render_resolution = RenderResolution::Native720;
   else if (resolution == "1080p") candidate.render_resolution = RenderResolution::Native1080;
   else if (resolution == "1440p") candidate.render_resolution = RenderResolution::Native1440;
-  else result.errors.push_back({Field::RenderResolution, "render_resolution must be auto, 720p, 1080p or 1440p"});
+  else if (resolution == "4k" || resolution == "4K" || resolution == "2160p") candidate.render_resolution = RenderResolution::Native4K;
+  else result.errors.push_back({Field::RenderResolution, "render_resolution must be auto, 720p, 1080p, 1440p or 4k"});
   get(video, "output_width", candidate.output_width, Field::OutputSize);
   get(video, "output_height", candidate.output_height, Field::OutputSize);
   get(video, "fullscreen", candidate.fullscreen, Field::Fullscreen);
@@ -236,6 +241,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else if (msaa_val == 1) candidate.metal_msaa = MetalMsaa::Msaa1x;
   else if (msaa_val == 2) candidate.metal_msaa = MetalMsaa::Msaa2x;
   else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1 or 2"});
+  get(video, "metal_fx", candidate.metal_fx, Field::MetalFx);
   get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
   std::string path = candidate.game_data_root.string();
   get(game, "game_data_root", path, Field::GameDataRoot);
@@ -248,7 +254,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
       "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
-      "metal_msaa", "audio_mute"};
+      "metal_msaa", "metal_fx", "audio_mute"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -259,13 +265,13 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 11>& Definitions() { return kDefinitions; }
+const std::array<Definition, 12>& Definitions() { return kDefinitions; }
 
 Result Validate(const Values& v) {
   Result r;
   auto invalid = [&](Field f, const char* message) { r.errors.push_back({f, message}); };
   if (v.render_resolution != RenderResolution::Automatic && v.render_resolution != RenderResolution::Native720 && v.render_resolution != RenderResolution::Native1080 &&
-      v.render_resolution != RenderResolution::Native1440) invalid(Field::RenderResolution, "unsupported render resolution");
+      v.render_resolution != RenderResolution::Native1440 && v.render_resolution != RenderResolution::Native4K) invalid(Field::RenderResolution, "unsupported render resolution");
   if (v.output_width < 320 || v.output_height < 180 || v.output_width > 8192 || v.output_height > 8192)
     invalid(Field::OutputSize, "output dimensions outside supported bounds");
   if (v.antialiasing != Antialiasing::Off && v.antialiasing != Antialiasing::Fxaa && v.antialiasing != Antialiasing::Smaa)
@@ -362,8 +368,10 @@ LaunchPlan Store::BuildLaunchPlan() const {
     if (!Locked(session_, field)) plan.cvars.push_back({std::move(name), std::move(value)});
   };
   const auto& v = desired_;
-  const char* scale = v.render_resolution == RenderResolution::Automatic ? "0" : v.render_resolution == RenderResolution::Native720 ? "1" :
-      v.render_resolution == RenderResolution::Native1080 ? "1.5" : "2";
+  const char* scale = v.render_resolution == RenderResolution::Automatic ? "0" :
+      v.render_resolution == RenderResolution::Native720 ? "1" :
+      v.render_resolution == RenderResolution::Native1080 ? "1.5" :
+      v.render_resolution == RenderResolution::Native4K ? "3" : "2";
   add(Field::RenderResolution, "native_x_renderer_resolution_scale", scale);
   add(Field::OutputSize, "window_width", std::to_string(v.output_width));
   add(Field::OutputSize, "window_height", std::to_string(v.output_height));
@@ -376,8 +384,11 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "native_x_renderer_backend", "metal");
     add(Field::GraphicsBackend, "native_metal_guest", "true");
     add(Field::GraphicsBackend, "native_metal_perf_profile", "full");
-    add(Field::RenderResolution, "native_metal_metalfx",
-        v.render_resolution == RenderResolution::Native1080 ? "true" : "false");
+    const bool enable_mfx =
+        v.metal_fx && (v.render_resolution == RenderResolution::Native1440 ||
+                       v.render_resolution == RenderResolution::Native4K ||
+                       v.render_resolution == RenderResolution::Native1080);
+    add(Field::MetalFx, "native_metal_metalfx", enable_mfx ? "true" : "false");
     add(Field::GraphicsBackend, "native_x_renderer_specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal_msaa", std::to_string(int(v.metal_msaa)));
   } else {

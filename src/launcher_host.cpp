@@ -68,7 +68,8 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
   try {
     Values baseline;
     auto scale = BaselineValue("native_x_renderer_resolution_scale");
-    if (scale == "2" || scale == "2.0") baseline.render_resolution = RenderResolution::Native1440;
+    if (scale == "3" || scale == "3.0") baseline.render_resolution = RenderResolution::Native4K;
+    else if (scale == "2" || scale == "2.0") baseline.render_resolution = RenderResolution::Native1440;
     else if (scale == "1.5") baseline.render_resolution = RenderResolution::Native1080;
     else if (scale == "0" || scale == "0.0" || scale.empty()) baseline.render_resolution = RenderResolution::Automatic;
     baseline.output_width = std::max(320, Integer("window_width", 1280));
@@ -86,6 +87,7 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     baseline.graphics_backend = (backend_val == "vulkan" || backend_val == "diligent") ? GraphicsBackend::Diligent : GraphicsBackend::Metal;
     const int msaa_val = Integer("native_metal_msaa", 0);
     baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x : msaa_val == 2 ? MetalMsaa::Msaa2x : MetalMsaa::Auto;
+    baseline.metal_fx = Boolean("native_metal_metalfx", false);
     baseline.audio_mute = Boolean("audio_mute", false);
     baseline.game_data_root = BaselineValue("game_data_root");
     if (!baseline.game_data_root.empty()) baseline.game_data_root = std::filesystem::absolute(baseline.game_data_root);
@@ -99,7 +101,7 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::Fullscreen,"fullscreen"}, {Field::Antialiasing,"native_x_renderer_antialiasing"},
       {Field::FrameRateMode,"video_mode_refresh_rate"}, {Field::Vsync,"native_x_renderer_present_mode"},
       {Field::GameDataRoot,"game_data_root"}, {Field::GraphicsBackend,"native_x_renderer_backend"},
-      {Field::MetalMsaa,"native_metal_msaa"}, {Field::AudioMute,"audio_mute"}};
+      {Field::MetalMsaa,"native_metal_msaa"}, {Field::MetalFx,"native_metal_metalfx"}, {Field::AudioMute,"audio_mute"}};
     for (const auto& [field,key] : keys) descriptions[field] = rex::cvar::GetFlagByName(key);
     descriptions[Field::OutputSize] = rex::cvar::GetFlagByName("window_width") + " x " + rex::cvar::GetFlagByName("window_height");
     if (const char* hud = std::getenv("MTL_HUD_ENABLED")) descriptions[Field::MetalHud] = hud;

@@ -208,11 +208,16 @@ class CosmicDestructApp : public rex::ReXApp {
                 if (line.find("2") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "2");
                 else if (line.find("1") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "1");
                 else cosmic::settings::ApplySavedLaunchFlag("native_metal_msaa", "0");
+              } else if (line.find("metal_fx") != std::string::npos) {
+                if (line.find("true") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_metalfx", "true");
+                else if (line.find("false") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("native_metal_metalfx", "false");
               } else if (line.find("audio_mute") != std::string::npos) {
                 if (line.find("true") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("audio_mute", "true");
                 else if (line.find("false") != std::string::npos) cosmic::settings::ApplySavedLaunchFlag("audio_mute", "false");
               } else if (line.find("render_resolution") != std::string::npos) {
-                if (line.find("1440p") != std::string::npos) {
+                if (line.find("4k") != std::string::npos || line.find("4K") != std::string::npos) {
+                  cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "3");
+                } else if (line.find("1440p") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "2");
                 } else if (line.find("1080p") != std::string::npos) {
                   cosmic::settings::ApplySavedLaunchFlag("native_x_renderer_resolution_scale", "1.5");
@@ -369,22 +374,35 @@ class CosmicDestructApp : public rex::ReXApp {
       if (use_metalfx) {
         rex::cvar::SetFlagByName("native_metal_metalfx", "true");
       }
-      uint32_t metal_scale = (requested_scale >= 1.5 && !use_metalfx) ? 2u : 1u;
-      if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 1.5 && requested_scale != 2.0) {
+      uint32_t metal_scale = 1u;
+      if (!use_metalfx) {
+        if (requested_scale >= 2.5) metal_scale = 3u;
+        else if (requested_scale >= 1.5) metal_scale = 2u;
+      }
+      if (requested_scale != 0.0 && requested_scale != 1.0 && requested_scale != 1.5 &&
+          requested_scale != 2.0 && requested_scale != 3.0) {
         REXLOG_WARN("[METAL_GUEST] render scale {} is not directly supported on Native Metal; clamping to {}x",
                     requested_scale, metal_scale);
       }
-      if (metal_scale == 2 || (use_metalfx && requested_scale >= 1.5)) {
-        metal_expected_width_ = 2560;
-        metal_expected_height_ = 1440;
+      uint32_t target_w = 0, target_h = 0;
+      if (requested_scale >= 2.5) {
+        target_w = 3840;
+        target_h = 2160;
+      } else if (metal_scale == 2 || (use_metalfx && requested_scale >= 1.5)) {
+        target_w = 2560;
+        target_h = 1440;
+      }
+      if (target_w && target_h) {
+        metal_expected_width_ = target_w;
+        metal_expected_height_ = target_h;
         const uint32_t cur_w = window()->GetActualPhysicalWidth();
         const uint32_t cur_h = window()->GetActualPhysicalHeight();
         const uint32_t cur_log_w = window()->GetActualLogicalWidth();
         const uint32_t cur_log_h = window()->GetActualLogicalHeight();
         if (cur_w && cur_h && cur_log_w && cur_log_h) {
           window()->SetLogicalSize(
-            uint32_t(uint64_t(2560) * cur_log_w / cur_w),
-            uint32_t(uint64_t(1440) * cur_log_h / cur_h));
+            uint32_t(uint64_t(target_w) * cur_log_w / cur_w),
+            uint32_t(uint64_t(target_h) * cur_log_h / cur_h));
         } else {
           window()->SetLogicalSize(1280, 720);
         }

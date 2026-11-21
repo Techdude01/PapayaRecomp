@@ -13,6 +13,7 @@ std::string ResolutionToStr(RenderResolution r) {
     case RenderResolution::Native720: return "720p";
     case RenderResolution::Native1080: return "1080p";
     case RenderResolution::Native1440: return "1440p";
+    case RenderResolution::Native4K: return "4K";
     case RenderResolution::Automatic: return "auto";
   }
   return "1440p";
@@ -54,6 +55,7 @@ std::string BuildStateJson(Model& model) {
       {"res", ResolutionToStr(d.render_resolution)},
       {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
       {"msaa", MsaaToStr(d.metal_msaa)},
+      {"metalfx", d.metal_fx},
       {"aa", AaToStr(d.antialiasing)},
       {"fullscreen", d.fullscreen},
       {"vsync", d.vsync},
@@ -71,6 +73,7 @@ std::string BuildStateJson(Model& model) {
           {"res", model.Locked(Field::RenderResolution)},
           {"fps", model.Locked(Field::FrameRateMode)},
           {"msaa", model.Locked(Field::MetalMsaa)},
+          {"metalfx", model.Locked(Field::MetalFx)},
           {"aa", model.Locked(Field::Antialiasing)},
           {"fullscreen", model.Locked(Field::Fullscreen)},
           {"vsync", model.Locked(Field::Vsync)},
@@ -264,6 +267,7 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
   }
   .seg-opt:hover { color: var(--text); }
   .seg-opt.active { background: var(--accent); color: #051406; }
+  .seg-opt.disabled { opacity: 0.30; pointer-events: none; }
   .seg.disabled { opacity: 0.45; pointer-events: none; }
 
   /* Switch */
@@ -369,6 +373,7 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
 <script>
 const ICONS = {
   bolt: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8l1-5.5z"/></svg>',
+  spark: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.5l1.6 4.9L14.5 8l-4.9 1.6L8 14.5l-1.6-4.9L1.5 8l4.9-1.6z"/></svg>',
   diamond: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5L14 8l-6 6.5L2 8z"/></svg>',
   moon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 9.8A5.5 5.5 0 016.2 2.5a5.5 5.5 0 107.3 7.3z"/></svg>',
   check: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>'
@@ -376,7 +381,7 @@ const ICONS = {
 
 let tab = 'video';
 let st = {
-  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', aa: 'FXAA',
+  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', metalfx: false, aa: 'FXAA',
   fullscreen: true, vsync: false, hud: false, mute: false,
   gameRoot: '', verified: false, busy: false, canPlay: false, unsaved: false,
   message: 'Loading preferences...', error: '', locked: {}
@@ -394,10 +399,11 @@ function setTab(t) {
   render();
 }
 function setField(field, value) { send({ action: 'set', field, value }); }
-function seg(field, current, opts, locked) {
-  return `<div class="seg ${locked?'disabled':''}">${opts.map(o =>
-    `<button type="button" class="seg-opt ${current===o?'active':''}" onclick="setField('${field}','${o}')">${o}</button>`
-  ).join('')}</div>`;
+function seg(field, current, opts, locked, disabledOpts = []) {
+  return `<div class="seg ${locked?'disabled':''}">${opts.map(o => {
+    const dis = disabledOpts.includes(o);
+    return `<button type="button" class="seg-opt ${current===o?'active':''} ${dis?'disabled':''}" ${dis?'disabled':''} onclick="setField('${field}','${o}')">${o}</button>`;
+  }).join('')}</div>`;
 }
 function sw(field, on, locked) {
   return `<button type="button" role="switch" aria-checked="${on}" class="switch ${on?'on':''} ${locked?'disabled':''}" onclick="setField('${field}',${!on})"></button>`;
@@ -446,23 +452,39 @@ function render() {
         </div>
       </div>`;
   } else {
-    const p1 = isMetal && st.res==='1440p' && st.fps==='180' && st.msaa==='Auto';
-    const p2 = isMetal && st.res==='1440p' && st.fps==='120' && st.msaa==='2x';
-    const p3 = isMetal && st.res==='720p' && st.fps==='60';
+    const is4k = isMetal && st.res === '4K';
+    const is720 = isMetal && st.res === '720p';
+    const mfxActive = isMetal && !is720 && !!st.metalfx;
+    const p1 = isMetal && st.res==='1440p' && !st.metalfx && st.fps==='180' && st.msaa==='Auto';
+    const p2 = isMetal && st.res==='1440p' && !!st.metalfx && st.fps==='180';
+    const p3 = isMetal && st.res==='4K' && !!st.metalfx && st.fps==='120';
+    const p4 = isMetal && st.res==='4K' && !st.metalfx && st.fps==='60';
+    const fpsOpts = is4k ? ['30', '60', '120'] : ['30', '60', '120', '180', '240'];
+    const fpsDisabled = (is4k && !mfxActive) ? ['120'] : [];
+    const fpsSub = is4k
+      ? (mfxActive ? '4K MetalFX supports up to 120 Hz' : '4K Native supports up to 60 Hz · enable MetalFX for 120 Hz')
+      : 'Guest presentation refresh cadence';
+    const mfxSub = is720
+      ? 'Select 1440p or 4K to enable Apple MetalFX upscaling'
+      : (is4k ? 'Upscales 720p to 4K via MetalFX · unlocks 120 Hz' : 'Upscales 720p to crisp 1440p for locked 120+ FPS');
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">
         <button type="button" class="preset ${p1?'active':''}" onclick="send({action:'preset',name:'1440p180'})">
           <div class="preset-name">${ICONS.bolt} 1440p · 180 Hz</div>
-          <div class="preset-desc">Native Metal · Auto MSAA</div>
+          <div class="preset-desc">Native 2× · Auto MSAA</div>
         </button>
-        <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1440p2x'})">
-          <div class="preset-name">${ICONS.diamond} 1440p · 2× MSAA</div>
-          <div class="preset-desc">Sharper edges · 120 Hz</div>
+        <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1440pMfx'})">
+          <div class="preset-name">${ICONS.spark} 1440p · MetalFX</div>
+          <div class="preset-desc">Apple Upscaler · 180 Hz</div>
         </button>
-        <button type="button" class="preset ${p3?'active':''}" onclick="send({action:'preset',name:'720p60'})">
-          <div class="preset-name">${ICONS.moon} 720p · Quiet</div>
-          <div class="preset-desc">Low power · 60 Hz</div>
+        <button type="button" class="preset ${p3?'active':''}" onclick="send({action:'preset',name:'4k120Mfx'})">
+          <div class="preset-name">${ICONS.spark} 4K · 120 Hz</div>
+          <div class="preset-desc">MetalFX · 2160p Smooth</div>
+        </button>
+        <button type="button" class="preset ${p4?'active':''}" onclick="send({action:'preset',name:'4k60Native'})">
+          <div class="preset-name">${ICONS.diamond} 4K · 60 Hz</div>
+          <div class="preset-desc">Native 3× · Ultra Sharp</div>
         </button>
       </div>
 
@@ -473,16 +495,21 @@ function render() {
           ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
         </div>
         <div class="row">
-          <div><div class="row-title">Internal Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1080p (MetalFX → 1440p), or 1440p (2×)' : 'Internal Vulkan render scale'}</div></div>
-          ${seg('res', st.res, isMetal ? ['720p', '1080p', '1440p'] : ['720p', '1080p', '1440p', 'auto'], lk.res)}
-        </div>
-        <div class="row">
-          <div><div class="row-title">Frame Rate Target</div><div class="row-sub">Guest presentation refresh cadence</div></div>
-          ${seg('fps', st.fps, ['30', '60', '120', '180', '240'], lk.fps)}
+          <div><div class="row-title">Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1440p (2×), or 4K (3× / 2160p)' : 'Internal Vulkan render scale'}</div></div>
+          ${seg('res', st.res, isMetal ? ['720p', '1440p', '4K'] : ['720p', '1080p', '1440p', '4K', 'auto'], lk.res)}
         </div>
         ${isMetal ? `
         <div class="row">
-          <div><div class="row-title">Native Metal MSAA</div><div class="row-sub">Auto selects 1× at 1440p and 2× at 720p</div></div>
+          <div><div class="row-title">Apple MetalFX Spatial</div><div class="row-sub">${mfxSub}</div></div>
+          ${sw('metalfx', mfxActive, lk.metalfx || is720)}
+        </div>` : ''}
+        <div class="row">
+          <div><div class="row-title">Frame Rate Target</div><div class="row-sub">${fpsSub}</div></div>
+          ${seg('fps', st.fps, fpsOpts, lk.fps, fpsDisabled)}
+        </div>
+        ${isMetal ? `
+        <div class="row">
+          <div><div class="row-title">Native Metal MSAA</div><div class="row-sub">Auto uses 1× at 1440p/4K/MetalFX and 2× at 720p</div></div>
           ${seg('msaa', st.msaa, ['Auto', '1x', '2x'], lk.msaa)}
         </div>` : `
         <div class="row">
@@ -519,7 +546,8 @@ function render() {
     fm.textContent = st.error;
   } else {
     fm.className = 'footer-meta';
-    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${esc(st.res)} · ${esc(st.fps)} Hz · ${isMetal ? 'MSAA '+esc(st.msaa) : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
+    const resTag = isMetal && st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
+    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${resTag} · ${esc(st.fps)} Hz · ${isMetal ? 'MSAA '+esc(st.msaa) : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
   }
   document.getElementById('btnSave').disabled = st.busy || !!st.error || !st.unsaved;
   document.getElementById('btnReset').disabled = st.busy;
@@ -573,14 +601,39 @@ struct WebViewWindow::Impl {
       NSString* field = dict[@"field"];
       id val = dict[@"value"];
       auto& d = model->Draft();
+      auto clamp4kFps = [&]() {
+        if (d.graphics_backend == GraphicsBackend::Metal && d.render_resolution == RenderResolution::Native4K) {
+          const int max_fps = d.metal_fx ? 120 : 60;
+          if (RateToInt(d.frame_rate_mode) > max_fps) {
+            d.frame_rate_mode = d.metal_fx ? FrameRateMode::Fps120 : FrameRateMode::Fps60;
+          }
+        }
+      };
       if ([field isEqualToString:@"backend"] && [val isKindOfClass:[NSString class]]) {
         d.graphics_backend = [(NSString*)val isEqualToString:@"Metal"] ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
+        if (d.graphics_backend == GraphicsBackend::Metal &&
+            (d.render_resolution == RenderResolution::Native1080 || d.render_resolution == RenderResolution::Automatic)) {
+          d.render_resolution = RenderResolution::Native1440;
+        }
+        clamp4kFps();
       } else if ([field isEqualToString:@"res"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
-        if ([s isEqualToString:@"720p"]) d.render_resolution = RenderResolution::Native720;
-        else if ([s isEqualToString:@"1080p"]) d.render_resolution = RenderResolution::Native1080;
-        else if ([s isEqualToString:@"1440p"]) d.render_resolution = RenderResolution::Native1440;
-        else if ([s isEqualToString:@"auto"]) d.render_resolution = RenderResolution::Automatic;
+        if ([s isEqualToString:@"720p"]) {
+          d.render_resolution = RenderResolution::Native720;
+          d.metal_fx = false;
+        } else if ([s isEqualToString:@"1080p"]) {
+          d.render_resolution = RenderResolution::Native1080;
+        } else if ([s isEqualToString:@"1440p"]) {
+          d.render_resolution = RenderResolution::Native1440;
+        } else if ([s isEqualToString:@"4K"] || [s isEqualToString:@"4k"]) {
+          d.render_resolution = RenderResolution::Native4K;
+        } else if ([s isEqualToString:@"auto"]) {
+          d.render_resolution = RenderResolution::Automatic;
+        }
+        clamp4kFps();
+      } else if ([field isEqualToString:@"metalfx"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_fx = [(NSNumber*)val boolValue] && (d.render_resolution != RenderResolution::Native720);
+        clamp4kFps();
       } else if ([field isEqualToString:@"fps"] && [val isKindOfClass:[NSString class]]) {
         int r = [(NSString*)val intValue];
         if (r == 30) d.frame_rate_mode = FrameRateMode::Fps30;
@@ -588,6 +641,7 @@ struct WebViewWindow::Impl {
         else if (r == 120) d.frame_rate_mode = FrameRateMode::Fps120;
         else if (r == 180) d.frame_rate_mode = FrameRateMode::Fps180;
         else if (r == 240) d.frame_rate_mode = FrameRateMode::Uncapped240;
+        clamp4kFps();
       } else if ([field isEqualToString:@"msaa"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"1x"]) d.metal_msaa = MetalMsaa::Msaa1x;
@@ -616,19 +670,30 @@ struct WebViewWindow::Impl {
       if ([name isEqualToString:@"1440p180"]) {
         d.graphics_backend = GraphicsBackend::Metal;
         d.render_resolution = RenderResolution::Native1440;
+        d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps180;
         d.metal_msaa = MetalMsaa::Auto;
         d.vsync = false;
-      } else if ([name isEqualToString:@"1440p2x"]) {
+      } else if ([name isEqualToString:@"1440pMfx"]) {
         d.graphics_backend = GraphicsBackend::Metal;
         d.render_resolution = RenderResolution::Native1440;
-        d.frame_rate_mode = FrameRateMode::Fps120;
-        d.metal_msaa = MetalMsaa::Msaa2x;
-      } else if ([name isEqualToString:@"720p60"]) {
+        d.metal_fx = true;
+        d.frame_rate_mode = FrameRateMode::Fps180;
+        d.metal_msaa = MetalMsaa::Auto;
+        d.vsync = false;
+      } else if ([name isEqualToString:@"4k120Mfx"]) {
         d.graphics_backend = GraphicsBackend::Metal;
-        d.render_resolution = RenderResolution::Native720;
+        d.render_resolution = RenderResolution::Native4K;
+        d.metal_fx = true;
+        d.frame_rate_mode = FrameRateMode::Fps120;
+        d.metal_msaa = MetalMsaa::Auto;
+        d.vsync = false;
+      } else if ([name isEqualToString:@"4k60Native"]) {
+        d.graphics_backend = GraphicsBackend::Metal;
+        d.render_resolution = RenderResolution::Native4K;
+        d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps60;
-        d.metal_msaa = MetalMsaa::Msaa2x;
+        d.metal_msaa = MetalMsaa::Auto;
       }
       PushState();
       return;

@@ -18,6 +18,7 @@ std::vector<Field> ExplicitLaunchLocks() {
       {Field::FrameRateMode, "video_mode_refresh_rate"},
       {Field::Vsync, "native_x_renderer_present_mode"}, {Field::GameDataRoot, "game_data_root"},
       {Field::GraphicsBackend, "native_x_renderer_backend"}, {Field::GraphicsBackend, "native_metal_guest"},
+      {Field::MetalMsaa, "native_metal_msaa"}, {Field::MetalFx, "native_metal_metalfx"},
   };
   std::vector<Field> result;
   for (const auto& [field, name] : bindings) {

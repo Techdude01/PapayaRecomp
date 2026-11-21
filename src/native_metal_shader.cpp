@@ -61,7 +61,7 @@ bool Convert(bool pixel,const std::vector<uint8_t>& dxbc,const std::filesystem::
 }
 const TranslatedPair* FindOrTranslateGuestPair(const rg::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vbe,uint64_t ph,const std::vector<uint32_t>& pbe,const std::filesystem::path& dir,std::string& e,bool evidence,uint32_t render_scale){
  timing::Scope translation_timing(timing::ShaderTranslateCompile);
- if(render_scale!=1&&render_scale!=2){e="unsupported shader render scale";return nullptr;}
+ if(render_scale!=1&&render_scale!=2&&render_scale!=3){e="unsupported shader render scale";return nullptr;}
 
  struct PreFastSlot {
    uint64_t vh = 0, ph = 0;

@@ -521,7 +521,7 @@ int main(int argc,char** argv)try{@autoreleasepool{
      Check(!PrepareResolvedSampling((__bridge void*)d,(__bridge void*)q,scaled,17,9,error),"dirty scaled producer accepted");
      scaled.dirty_by_cpu=false;scaled.covered_max_y=8;
      Check(!PrepareResolvedSampling((__bridge void*)d,(__bridge void*)q,scaled,17,9,error),"host size fabricated logical coverage");
-     scaled.covered_max_y=32;scaled.render_scale=3;
+     scaled.covered_max_y=32;scaled.render_scale=4;
      Check(!PrepareResolvedSampling((__bridge void*)d,(__bridge void*)q,scaled,17,9,error),"unsupported fractional/general scale accepted");
      scaled.render_scale=2;scaled.width=65;
      Check(!PrepareResolvedSampling((__bridge void*)d,(__bridge void*)q,scaled,17,9,error),"inconsistent logical/host backing accepted");

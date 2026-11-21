@@ -1465,7 +1465,12 @@ def main() -> int:
                     parsed = float(v)
                 else:
                     parsed = v
-                profile["cvars"][k] = parsed
+                if k == "native_x_renderer_resolution_scale":
+                    profile["scale"] = parsed
+                elif k == "video_mode_refresh_rate":
+                    profile["refresh"] = parsed
+                else:
+                    profile["cvars"][k] = parsed
             metal_probe = profile.get("metal_lifecycle_probe", False)
             if args.trace is None and not metal_probe:
                 args.trace = (ROOT / profile["trace"]).resolve()

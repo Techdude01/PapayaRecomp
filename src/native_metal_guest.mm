@@ -1894,7 +1894,7 @@ void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;}
 void GuestExecutor::SetPresenter(AddressTranslator translator,Presenter presenter){impl_->translator=std::move(translator);impl_->presenter=std::move(presenter);}
 void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;impl_->RefreshFrameSettings();}
 bool GuestExecutor::SetRenderScale(uint32_t scale,std::string& error){
-  if(!RenderScale{scale}.Supported()||impl_->sequence){error="render scale must be 1 or 2 and fixed before commands";return false;}
+  if(!RenderScale{scale}.Supported()||impl_->sequence){error="render scale must be 1, 2, or 3 and fixed before commands";return false;}
   impl_->render_scale=scale;impl_->RefreshFrameSettings();return true;
 }
 uint32_t GuestExecutor::GetRenderScale() const{return impl_->render_scale;}

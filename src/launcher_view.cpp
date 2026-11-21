@@ -77,6 +77,7 @@ const char* RenderName(RenderResolution resolution) {
     case RenderResolution::Native720: return "1280 x 720 (1x)";
     case RenderResolution::Native1080: return "1920 x 1080 (1.5x)";
     case RenderResolution::Native1440: return "2560 x 1440 (2x)";
+    case RenderResolution::Native4K: return "3840 x 2160 (4K)";
     case RenderResolution::Automatic: return "Automatic";
   }
   return "Unknown";

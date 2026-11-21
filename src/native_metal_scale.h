@@ -3,11 +3,11 @@
 #include "native_metal_color_ops.h"
 
 namespace cosmic::metal {
-// Integer subset of NativeX RenderScale's edge mapping: at 1x/2x its rounded
+// Integer subset of NativeX RenderScale's edge mapping: at 1x/2x/3x its rounded
 // HostX/HostY are exact multiplication. Guest addresses/pitches never use this.
 struct RenderScale {
   uint32_t value=1;
-  constexpr bool Supported() const { return value==1 || value==2; }
+  constexpr bool Supported() const { return value==1 || value==2 || value==3; }
   constexpr bool Extent(uint32_t width,uint32_t height,uint32_t& host_width,
                         uint32_t& host_height,uint32_t limit=16384) const {
     if(!Supported() || !width || !height || uint64_t(width)*value>limit ||
