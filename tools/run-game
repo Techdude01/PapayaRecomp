@@ -1482,7 +1482,25 @@ def main() -> int:
                             game_verification=False)
             print(json.dumps(plan, indent=2), flush=True)
             if args.command == "run":
-                status = run_profile(args.profile, profile, args)
+                caff = None
+                if shutil.which("caffeinate"):
+                    try:
+                        caff = subprocess.Popen(
+                            ["caffeinate", "-diu", "-w", str(os.getpid())],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except OSError:
+                        caff = None
+                try:
+                    status = run_profile(args.profile, profile, args)
+                finally:
+                    if caff is not None:
+                        caff.terminate()
+                        try:
+                            caff.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            caff.kill()
                 if not profile["visible"]:
                     try:
                         subprocess.run([str(ROOT / "tools/storage-gc"), "--artifacts-only",
