@@ -1,6 +1,19 @@
 # ReXGlue SDK pin
 
-## Current local pin — 2026-11-20
+## Current local pin — ReXGlue v0.11.0
+
+The parent repository pins `external/rexglue-sdk` to ReXGlue **`v0.11.0`** on branch **`v0.11.0-cosmicr`**, commit **`bc8bba88`** (`bc8bba885efc593d46057f7ca91822398157afe0`, `Port cosmicR runtime integration to ReXGlue v0.11.0`).
+
+| Field | Value |
+| --- | --- |
+| SDK version | `v0.11.0` |
+| Branch | `v0.11.0-cosmicr` |
+| Commit | `bc8bba885efc593d46057f7ca91822398157afe0` (`bc8bba88`) |
+| Commit subject | *Port cosmicR runtime integration to ReXGlue v0.11.0* |
+
+> **Before publishing cosmicR publicly:** Ensure `v0.11.0-cosmicr` (`bc8bba88`) is pushed to the public ReXGlue fork referenced in `.gitmodules` so `git clone --recurse-submodules` works cleanly for external users.
+
+## Previous local pin — 2026-11-20
 
 The parent repository pins `external/rexglue-sdk` to **`f11e96d2d81ceb347fda3290e2c731af485f84a3`** (`Add GetGammaRamp, input trace finalization, bulk constant writes, and diagnostics`), with a clean submodule working tree.
 

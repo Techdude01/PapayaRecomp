@@ -1,143 +1,63 @@
-<div align="center">
-
 # cosmicR
 
-**Ben 10: Ultimate Alien — Cosmic Destruction, running natively on Apple Silicon.**
+cosmicR is an Apple Silicon port of the Xbox 360 version of *Ben 10: Ultimate Alien — Cosmic Destruction*. It recompiles the game's PowerPC executable at build time and renders through Metal. Bring your own supported Xbox 360 copy.
 
-Static recompilation of the Xbox 360 PowerPC binary into C++ via
-[ReXGlue](https://github.com/rexglue/rexglue-sdk). No emulation, no JIT.
+## Play on Mac
 
-`pre-alpha` · `macOS 14+` · `arm64` · testable in-game, not polished
+You need an Apple Silicon Mac, `cosmicR.app`, and an extracted copy of the supported Xbox 360 release. Keep `default.xex` at the top level of the game folder alongside the assets. [Game files and supported hash](docs/GAME-FILES.md)
 
-</div>
+1. Open **cosmicR.app**.
+2. In **Game Files**, click **Choose Folder…**, select your game folder, then click **Verify**.
+3. In **Video & Metal**, choose your resolution, frame-rate target, and optional MetalFX Spatial upscaling.
+4. Click **Launch Game**.
 
----
+Building the app yourself? See the [developer guide](docs/DEVELOPMENT.md).
 
-> **cosmicR includes no game assets.** You must own a copy of the Xbox 360
-> release. cosmicR is not affiliated with, endorsed by, or supported by
-> Cartoon Network, Bandai Namco, or Microsoft. See [NOTICE.md](NOTICE.md).
-> Do not ask for ROMs, ISOs, or downloads.
+The game boots, reaches the menus, and runs in-game. Rendering bugs remain, including a recent nearly black Amazon capture. A full playthrough is still unverified.
 
-## Quick start
+## Why cosmicR on Mac?
 
-### 1. Verify your game copy
+cosmicR is built specifically for Apple Silicon performance and fidelity rather than gameplay mods or extra content. The recompiled game runs natively as arm64 code on ReXGlue `v0.11.0`, while a custom Native Metal renderer bypasses the stock Xenia host GPU backend to drive Apple Silicon's TBDR architecture directly — targeting high-refresh native 720p–4K and MetalFX Spatial playback while keeping guest gameplay authentic.
 
-Recompiled code is built for **one specific `default.xex`**. A different region,
-revision, or repack will not run correctly — it is not a "works anyway" situation.
+| Project | Game edition | Platform & focus |
+| --- | --- | --- |
+| **cosmicR** | Xbox 360 | **Apple Silicon macOS** — performance-focused custom Native Metal renderer, MetalFX Spatial, high-refresh (up to 240 Hz), authentic guest gameplay |
+| [Cosmic Recomp by ExtremestoneGG](https://github.com/ExtremestoneGG/Cosmic-Recompi#readme) | Xbox 360 | **Windows 10/11 x64 (Direct3D 12)** — foundational ReXGlue PC port with in-game video options and All Aliens support |
+| [Cosmic Recomp community continuation](https://github.com/nour9264/Cosmic-Recomp-work#readme) | Xbox 360 | **Windows 10/11 x64 (Direct3D 12)** — feature-rich community continuation adding playable Alien Force / PS3 forms, 10 languages, PC mouse/music integration, and enhanced cinematics |
+| [Ben10CosmicDestructionPC](https://github.com/GenissonEmilio/Ben10CosmicDestructionPC#readme) | PS2, US release | **Linux x86-64** — experimental PS2Recomp port |
 
-```sh
-tools/verify-game "/path/to/your/game"
-```
+## M3 Pro frame-rate targets
 
-It prints either `OK` with the resolved paths, or exactly one problem to fix.
-Supported builds are listed in [docs/supported-hashes.json](docs/supported-hashes.json).
+The launcher offers the targets below in Metal mode. Recommendations are based on measured in-game M3 Pro replays; step down one tier if you want extra headroom for busier scenes.
 
-Your folder must look like this — `default.xex` at the top level, next to the
-asset folders:
+| Resolution | Launcher targets (FPS) | Recommended M3 Pro cap | Observed M3 Pro gameplay |
+| --- | --- | ---: | ---: |
+| 720p native | 60 / 120 / 180 / 240 | 240 FPS | ~250 FPS guest (~231 displayed) |
+| 1080p native | 60 / 120 / 180 / 240 | 180 FPS | ~189 FPS guest (~179 displayed) |
+| 1440p native | 60 / 120 / 180 / 240 | 120 FPS | ~133 FPS guest (~127 displayed) |
+| 4K with MetalFX Spatial | 60 / 120 | 120 FPS | ~123 FPS guest (~120 displayed) |
+| 4K native | 60 | 60 FPS | ~61 FPS guest (~60 displayed) |
 
-```
-game/
-├── default.xex
-├── system.cnf
-├── fmv/  global/  l_chin/  l_cred/  l_mili/  l_pari/
-├── l_romd/  l_romn/  l_rush/  l_titl/  l_tokd/  l_tokn/
-└── $SystemUpdate/
-```
-
-### 2. Put it where cosmicR looks
-
-Copy your folder to **`~/Library/Application Support/cosmicR/game/`** — or keep
-it anywhere and point at it explicitly (step 3). Detailed help:
-[docs/GAME-FILES.md](docs/GAME-FILES.md).
-
-### 3. Run
-
-- **App:** double-click `cosmicR.app` to open Play, Video and Game Files settings.
-  Select a prepared game folder if needed, then press Play to verify it and start.
-- **Terminal:** `tools/run-game run play` (default game folder: `./game`).
-  See [run profiles and benchmarking](docs/RUNNING.md) for replay and diagnostic runs.
-
-Custom location:
-
-```sh
-tools/run-game run play --game-data "/Volumes/Xbox/game"
-# or directly:
-cosmicR --game_data_root="/Volumes/Xbox/game" --gpu_plugin=xenos
-```
-
-`--gpu_plugin=xenos` is required; without a GPU plugin the guest runs with no
-graphics and presents nothing.
-
-## Status
-
-| Area | State |
-| --- | --- |
-| Boot, title screen, menus | Working |
-| In-game rendering | Working, with known visual defects |
-| Audio | Working (guest audio completion events are required) |
-| Saves | Working; stored under the user data folder |
-| Full playthrough | **Not verified end to end** |
-| Performance | Benchmarked on Apple Silicon; actively optimized |
-| Intel Macs, Windows, Linux | Not supported |
-
-Known defects are tracked as GitHub issues. Reports are welcome once you have
-run `tools/verify-game` — a problem that reproduces with an unsupported XEX
-will not be diagnosable.
-
-## Building from source
-
-Requires CMake 3.25+, Ninja, a C++23 clang, and the pinned ReXGlue submodule.
-Recompiled code is generated at build time from your own XEX — nothing derived
-is committed.
-
-```sh
-git clone --recurse-submodules <repo> cosmicR && cd cosmicR
-cp -R "/path/to/your/game" ./game          # verified copy from step 1
-tools/verify-game ./game
-cmake --preset mac-arm64-release
-cmake --build --preset mac-arm64-release
-tools/package-app                          # -> build/cosmicR.app
-```
-
-Full toolchain notes, the renderer dependency and the exact SDK pin:
-[docs/BUILDING.md](docs/BUILDING.md).
-
-## Documentation
-
-| Doc | Contents |
-| --- | --- |
-| [docs/GAME-FILES.md](docs/GAME-FILES.md) | What counts as a supported copy, folder layout, troubleshooting |
-| [docs/BUILDING.md](docs/BUILDING.md) | Toolchain, codegen, packaging, tests |
-| [docs/RUNNING.md](docs/RUNNING.md) | Run profiles, replays, and diagnostic captures |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | ReXGlue, Native Metal, and NativeX/Vulkan rendering layout |
-| [docs/BENCHMARKING.md](docs/BENCHMARKING.md) | Current performance baselines, clocks, and A/B policy |
-| [docs/DEBUGGING.md](docs/DEBUGGING.md) | Diagnostics, PPC lookup helpers, and troubleshooting tips |
-| [docs/supported-hashes.json](docs/supported-hashes.json) | Verified `default.xex` hashes |
-| [docs/rexglue-pin.md](docs/rexglue-pin.md) | Exact ReXGlue revision this build depends on |
-| [docs/dependencies.md](docs/dependencies.md) | Third-party components, licenses, provenance |
-| [AGENTS.md](AGENTS.md) | Working rules for contributors (incl. AI agents) |
+The launcher also offers 30 FPS. All rows are matched ReXGlue `v0.11.0` Native Metal replays on M3 Pro (`6a54a6`, `af1c42`, `1b4b4b`, `f22de2`, `c776da`). [Run details and measurement notes](docs/DEVELOPMENT.md#m3-pro-performance)
 
 ## How it works
 
-The Xbox 360 executes PowerPC. ReXGlue parses `default.xex`, translates each
-guest function to C++ ahead of time, and links that generated code against a
-runtime implementing the Xbox 360 kernel, graphics (Xenos), audio and input.
-The result is a normal native binary — there is no interpreter and no guest
-instruction runs at runtime.
+```mermaid
+flowchart LR
+    A["Xbox 360 default.xex"] -->|ReXGlue codegen| B["arm64 game + Xbox 360 runtime"]
+    C["macOS launcher"] -->|Verifies files and starts| B
+    B -->|Xenos commands| D["Native Metal renderer"]
+    D --> E["macOS window"]
+```
 
-Because translation is static, guest addresses are baked into the generated
-code. That is why the exact binary matters, and why new gameplay findings have
-to be fixed in the runtime rather than "worked around".
+[Architecture and renderer backends](docs/ARCHITECTURE.md)
 
-## Attribution & License
+## Reporting a bug
 
-cosmicR builds on the work of several open-source projects and platform SDKs:
+Verify your copy in **Game Files** first. Include your Mac model, macOS version, cosmicR revision, renderer and video settings, and the level or menu where the problem occurs. A screenshot and the run log help with rendering issues. [Debugging guide](docs/DEBUGGING.md)
 
-- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** — static PowerPC recompiler and Xbox 360 runtime (BSD-3-Clause)
-- **[Xenia](https://github.com/xenia-project/xenia) / [macXenos](https://github.com/bourbonicfisky/macXenos)** — Xbox 360 Xenos GPU models and DXBC→DXIL→Metal shader translation wrappers (BSD-3-Clause)
-- **[NativeXRenderer](https://github.com/ElGuslml/NativeXRenderer)** (MIT) & **[DiligentCore](https://github.com/DiligentGraphics/DiligentEngine)** (Apache-2.0) — command-queue external executor seam and optional Vulkan backend
-- **[DirectXShaderCompiler (`dxilconv`)](https://github.com/microsoft/DirectXShaderCompiler)** — DXBC-to-DXIL conversion (UIUC/NCSA)
-- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) & MetalFX** — DXIL-to-Metal AIR runtime and `MTLFXSpatialScaler` upscaling (Apple EULA / macOS SDK)
-- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)**, **[xxHash](https://github.com/Cyan4973/xxHash)**, **[SDL3](https://github.com/libsdl-org/SDL)**, and supporting libraries
+## Credits
 
-cosmicR's own source is **BSD-3-Clause** — see [LICENSE](LICENSE). Full third-party notices, licenses, and distribution guidelines are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [NOTICE.md](NOTICE.md), and [docs/dependencies.md](docs/dependencies.md).
+cosmicR uses ReXGlue and Xenia for recompilation, the Xbox 360 runtime, and Xenos GPU models; macXenos, DirectXShaderCompiler (dxilconv), and Apple's Metal Shader Converter for shader conversion; and NativeXRenderer and DiligentCore for graphics integration. [ReXGlue](https://github.com/rexglue/rexglue-sdk) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+cosmicR is an unofficial project. The repository contains no game files. [BSD 3-Clause license](LICENSE) · [Project notice](NOTICE.md)
