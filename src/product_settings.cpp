@@ -385,9 +385,7 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "cosmic.metal_guest", "true");
     add(Field::GraphicsBackend, "cosmic.metal_perf_profile", "full");
     const bool enable_mfx =
-        v.metal_fx && (v.render_resolution == RenderResolution::Native1440 ||
-                       v.render_resolution == RenderResolution::Native4K ||
-                       v.render_resolution == RenderResolution::Native1080);
+        v.metal_fx && v.render_resolution != RenderResolution::Native720;
     add(Field::MetalFx, "native_metal.metalfx", enable_mfx ? "true" : "false");
     add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));

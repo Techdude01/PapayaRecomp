@@ -13,6 +13,7 @@
 #include "native_metal_census.h"
 #include "native_metal_deferred_clear.h"
 #include "native_metal_settings.h"
+#include <rex/logging/log_category.h>
 #include <rex/xenos/register.h>
 #include "state.h"
 #include <rex/xenos/texture.h>
@@ -122,7 +123,13 @@ struct GuestExecutor::Impl {
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
   uint32_t SurfaceScale(const GuestSurface& s) const {
-    if (s.depth && s.width == 1024 && s.height == 1024) return 1;
+    if (s.depth && s.width == 1024 && s.height == 1024) {
+      const uint32_t override_scale = GetNativeMetalSettings().shadow_scale.Get();
+      if (override_scale == 0) {
+        return render_scale == 1 ? 1u : (render_scale == RenderScale::k1_5x ? RenderScale::k1_5x : 2u);
+      }
+      return RenderScale{override_scale}.Supported() ? override_scale : 1u;
+    }
     if (fast_path && !retain_all && GetNativeMetalSettings().native_small_targets.Get() &&
         s.width == 320 && s.height == 180) return 1;
     return render_scale;
@@ -201,6 +208,9 @@ struct GuestExecutor::Impl {
   std::map<std::pair<uint64_t,uint64_t>,bool> probe_captured;
   uint32_t active_probe_frame=UINT32_MAX;
   bool probe_quad_captured=false;
+  std::atomic<bool> live_probe_pending{false};
+  bool live_probe_active=false;
+  std::filesystem::path live_probe_dir;
   bool ProbeFrame() const { return present_commands == active_probe_frame; }
   GuestFrameStats live_stats;
   uint64_t stats_swap_count=0;
@@ -640,7 +650,7 @@ struct GuestExecutor::Impl {
     if(active_probe_frame==UINT32_MAX && probe_start!=UINT32_MAX && present_commands>=probe_start &&
        c.surfaces[0] && (!GetNativeMetalSettings().scene_probe_require_depth.Get()||c.surfaces[4]) && c.surfaces[0].width>=1280)active_probe_frame=present_commands;
     const bool probe=ProbeFrame();
-    const bool geometry_capture=probe && c.surfaces[0].msaa()!=0;
+    const bool geometry_capture=probe && (live_probe_active ? bool(c.surfaces[0]) : (c.surfaces[0].msaa()!=0));
     auto probe_key=std::make_pair(c.programs[0]->hash,c.programs[1]->hash);
     const auto probe_init=registers.Get<reg::VGT_DRAW_INITIATOR>();
     const bool probe_quad=probe && c.surfaces[0].msaa() && probe_init.num_indices==4 && probe_init.source_select==xenos::SourceSelect::kAutoIndex && !probe_quad_captured;
@@ -650,7 +660,8 @@ struct GuestExecutor::Impl {
     // Preserve authentic inputs before any unsupported-state guard. Otherwise a
     // blocked draw loses the inline vertices needed to reproduce its contract.
     if(!fast_path || retain_all || capture || geometry_capture) {
-    const auto inputs=directory/("draw-input-"+std::to_string(sequence));
+    const auto& out_root = (live_probe_active && probe && !live_probe_dir.empty()) ? live_probe_dir : directory;
+    const auto inputs=out_root/("draw-input-"+std::to_string(sequence));
     std::filesystem::create_directories(inputs);
     auto save=[&](const std::filesystem::path& name,const void* bytes,size_t size){
       std::ofstream f(inputs/name,std::ios::binary);f.write(static_cast<const char*>(bytes),size);f.close();return bool(f);
@@ -1929,7 +1940,9 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
     timing::Scope operation(kind);
     bool ok=false;
     if (impl_->fast_path && !impl_->retain_all &&
-        GetNativeMetalSettings().scene_probe_frame.Get() == UINT32_MAX && !impl_->failed) {
+        GetNativeMetalSettings().scene_probe_frame.Get() == UINT32_MAX &&
+        !impl_->live_probe_pending.load(std::memory_order_relaxed) &&
+        !impl_->live_probe_active && !impl_->failed) {
       if(!impl_->device)error="guest executor uninitialized";
       else if(impl_->render_scale>1&&(!impl_->fast_path||impl_->retain_all))error="scaled rendering requires GPU fast path";
       else ok=impl_->Run(c,error);
@@ -1969,9 +1982,11 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
     timing::Scope evidence(timing::Evidence);
     if(impl_->fast_path) {
       const uint32_t probe_start=GetNativeMetalSettings().scene_probe_frame.Get();
-      if(probe_start!=UINT32_MAX && impl_->present_commands>=probe_start && impl_->present_commands<=uint64_t(probe_start)+1){
+      const bool live_match = impl_->live_probe_active && impl_->ProbeFrame() && !impl_->live_probe_dir.empty();
+      if(live_match || (probe_start!=UINT32_MAX && impl_->present_commands>=probe_start && impl_->present_commands<=uint64_t(probe_start)+1)){
+        const auto& out_root = live_match ? impl_->live_probe_dir : impl_->directory;
         nlohmann::json surfaces=nlohmann::json::array();for(const auto& s:c.surfaces)surfaces.push_back({s.surface_info,s.info,s.width,s.height,s.depth});
-        std::ofstream(impl_->directory/"probe-commands.jsonl",std::ios::app)<<nlohmann::json({{"sequence",impl_->sequence},{"type",unsigned(c.type)},{"surfaces",surfaces},{"arguments",c.r},{"dest_base",c.dest_base},{"source_rect",c.source_rect},{"dest_point",c.dest_point},{"color",c.color},{"tiling",impl_->tiled},{"tile_size",{impl_->width,impl_->height}},{"vs",c.programs[0]?c.programs[0]->hash:0},{"ps",c.programs[1]?c.programs[1]->hash:0}}).dump()<<'\n';
+        std::ofstream(out_root/"probe-commands.jsonl",std::ios::app)<<nlohmann::json({{"sequence",impl_->sequence},{"type",unsigned(c.type)},{"surfaces",surfaces},{"arguments",c.r},{"dest_base",c.dest_base},{"source_rect",c.source_rect},{"dest_point",c.dest_point},{"color",c.color},{"tiling",impl_->tiled},{"tile_size",{impl_->width,impl_->height}},{"vs",c.programs[0]?c.programs[0]->hash:0},{"ps",c.programs[1]?c.programs[1]->hash:0}}).dump()<<'\n';
       }
       if(!ok) {
         impl_->failed=true;impl_->last_error=error;
@@ -1989,6 +2004,23 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       ++impl_->sequence;
       evidence.Stop();
       if(!ok||c.type==Command::Type::kPresent){
+        if (c.type==Command::Type::kPresent) {
+          if (impl_->live_probe_active && impl_->present_commands > impl_->active_probe_frame) {
+            REXLOG_INFO("[LIVE_PROBE] Captured frame {} draws to {}", impl_->active_probe_frame,
+                        impl_->live_probe_dir.string());
+            impl_->live_probe_active = false;
+            impl_->active_probe_frame = UINT32_MAX;
+          } else if (impl_->live_probe_pending.exchange(false, std::memory_order_acquire)) {
+            std::filesystem::path dir;
+            { std::lock_guard<std::mutex> lock(impl_->stats_mutex); dir = impl_->live_probe_dir; }
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::create_directories(dir, ec);
+            impl_->active_probe_frame = static_cast<uint32_t>(impl_->present_commands);
+            impl_->live_probe_active = true;
+            REXLOG_INFO("[LIVE_PROBE] Armed for frame {} -> {}", impl_->active_probe_frame, dir.string());
+          }
+        }
         if (impl_->census && impl_->census->IsEnabled()) {
           impl_->census->EndFrame(impl_->timing_frame);
         }
@@ -2049,5 +2081,13 @@ void GuestExecutor::SetDisplayStats(double fps, double frame_time_ms,
   impl_->live_stats.frame_count = frame_count;
   impl_->live_stats.coalesced_count = coalesced_count;
   impl_->live_stats.displayed_interval_ms = last_interval_ms;
+}
+void GuestExecutor::RequestLiveProbe(const std::filesystem::path& output_dir) {
+  if(!impl_) return;
+  {
+    std::lock_guard<std::mutex> lock(impl_->stats_mutex);
+    impl_->live_probe_dir = output_dir;
+  }
+  impl_->live_probe_pending.store(true, std::memory_order_release);
 }
 }

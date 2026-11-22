@@ -22,6 +22,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
   REX_SETTING(bool, metalfx, false,
               "Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
+  REX_SETTING(rex::u32, cas_sharpness, 50,
+              "Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
   REX_SETTING(bool, capture_gameplay_frame, false,
               "Capture a GPU frame trace on the first gameplay frame");
   REX_SETTING(bool, private_guest_textures, true,
@@ -34,6 +36,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Require a depth surface before starting scene probe");
   REX_SETTING(rex::u32, msaa, 0,
               "Native Metal MSAA override (0=guest, 1=1x, 2=2x)");
+  REX_SETTING(rex::u32, anisotropy, 16,
+              "Forced anisotropic filtering level for linear mipmapped textures (0=guest, 1..16)");
   REX_SETTING(bool, mid_frame_kickoff, false,
               "Kick off mid-frame command buffers");
   REX_SETTING(bool, timing_trace, false,
@@ -42,8 +46,10 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Use compact resolve regions when possible");
   REX_SETTING(bool, discard_before_full_clear, true,
               "Discard render target contents before full clears");
-  REX_SETTING(bool, native_small_targets, true,
+  REX_SETTING(bool, native_small_targets, false,
               "Keep small offscreen render targets at native 1x resolution");
+  REX_SETTING(rex::u32, shadow_scale, 0,
+              "Shadow map (1024x1024 depth) scale override (0=auto up to 2x, 1=1x, 2=2x, 3=3x)");
   REX_SETTING(bool, compressed_resolves, true,
               "Keep resolved textures in GPU-compressed storage");
   REX_SETTING(bool, defer_tiled_ram_scatter, true,
@@ -58,6 +64,10 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Capture at MTLDevice scope instead of MTLCommandQueue scope");
   REX_SETTING(std::string, shader_cache_dir, "out/cache/metal_shaders",
               "Persistent disk cache for converted Metal shader libraries");
+  REX_SETTING(std::string, texture_dump_dir, "",
+              "Directory to dump unique decoded 2D guest textures as <hash16>.png");
+  REX_SETTING(std::string, texture_pack_dir, "",
+              "Directory containing HD replacement <hash16>.dds (DX10 BC7) textures");
 };
 
 inline NativeMetalSettings& GetNativeMetalSettings() {

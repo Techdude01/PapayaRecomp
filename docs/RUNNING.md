@@ -80,7 +80,7 @@ tools/storage-gc          # dry-run
 tools/storage-gc --apply
 ```
 
-See [BENCHMARKING.md](BENCHMARKING.md) for clocks, variance caveats, and acceptance rules.
+See [BENCHMARKING.md](BENCHMARKING.md) for clocks, variance caveats, and acceptance rules. See [ENHANCEMENTS.md](ENHANCEMENTS.md) for Native Metal visual settings (anisotropy, shadow/bloom scaling, CAS), >60 Hz timing fixes, HD BC7 texture packs, and save time-travel.
 
 ## 4. Troubleshooting
 

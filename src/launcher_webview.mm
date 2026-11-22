@@ -465,10 +465,10 @@ function render() {
       ? (mfxActive ? '4K MetalFX supports up to 120 Hz' : '4K Native supports up to 60 Hz · enable MetalFX for 120 Hz')
       : 'Guest presentation refresh cadence';
     const mfxSub = is720
-      ? 'Select 1080p, 1440p, or 4K to enable Apple MetalFX upscaling'
-      : (is4k ? 'Upscales native 1080p (2×) to 4K via MetalFX · unlocks 120 Hz'
-              : (st.res === '1080p' ? 'Upscales 720p to 1080p via MetalFX for max FPS'
-                                    : 'Upscales 720p to crisp 1440p for locked 120+ FPS'));
+      ? 'Select 1080p, 1440p, or 4K to enable Apple MetalFX Spatial upscaling'
+      : (is4k ? 'Renders internally at 1080p (1.5×) and spatially upscales to 4K · unlocks 120 Hz'
+              : (st.res === '1080p' ? 'Renders internally at 720p (1×) and spatially upscales to 1080p for max FPS'
+                                    : 'Renders internally at 720p (1×) and spatially upscales to 1440p for locked 120+ FPS'));
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">

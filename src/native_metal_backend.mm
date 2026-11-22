@@ -400,18 +400,20 @@ bool Backend::Resize(uint32_t width, uint32_t height, std::string& error) {
       error = "Native Metal Resize requires Initialize";
       return false;
     }
-    if (impl_->width == width && impl_->height == height) return true;
     if (!impl_->child.superview || impl_->child.layer != impl_->layer) {
       error = "Native Metal owned child view/layer is detached or replaced";
       return false;
     }
+    const CGFloat scale = impl_->child.window ? impl_->child.window.backingScaleFactor : 1.0;
+    if (impl_->layer.contentsScale != scale) impl_->layer.contentsScale = scale;
+    const CGRect bounds = impl_->child.bounds;
+    if (!CGRectEqualToRect(impl_->layer.frame, bounds)) impl_->layer.frame = bounds;
+    if (impl_->width == width && impl_->height == height) return true;
     size_t row_bytes = 0, byte_count = 0;
     if (!Layout(impl_->device, width, height, row_bytes, byte_count, error)) return false;
     // Existing slots retain their own drawable, dimensions and aligned buffer.
     if (width && height) impl_->layer.drawableSize = CGSizeMake(width, height);
-    impl_->layer.contentsScale = impl_->child.window ? impl_->child.window.backingScaleFactor : 1.0;
     impl_->child.hidden = (width == 0 || height == 0);
-    impl_->layer.frame = impl_->child.bounds;
     impl_->width = width;
     impl_->height = height;
     impl_->row_bytes = row_bytes;
@@ -570,19 +572,39 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           out.uv = uv[vid];
           return out;
         }
+        struct PresentParams {
+          uint swizzle;
+          uint gamma_identity;
+          float sharpness;
+        };
         fragment half4 ps(VertexOut in [[stage_in]],
                           texture2d<half,access::sample> tex [[texture(0)]],
                           texture2d<half,access::read> lut [[texture(1)]],
-                          constant uint2& params [[buffer(0)]]) {
+                          constant PresentParams& params [[buffer(0)]]) {
           constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
           half4 c = tex.sample(s, in.uv);
-          const uint sw = params.x;
+          if (params.sharpness > 0.0f) {
+            float2 inv_size = float2(1.0f / float(tex.get_width()), 1.0f / float(tex.get_height()));
+            float3 e = float3(c.rgb);
+            float3 b = float3(tex.sample(s, in.uv + float2(0.0f, -inv_size.y)).rgb);
+            float3 d = float3(tex.sample(s, in.uv + float2(-inv_size.x, 0.0f)).rgb);
+            float3 f = float3(tex.sample(s, in.uv + float2(inv_size.x, 0.0f)).rgb);
+            float3 h = float3(tex.sample(s, in.uv + float2(0.0f, inv_size.y)).rgb);
+            float3 mn = min(min(min(b, d), min(f, h)), e);
+            float3 mx = max(max(max(b, d), max(f, h)), e);
+            float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, float3(1e-5f))));
+            float peak = -1.0f / mix(8.0f, 5.0f, params.sharpness);
+            float3 w = amp * peak;
+            float3 out_rgb = saturate((e + (b + d + f + h) * w) / (1.0f + 4.0f * w));
+            c.rgb = half3(out_rgb);
+          }
+          const uint sw = params.swizzle;
           half3 swz;
           for (uint i = 0; i < 3; ++i) {
             uint ch = (sw >> (3 * i)) & 7;
             swz[i] = ch < 4 ? c[ch] : half(ch & 1);
           }
-          if (params.y != 0) return half4(swz, half(1.0));
+          if (params.gamma_identity != 0) return half4(swz, half(1.0));
           uint3 idx = uint3(round(swz * half(255.0)));
           return half4(lut.read(uint2(idx.x, 0)).r,
                        lut.read(uint2(idx.y, 0)).g,
@@ -721,8 +743,18 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       impl_->gamma_valid = true;
     }
     [enc setFragmentTexture:impl_->gamma_tex atIndex:1];
-    uint32_t present_params[2] = {swizzle, impl_->gamma_identity ? 1u : 0u};
-    [enc setFragmentBytes:present_params length:sizeof(present_params) atIndex:0];
+    struct PresentParams {
+      uint32_t swizzle;
+      uint32_t gamma_identity;
+      float sharpness;
+    };
+    const uint32_t cas_setting = GetNativeMetalSettings().cas_sharpness.Get();
+    const float cas_sharpness =
+        (capture.empty() && cas_setting > 0)
+            ? float(std::clamp(cas_setting, 0u, 100u)) / 100.0f
+            : 0.0f;
+    PresentParams present_params{swizzle, impl_->gamma_identity ? 1u : 0u, cas_sharpness};
+    [enc setFragmentBytes:&present_params length:sizeof(present_params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 

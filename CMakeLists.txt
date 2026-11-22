@@ -45,6 +45,7 @@ rexglue_project(cosmic_destruct
 # Sources
 set(COSMICDESTRUCT_SOURCES
     src/main.cpp
+    src/high_fps_fixes.cpp
     src/native_x_renderer_ben10.cpp
 )
 

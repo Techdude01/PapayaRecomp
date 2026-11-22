@@ -7,6 +7,8 @@
 #include "native_metal_deferred_clear.h"
 #include "native_metal_settings.h"
 #import <Metal/Metal.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #define IR_PRIVATE_IMPLEMENTATION
 #include <metal_irconverter_runtime.h>
 #include <rex/bit.h>
@@ -20,12 +22,18 @@
 #include "gpu/xenos/pipeline/texture/cache.h"
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <nlohmann/json.hpp>
 
@@ -296,6 +304,246 @@ void ClearTextureCache() {
   s_texture_views.fill({});
 }
 
+namespace {
+
+std::atomic<uint64_t> s_hd_textures_dumped{0};
+std::atomic<uint64_t> s_hd_textures_replaced{0};
+std::once_flag s_hd_summary_once;
+std::mutex s_hd_hook_mutex;
+std::unordered_set<uint64_t> s_hd_dumped_hashes;
+std::unordered_set<uint64_t> s_hd_missing_pack_hashes;
+
+void RegisterHdTextureSummaryOnce() {
+  std::call_once(s_hd_summary_once, []() {
+    std::atexit([]() {
+      const uint64_t dumped = s_hd_textures_dumped.load(std::memory_order_relaxed);
+      const uint64_t replaced = s_hd_textures_replaced.load(std::memory_order_relaxed);
+      if (dumped > 0 || replaced > 0) {
+        std::fprintf(stderr, "[native_metal] texture hook summary: dumped=%llu replaced=%llu\n",
+                     (unsigned long long)dumped, (unsigned long long)replaced);
+      }
+    });
+  });
+}
+
+uint64_t HashGuestTextureContentFnv1a(uint32_t width, uint32_t height, uint32_t format,
+                                      const uint8_t* mip0_bytes, size_t mip0_size) {
+  uint64_t h = 14695981039346656037ULL;
+  auto feed = [&h](const uint8_t* data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      h ^= uint64_t(data[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  const uint32_t header[3] = {width, height, format};
+  feed(reinterpret_cast<const uint8_t*>(header), sizeof(header));
+  feed(mip0_bytes, mip0_size);
+  return h;
+}
+
+std::string FormatHash16(uint64_t hash) {
+  char buf[17];
+  std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)hash);
+  return std::string(buf, 16);
+}
+
+void DecodeRgb565(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
+  const uint8_t r5 = (c >> 11) & 31u;
+  const uint8_t g6 = (c >> 5) & 63u;
+  const uint8_t b5 = c & 31u;
+  r = uint8_t((r5 << 3) | (r5 >> 2));
+  g = uint8_t((g6 << 2) | (g6 >> 4));
+  b = uint8_t((b5 << 3) | (b5 >> 2));
+}
+
+void DecodeBc1Block(const uint8_t* blk, bool opaque_only, uint8_t out_rgba[16][4]) {
+  const uint16_t c0 = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
+  const uint16_t c1 = uint16_t(blk[2]) | (uint16_t(blk[3]) << 8);
+  uint8_t pal[4][4]{};
+  DecodeRgb565(c0, pal[0][0], pal[0][1], pal[0][2]);
+  pal[0][3] = 255;
+  DecodeRgb565(c1, pal[1][0], pal[1][1], pal[1][2]);
+  pal[1][3] = 255;
+  if (opaque_only || c0 > c1) {
+    for (int ch = 0; ch < 3; ++ch) {
+      pal[2][ch] = uint8_t((2 * int(pal[0][ch]) + int(pal[1][ch]) + 1) / 3);
+      pal[3][ch] = uint8_t((int(pal[0][ch]) + 2 * int(pal[1][ch]) + 1) / 3);
+    }
+    pal[2][3] = 255;
+    pal[3][3] = 255;
+  } else {
+    for (int ch = 0; ch < 3; ++ch) {
+      pal[2][ch] = uint8_t((int(pal[0][ch]) + int(pal[1][ch])) / 2);
+      pal[3][ch] = 0;
+    }
+    pal[2][3] = 255;
+    pal[3][3] = 0;
+  }
+  const uint32_t bits = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) |
+                        (uint32_t(blk[6]) << 16) | (uint32_t(blk[7]) << 24);
+  for (int i = 0; i < 16; ++i) {
+    const uint32_t idx = (bits >> (2 * i)) & 3u;
+    std::memcpy(out_rgba[i], pal[idx], 4);
+  }
+}
+
+void DecodeBc3AlphaBlock(const uint8_t* blk, uint8_t out_rgba[16][4]) {
+  uint8_t apal[8]{};
+  apal[0] = blk[0];
+  apal[1] = blk[1];
+  if (apal[0] > apal[1]) {
+    for (int i = 1; i <= 6; ++i) {
+      apal[i + 1] = uint8_t(((7 - i) * int(apal[0]) + i * int(apal[1]) + 3) / 7);
+    }
+  } else {
+    for (int i = 1; i <= 4; ++i) {
+      apal[i + 1] = uint8_t(((5 - i) * int(apal[0]) + i * int(apal[1]) + 2) / 5);
+    }
+    apal[6] = 0;
+    apal[7] = 255;
+  }
+  uint64_t abits = 0;
+  for (int i = 0; i < 6; ++i) {
+    abits |= uint64_t(blk[2 + i]) << (8 * i);
+  }
+  for (int i = 0; i < 16; ++i) {
+    out_rgba[i][3] = apal[(abits >> (3 * i)) & 7u];
+  }
+}
+
+std::vector<uint8_t> DecodeMip0ToRgba8(const std::vector<uint8_t>& linear, uint32_t w, uint32_t h,
+                                       bool is_dxt1, bool is_dxt4_5) {
+  if (!is_dxt1 && !is_dxt4_5) {
+    return linear;
+  }
+  std::vector<uint8_t> rgba(size_t(w) * h * 4, 0);
+  const uint32_t bx = (w + 3u) / 4u;
+  const uint32_t by = (h + 3u) / 4u;
+  const size_t stride = is_dxt1 ? 8u : 16u;
+  uint8_t block_px[16][4];
+  for (uint32_t yb = 0; yb < by; ++yb) {
+    for (uint32_t xb = 0; xb < bx; ++xb) {
+      const uint8_t* blk = linear.data() + (size_t(yb) * bx + xb) * stride;
+      if (is_dxt1) {
+        DecodeBc1Block(blk, false, block_px);
+      } else {
+        DecodeBc1Block(blk + 8, true, block_px);
+        DecodeBc3AlphaBlock(blk, block_px);
+      }
+      for (uint32_t py = 0; py < 4; ++py) {
+        const uint32_t y = yb * 4 + py;
+        if (y >= h) continue;
+        for (uint32_t px = 0; px < 4; ++px) {
+          const uint32_t x = xb * 4 + px;
+          if (x >= w) continue;
+          std::memcpy(rgba.data() + (size_t(y) * w + x) * 4, block_px[py * 4 + px], 4);
+        }
+      }
+    }
+  }
+  return rgba;
+}
+
+bool WriteRgba8Png(const std::filesystem::path& path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  if (!cs) return false;
+  CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, rgba, size_t(w) * h * 4, nullptr);
+  if (!provider) {
+    CGColorSpaceRelease(cs);
+    return false;
+  }
+  CGImageRef img = CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs,
+                                 static_cast<CGBitmapInfo>(kCGBitmapByteOrderDefault) |
+                                     static_cast<CGBitmapInfo>(kCGImageAlphaLast),
+                                 provider, nullptr, false, kCGRenderingIntentDefault);
+  CGDataProviderRelease(provider);
+  CGColorSpaceRelease(cs);
+  if (!img) return false;
+
+  NSString* ns_path = [NSString stringWithUTF8String:path.c_str()];
+  NSURL* url = [NSURL fileURLWithPath:ns_path];
+  CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, nullptr);
+  if (!dest) {
+    CGImageRelease(img);
+    return false;
+  }
+  CGImageDestinationAddImage(dest, img, nullptr);
+  const bool ok = CGImageDestinationFinalize(dest);
+  CFRelease(dest);
+  CGImageRelease(img);
+  return ok;
+}
+
+id<MTLTexture> LoadReplacementBc7Dds(id<MTLDevice> d, const std::filesystem::path& dds_path,
+                                     uint32_t& out_levels) {
+  if (!d.supportsBCTextureCompression) return nil;
+  std::ifstream file(dds_path, std::ios::binary | std::ios::ate);
+  if (!file) return nil;
+  const std::streamsize file_size = file.tellg();
+  if (file_size <= 148) return nil;
+  std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
+  file.seekg(0, std::ios::beg);
+  if (!file.read(reinterpret_cast<char*>(bytes.data()), file_size)) return nil;
+
+  auto rd32 = [&](size_t off) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, bytes.data() + off, sizeof(v));
+    return v;
+  };
+  if (rd32(0) != 0x20534444u) return nil;   // "DDS "
+  if (rd32(4) != 124u) return nil;          // DDS_HEADER::dwSize
+  const uint32_t dds_h = rd32(12);
+  const uint32_t dds_w = rd32(16);
+  const uint32_t dds_mips = std::max(1u, rd32(28));
+  if (rd32(84) != 0x30315844u) return nil;  // "DX10"
+  const uint32_t dxgi_fmt = rd32(128);
+  const uint32_t res_dim = rd32(132);
+  if (res_dim != 3u || dds_w == 0 || dds_h == 0) return nil;  // TEXTURE2D
+  if (dxgi_fmt != 98u && dxgi_fmt != 99u) return nil;         // BC7_UNORM / BC7_UNORM_SRGB
+
+  size_t needed = 148;
+  for (uint32_t level = 0; level < dds_mips; ++level) {
+    const uint32_t lw = std::max(1u, dds_w >> level);
+    const uint32_t lh = std::max(1u, dds_h >> level);
+    const size_t bx = (lw + 3u) / 4u;
+    const size_t by = (lh + 3u) / 4u;
+    needed += bx * by * 16u;
+  }
+  if (bytes.size() < needed) return nil;
+
+  const MTLPixelFormat fmt = (dxgi_fmt == 99u) ? MTLPixelFormatBC7_RGBAUnorm_sRGB
+                                               : MTLPixelFormatBC7_RGBAUnorm;
+  auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                               width:dds_w
+                                                              height:dds_h
+                                                           mipmapped:dds_mips > 1];
+  td.mipmapLevelCount = dds_mips;
+  td.storageMode = MTLStorageModeShared;
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+  id<MTLTexture> tex = [d newTextureWithDescriptor:td];
+  if (!tex) return nil;
+
+  size_t offset = 148;
+  for (uint32_t level = 0; level < dds_mips; ++level) {
+    const uint32_t lw = std::max(1u, dds_w >> level);
+    const uint32_t lh = std::max(1u, dds_h >> level);
+    const size_t bx = (lw + 3u) / 4u;
+    const size_t by = (lh + 3u) / 4u;
+    const size_t row_bytes = bx * 16u;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+           mipmapLevel:level
+             withBytes:bytes.data() + offset
+           bytesPerRow:row_bytes];
+    offset += row_bytes * by;
+  }
+  out_levels = dds_mips;
+  return tex;
+}
+
+}  // namespace
+
 bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& fetch,
     const std::vector<ResolvedTexture>& /*resolved*/,const std::filesystem::path& dir,__strong id<MTLTexture>& out,
     uint32_t& levels,nlohmann::json& evidence,std::string& e,bool debug_evidence,
@@ -434,10 +682,17 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  conversion.calls=1;conversion.hashed_bytes=total_hashed_bytes;
  timing::RecordTextureIdentity(uint32_t(fetch.base_address << 12), uint32_t(fetch.format), w, h);
  // Already encoded draws can still read the old texture.
+ const std::string& dump_dir = GetNativeMetalSettings().texture_dump_dir.Get();
+ const std::string& pack_dir = GetNativeMetalSettings().texture_pack_dir.Get();
+ const bool hd_eligible = !debug_evidence &&
+                          (!dump_dir.empty() || !pack_dir.empty()) &&
+                          (dxt1 || dxt4_5 || rgba8) &&
+                          fetch.dimension == x::DataDimension::k2DOrStacked &&
+                          !fetch.stacked &&
+                          w >= 32 && h >= 32;
  auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:host width:w height:h mipmapped:levels>1];
  td.mipmapLevelCount=levels;td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
- out=[d newTextureWithDescriptor:td];if(!out){e="guest texture allocation failed";return false;}
- timing::CountAllocation();
+ out=nil;
 
  const uint32_t bw=fmt->block_width;
  const uint32_t bh=fmt->block_height;
@@ -477,6 +732,72 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
     const uint64_t bytes=(d24s8 || d24fs8)?linear_floats.size()*sizeof(float):linear.size();
     conversion.decoded_bytes+=bytes;conversion.uploaded_bytes+=bytes;
     timing::CountTextureDecode(bytes);
+  }
+  if (level == 0 && hd_eligible) {
+    const uint64_t content_hash =
+        HashGuestTextureContentFnv1a(w, h, uint32_t(fetch.format), linear.data(), linear.size());
+    const std::string hash_hex = FormatHash16(content_hash);
+    if (!dump_dir.empty()) {
+      bool should_dump = false;
+      {
+        std::lock_guard<std::mutex> hlock(s_hd_hook_mutex);
+        should_dump = s_hd_dumped_hashes.insert(content_hash).second;
+      }
+      if (should_dump) {
+        const std::filesystem::path png_path = std::filesystem::path(dump_dir) / (hash_hex + ".png");
+        std::error_code ec;
+        if (!std::filesystem::exists(png_path, ec)) {
+          auto rgba = DecodeMip0ToRgba8(linear, w, h, dxt1, dxt4_5);
+          if (WriteRgba8Png(png_path, rgba.data(), w, h)) {
+            RegisterHdTextureSummaryOnce();
+            const uint64_t count = s_hd_textures_dumped.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1) {
+              std::fprintf(stderr, "[native_metal] texture dump active: %s\n", dump_dir.c_str());
+            }
+          }
+        }
+      }
+    }
+    if (!pack_dir.empty()) {
+      bool known_missing = false;
+      {
+        std::lock_guard<std::mutex> hlock(s_hd_hook_mutex);
+        known_missing = s_hd_missing_pack_hashes.count(content_hash) > 0;
+      }
+      if (!known_missing) {
+        const std::filesystem::path dds_path = std::filesystem::path(pack_dir) / (hash_hex + ".dds");
+        std::error_code ec;
+        if (std::filesystem::exists(dds_path, ec)) {
+          uint32_t replaced_levels = 1;
+          id<MTLTexture> replaced = LoadReplacementBc7Dds(d, dds_path, replaced_levels);
+          if (replaced) {
+            out = replaced;
+            levels = replaced_levels;
+            td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat
+                                                                    width:out.width
+                                                                   height:out.height
+                                                                mipmapped:levels > 1];
+            td.mipmapLevelCount = levels;
+            td.storageMode = MTLStorageModeShared;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            timing::CountAllocation();
+            RegisterHdTextureSummaryOnce();
+            const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1) {
+              std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
+            }
+            break;
+          }
+        }
+        std::lock_guard<std::mutex> hlock(s_hd_hook_mutex);
+        s_hd_missing_pack_hashes.insert(content_hash);
+      }
+    }
+  }
+  if (!out) {
+    out = [d newTextureWithDescriptor:td];
+    if (!out) { e = "guest texture allocation failed"; return false; }
+    timing::CountAllocation();
   }
   if(debug_evidence){std::ofstream raw(dir/("guest-texture-raw-level"+std::to_string(level)+".bin"),std::ios::binary);
   raw.write(reinterpret_cast<const char*>(memory+origin),L.level_data_extent_bytes);raw.close();
@@ -1296,7 +1617,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    } else if(fetch.format==x::TextureFormat::k_8_8_8_8){
      if(!source){
        if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
-       view_format=MTLPixelFormatRGBA8Unorm;
+       view_format=guest_texture.pixelFormat;
      }
    } else if(fetch.format==x::TextureFormat::k_24_8||fetch.format==x::TextureFormat::k_24_8_FLOAT){
      if(source){
@@ -1309,7 +1630,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    } else if(fetch.format==x::TextureFormat::k_DXT4_5||fetch.format==x::TextureFormat::k_DXT1){
      for(auto& r:resolved)if(r.address==addr&&!r.dirty_by_cpu){e="DXT fetch aliases a resolved RGBA8 texture; reinterpretation unsupported";return false;}
      if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
-     view_format=fetch.format==x::TextureFormat::k_DXT1?MTLPixelFormatBC1_RGBA:MTLPixelFormatBC3_RGBA;
+     view_format=guest_texture.pixelFormat;
    } else {
      e="texture format "+std::to_string(uint32_t(fetch.format))+" unsupported (RGBA8, guest DXT1/DXT4_5, R8, or D24S8 only)";return false;
    }
@@ -1382,6 +1703,16 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      default: max_aniso=1; break;
    }
    bool base_map=mip==x::TextureFilter::kBaseMap;
+   if (const uint32_t forced_aniso = GetNativeMetalSettings().anisotropy.Get();
+       forced_aniso > 0 &&
+       min == x::TextureFilter::kLinear &&
+       mag == x::TextureFilter::kLinear &&
+       !base_map &&
+       fetch.mip_address != 0 &&
+       fetch.mip_max_level > fetch.mip_min_level) {
+     const NSUInteger clamped_aniso = NSUInteger(std::clamp(forced_aniso, 1u, 16u));
+     max_aniso = std::max(max_aniso, clamped_aniso);
+   }
    const uint64_t skey_bits =
        (uint64_t(uint32_t(mag) & 3u)) |
        (uint64_t(uint32_t(min) & 3u) << 2) |

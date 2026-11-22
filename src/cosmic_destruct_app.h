@@ -38,6 +38,7 @@
 
 #include "external_executor.h"
 #include "game_data_paths.h"
+#include "high_fps_fixes.h"
 #include "launcher_host.h"
 #include "launcher_platform.h"
 #include "native_metal_backend.h"
@@ -100,7 +101,10 @@ class CosmicSettings final : public rex::SettingOwner {
               "Allow 1-frame producer/consumer pipelining at the GPU signal gate while keeping "
               "queries synchronous");
   REX_SETTING(rex::u32, metal_metalfx_base_scale, 0,
-              "Internal render scale (1 or 2) when MetalFX is enabled; 0 = auto");
+              "Internal render scale (1=720p, 15=1080p, 2=1440p) when MetalFX is enabled at 4K; "
+              "0 = auto (1080p at 4K, 720p otherwise)");
+  REX_SETTING(bool, high_fps_fixes, true,
+              "Enable high-FPS (>60 Hz) Havok physics and camera timing fixes");
 };
 
 }  // namespace cosmic
@@ -117,9 +121,32 @@ class CosmicDestructApp : public rex::app::TitleApp {
   bool IsMetalLifecycleProbe() const { return metal_selected_; }
 
   void ReleaseTitleHandles() {
+    cosmic::PrintHighFpsFixesSummary();
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
     metal_guest_.SetCpuWriteWatch({});
+  }
+
+  void TriggerLiveHudProbe() {
+    if (!metal_guest_selected_) return;
+    static std::atomic<uint32_t> capture_index{0};
+    const uint32_t idx = ++capture_index;
+    const auto dir = rex::platform::GetExecutableFolder() / "logs" /
+                     ("live-probe-" + std::to_string(idx));
+    metal_guest_.RequestLiveProbe(dir);
+    const uint32_t win_num = metal_backend_.window_number();
+    REXLOG_INFO("[LIVE_PROBE] Y pressed (#{}) — armed capture to {} (window={})", idx,
+                dir.string(), win_num);
+    if (win_num) {
+      std::thread([dir, win_num]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string cmd = "/usr/sbin/screencapture -x -o -l " + std::to_string(win_num) +
+                                " \"" + (dir / "window.png").string() + "\" >/dev/null 2>&1";
+        (void)std::system(cmd.c_str());
+      }).detach();
+    }
   }
 
   std::filesystem::path GuestEvidenceDir() const {
@@ -161,6 +188,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
         {"native_metal_perf_profile", "cosmic.metal_perf_profile"},
         {"native_metal_pipelined_signal_gate", "cosmic.metal_pipelined_signal_gate"},
         {"native_metal_metalfx_base_scale", "cosmic.metal_metalfx_base_scale"},
+        {"cosmic_high_fps_fixes", "cosmic.high_fps_fixes"},
         {"hidden_window", "ui.sdl.hidden_window"},
         {"input_record_path", "hid.input_record_path"},
         {"input_replay_path", "hid.input_replay_path"},
@@ -323,6 +351,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
   }
 
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    cosmic::SetHighFpsFixesEnabled(cosmic_settings_.high_fps_fixes.Get());
     metal_guest_selected_ =
         cosmic_settings_.metal_guest.Get() && (cosmic_settings_.backend.Get() == "metal");
 
@@ -361,16 +390,27 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
       std::string error;
       GetGraphics().SetHostRendering(false);
+      uint32_t cur_w = 0, cur_h = 0, cur_log_w = 0, cur_log_h = 0;
+      cosmic::launcher::GetWindowSizes(ns_window, cur_w, cur_h, cur_log_w, cur_log_h);
+
       const double requested_scale = ReadDoubleSetting("nxr.resolution_scale", 0.0);
+      double effective_scale = requested_scale;
+      if (requested_scale == 0.0) {
+        if (cur_h >= 2160u) effective_scale = 3.0;
+        else if (cur_h >= 1440u) effective_scale = 2.0;
+        else if (cur_h >= 1080u) effective_scale = 1.5;
+        else effective_scale = 1.0;
+      }
+
       const bool use_metalfx = ReadBoolSetting("native_metal.metalfx", false);
       uint32_t metal_scale = 1u;
       if (!use_metalfx) {
-        if (requested_scale >= 2.5) metal_scale = 3u;
-        else if (requested_scale >= 1.75) metal_scale = 2u;
-        else if (requested_scale >= 1.25) metal_scale = cosmic::metal::RenderScale::k1_5x;
+        if (effective_scale >= 2.5) metal_scale = 3u;
+        else if (effective_scale >= 1.75) metal_scale = 2u;
+        else if (effective_scale >= 1.25) metal_scale = cosmic::metal::RenderScale::k1_5x;
       } else {
         const uint32_t base = cosmic_settings_.metal_metalfx_base_scale.Get();
-        if (requested_scale >= 2.5) {
+        if (effective_scale >= 2.5) {
           // 4K MetalFX defaults to native 1080p (1.5x -> 3x = clean 2x upscale).
           if (base == 1u) metal_scale = 1u;
           else if (base == 2u) metal_scale = 2u;
@@ -398,8 +438,6 @@ class CosmicDestructApp : public rex::app::TitleApp {
         target_h = 1080;
       }
 
-      uint32_t cur_w = 0, cur_h = 0, cur_log_w = 0, cur_log_h = 0;
-      cosmic::launcher::GetWindowSizes(ns_window, cur_w, cur_h, cur_log_w, cur_log_h);
       if (target_w && target_h) {
         metal_expected_width_ = target_w;
         metal_expected_height_ = target_h;
@@ -416,6 +454,22 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
       const uint32_t init_w = metal_expected_width_ ? metal_expected_width_ : cur_w;
       const uint32_t init_h = metal_expected_height_ ? metal_expected_height_ : cur_h;
+      const auto scale_label = [](uint32_t s) -> const char* {
+        if (s == 3u) return "3x (4K)";
+        if (s == 2u) return "2x (1440p)";
+        if (s == cosmic::metal::RenderScale::k1_5x) return "1.5x (1080p)";
+        return "1x (720p)";
+      };
+      if (use_metalfx) {
+        REXLOG_INFO(
+            "[METAL_GUEST] MetalFX Spatial enabled: rendering internally at {} and spatially "
+            "upscaling to {}x{} (requested_scale={}, base_scale_override={})",
+            scale_label(metal_scale), init_w, init_h, requested_scale,
+            cosmic_settings_.metal_metalfx_base_scale.Get());
+      } else if (requested_scale == 0.0) {
+        REXLOG_INFO("[METAL_GUEST] Auto resolution selected {} from physical window {}x{}",
+                    scale_label(metal_scale), cur_w, cur_h);
+      }
       const auto guest_dir = GuestEvidenceDir();
       if (!metal_backend_.Initialize(ns_view, init_w, init_h, error) ||
           !metal_guest_.Initialize(metal_backend_.borrowed_device(), metal_backend_.borrowed_queue(),
@@ -987,7 +1041,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
           break;
       }
     }
-    void OnInputEvent(rex::InputEvent&) override {}
+    void OnInputEvent(rex::InputEvent& event) override {
+      if (event.type == rex::InputEvent::Type::kKeyDown && !event.repeat &&
+          event.key == rex::VirtualKey::kY) {
+        app_.TriggerLiveHudProbe();
+      }
+    }
 
    private:
     CosmicDestructApp& app_;
@@ -1036,7 +1095,6 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("cosmic.metal_dedup_residency", "true");
             cosmic::settings::ApplySavedLaunchFlag("native_metal.compact_resolves", "true");
             cosmic::settings::ApplySavedLaunchFlag("native_metal.discard_before_full_clear", "true");
-            cosmic::settings::ApplySavedLaunchFlag("native_metal.native_small_targets", "true");
             cosmic::settings::ApplySavedLaunchFlag("native_metal.private_guest_textures", "true");
             cosmic::settings::ApplySavedLaunchFlag("native_metal.compressed_resolves", "true");
             cosmic::settings::ApplySavedLaunchFlag("nxr.specialize_texture_constants", "false");
@@ -1079,6 +1137,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "1.5");
           } else if (line.find("720p") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "1");
+          } else if (line.find("auto") != std::string::npos) {
+            cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "0");
           }
         }
       }

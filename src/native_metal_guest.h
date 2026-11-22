@@ -80,6 +80,7 @@ class GuestExecutor {
   // the presenter thread; the HUD reads it via GetFrameStats.
   void SetDisplayStats(double fps, double frame_time_ms, uint64_t frame_count,
                        uint64_t coalesced_count, double last_interval_ms);
+  void RequestLiveProbe(const std::filesystem::path& output_dir);
   bool Execute(const native_x_renderer::Command&, std::string&);
  private:
   struct Impl;
