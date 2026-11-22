@@ -143,7 +143,7 @@ ARGS=(
   --native_x_renderer_retain_unused_color=true
   --native_x_renderer_early_z_with_alpha=false
   --show_fps=false
-  --native_x_renderer_freeze_log=true
+  --native_x_renderer_freeze_log="${FREEZE_LOG:-false}"
   --audio_mute="${MUTE_AUDIO:-$([[ "$VISIBLE" == "1" ]] && echo 0 || echo 1)}"
 )
 if [[ "${START_LAUNCHER:-0}" == "1" ]]; then
