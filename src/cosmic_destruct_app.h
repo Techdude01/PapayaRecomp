@@ -116,6 +116,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
   bool IsWaitingForLauncher() const { return waiting_for_launcher_; }
   bool IsMetalLifecycleProbe() const { return metal_selected_; }
 
+  void ReleaseTitleHandles() {
+    metal_memory_watch_.Reset();
+    metal_write_listener_.reset();
+    metal_guest_.SetCpuWriteWatch({});
+  }
+
   std::filesystem::path GuestEvidenceDir() const {
     const auto dir_str = cosmic_settings_.metal_guest_dir.Get();
     if (!dir_str.empty()) return std::filesystem::path(dir_str);
@@ -182,6 +188,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // Keep guest Xbox 360 VdQueryVideoMode at 1280x720 even when --window_width/--window_height are set.
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
+    // Keep the SDL host window hidden at creation so opening cosmicR.app with the launcher
+    // never flashes a black/fullscreen game window before the launcher panel appears.
+    (void)settings.SetText(rex::SettingLayer::kTitle, "ui.sdl.start_hidden", "true");
 
     // Pre-seed kRestart refresh rate from saved user preferences at kTitle layer so
     // CLI/env overrides still win, and saved 120/180/240 Hz takes effect on first launch.
@@ -294,6 +303,11 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // Direct launch (no launcher): apply saved user preferences for any setting not
     // overridden by environment or CLI.
     ApplySavedConfigDirect();
+    if (!HiddenWindowEnabled()) {
+      if (auto nw = GetUI().GetNativeWindow(); nw && nw->window) {
+        cosmic::launcher::ShowHostWindow(nw->window, ReadBoolSetting("ui.fullscreen", false));
+      }
+    }
     if (metal_guest_selected_ || ReadBoolSetting("nxr.enabled", false)) {
       GetGraphics().SetHostRendering(false);
     }
@@ -828,6 +842,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
       } else {
         REXLOG_WARN(
             "[cosmic_destruct] NativeXRenderer failed to start, falling back to Xenos renderer");
+        GetGraphics().SetHostRendering(true);
       }
     }
 
@@ -930,7 +945,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
           success, stats.submitted, stats.completed, stats.presented, metal_cleanup_);
       return;
     }
-    if (launcher_) launcher_->Cancel();
+    if (launcher_) {
+      launcher_->Cancel();
+      launcher_.reset();
+    }
     if (cosmic_settings_.test_ben10_d3d_hooks.Get() || cosmic_destruct::AreBen10HooksActive()) {
       cosmic_destruct::PrintBen10HookTelemetry();
     }
@@ -1150,10 +1168,14 @@ class CosmicDestructApp : public rex::app::TitleApp {
       FinishMetal();
       return;
     }
-    if (launcher_) launcher_->Cancel();
+    if (launcher_) {
+      launcher_->Cancel();
+      launcher_.reset();
+    }
     if (cosmic_settings_.test_ben10_d3d_hooks.Get() || cosmic_destruct::AreBen10HooksActive()) {
       cosmic_destruct::PrintBen10HookTelemetry();
     }
+    RequestShutdown();
   }
 
   struct MetalSchedule {

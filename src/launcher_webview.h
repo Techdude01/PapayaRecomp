@@ -17,7 +17,7 @@ class WebViewWindow {
   WebViewWindow& operator=(const WebViewWindow&) = delete;
 
   void Show();
-  void CloseAndRestoreHost();
+  void CloseAndRestoreHost(bool restore_host = true);
 
   struct Impl;
  private:

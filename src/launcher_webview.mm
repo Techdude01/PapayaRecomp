@@ -783,7 +783,7 @@ WebViewWindow::WebViewWindow(void* host_native_view, std::shared_ptr<Model> mode
 }
 
 WebViewWindow::~WebViewWindow() {
-  CloseAndRestoreHost();
+  CloseAndRestoreHost(false);
 }
 
 void WebViewWindow::Show() {
@@ -834,7 +834,7 @@ void WebViewWindow::Show() {
   }
 }
 
-void WebViewWindow::CloseAndRestoreHost() {
+void WebViewWindow::CloseAndRestoreHost(bool restore_host) {
   @autoreleasepool {
     if (impl_->tick_timer) {
       [impl_->tick_timer invalidate];
@@ -853,7 +853,9 @@ void WebViewWindow::CloseAndRestoreHost() {
     }
     impl_->delegate = nil;
     if (impl_->host_window) {
-      [impl_->host_window makeKeyAndOrderFront:nil];
+      if (restore_host) {
+        [impl_->host_window makeKeyAndOrderFront:nil];
+      }
       impl_->host_window = nil;
     }
   }

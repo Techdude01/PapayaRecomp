@@ -17,4 +17,5 @@ void GetWindowSizes(void* ns_window, uint32_t& phys_w, uint32_t& phys_h,
                     uint32_t& log_w, uint32_t& log_h);
 bool SetWindowLogicalSize(void* ns_window, uint32_t w, uint32_t h);
 void SetWindowTitle(void* ns_window, const char* title);
+void ShowHostWindow(void* ns_window, bool fullscreen = false);
 }

@@ -216,4 +216,16 @@ void SetWindowTitle(void* ns_window, const char* title) {
   }
 }
 
+void ShowHostWindow(void* ns_window, bool fullscreen) {
+  if (!ns_window) return;
+  @autoreleasepool {
+    NSWindow* win = (__bridge NSWindow*)ns_window;
+    [win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    if (fullscreen && (([win styleMask] & NSWindowStyleMaskFullScreen) == 0)) {
+      [win toggleFullScreen:nil];
+    }
+  }
+}
+
 }  // namespace cosmic::launcher

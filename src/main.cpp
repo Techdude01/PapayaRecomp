@@ -27,6 +27,7 @@ static int CosmicDestructMain(CosmicDestructApp& app, const rex::CLIArgList& arg
       }
     }
   }
+  app.ReleaseTitleHandles();
   return app.Shutdown();
 }
 
