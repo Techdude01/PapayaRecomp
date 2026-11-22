@@ -6,6 +6,8 @@ namespace cosmic {
 
 void SetHighFpsFixesEnabled(bool enabled);
 bool AreHighFpsFixesEnabled();
+void SetDrawDistanceScale(float scale);
+float GetDrawDistanceScale();
 void PrintHighFpsFixesSummary();
 
 }  // namespace cosmic

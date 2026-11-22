@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace cosmic {
 
@@ -31,6 +32,10 @@ constexpr float kSixtieth = 1.0f / 60.0f;
 constexpr float kMinSafeDt = 1e-4f;
 
 std::atomic<bool> g_enabled{true};
+std::atomic<float> g_draw_distance_scale{2.5f};
+std::atomic<float> g_max_scaled_far{0.0f};
+std::atomic<uint64_t> g_frustum_scaled_calls{0};
+std::atomic<uint64_t> g_proj_zfar_raised_calls{0};
 std::atomic<bool> g_summary_printed{false};
 
 struct KeyframeSiteStats {
@@ -75,6 +80,16 @@ void SetHighFpsFixesEnabled(bool enabled) {
 
 bool AreHighFpsFixesEnabled() {
   return g_enabled.load(std::memory_order_relaxed);
+}
+
+void SetDrawDistanceScale(float scale) {
+  const float clamped = std::clamp(scale, 1.0f, 10.0f);
+  g_draw_distance_scale.store(clamped, std::memory_order_relaxed);
+  REXLOG_INFO("[DRAW_DIST] cosmic.draw_distance_scale={:.2f}", clamped);
+}
+
+float GetDrawDistanceScale() {
+  return g_draw_distance_scale.load(std::memory_order_relaxed);
 }
 
 void PrintHighFpsFixesSummary() {
@@ -219,4 +234,64 @@ REX_HOOK_RAW(sub_821DDB68) {
                 static_cast<uint32_t>(ctx.lr));
   }
   __imp__sub_821DDB68(ctx, base);
+}
+
+// Draw distance #1: CPU View-Frustum far plane (Frustum::Build).
+// Scales farClip (f1), farHalfW (f2), and farHalfH (f3) equally to preserve
+// exact left/right/top/bottom frustum plane angles while pushing only the far plane.
+REX_EXTERN(__imp__sub_821A5F40);
+REX_HOOK_RAW(sub_821A5F40) {
+  const float scale = cosmic::g_draw_distance_scale.load(std::memory_order_relaxed);
+  if (scale > 1.0f && ctx.f1.f64 > 0.0) {
+    const float orig_far = static_cast<float>(ctx.f1.f64);
+    const float new_far = orig_far * scale;
+    ctx.f1.f64 = static_cast<double>(new_far);
+    ctx.f2.f64 = static_cast<double>(static_cast<float>(ctx.f2.f64) * scale);
+    ctx.f3.f64 = static_cast<double>(static_cast<float>(ctx.f3.f64) * scale);
+    float prev_max = cosmic::g_max_scaled_far.load(std::memory_order_relaxed);
+    while (new_far > prev_max &&
+           !cosmic::g_max_scaled_far.compare_exchange_weak(
+               prev_max, new_far, std::memory_order_relaxed)) {}
+    const uint64_t n = cosmic::g_frustum_scaled_calls.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) {
+      REXLOG_INFO("[DRAW_DIST] sub_821A5F40 first active scale: farClip {:.1f} -> {:.1f} ({:.2f}x)",
+                  orig_far, new_far, scale);
+    }
+  }
+  __imp__sub_821A5F40(ctx, base);
+}
+
+// Draw distance #2: GPU Perspective Projection zFar (Camera::BuildProjectionMatrix).
+// Temporarily ensures zFar at *(float*)(cam + 76) covers scaled farClip (capped at 16000
+// to preserve 24-bit depth buffer precision), restoring original guest memory right after.
+REX_EXTERN(__imp__sub_821A5898);
+REX_HOOK_RAW(sub_821A5898) {
+  const float scale = cosmic::g_draw_distance_scale.load(std::memory_order_relaxed);
+  const uint32_t cam_addr = ctx.r3.u32;
+  if (scale > 1.0f && cam_addr != 0 && base != nullptr) {
+    uint8_t* zfar_ptr = base + cam_addr + 76u;
+    uint32_t raw_be = 0;
+    std::memcpy(&raw_be, zfar_ptr, sizeof(raw_be));
+    const uint32_t raw_le = __builtin_bswap32(raw_be);
+    float orig_zfar = 0.0f;
+    std::memcpy(&orig_zfar, &raw_le, sizeof(orig_zfar));
+    const float needed = std::min(
+        std::max(orig_zfar, cosmic::g_max_scaled_far.load(std::memory_order_relaxed) * 1.1f),
+        16000.0f);
+    if (orig_zfar > 0.0f && needed > orig_zfar) {
+      uint32_t new_le = 0;
+      std::memcpy(&new_le, &needed, sizeof(new_le));
+      const uint32_t new_be = __builtin_bswap32(new_le);
+      std::memcpy(zfar_ptr, &new_be, sizeof(new_be));
+      const uint64_t n = cosmic::g_proj_zfar_raised_calls.fetch_add(1, std::memory_order_relaxed);
+      if (n == 0) {
+        REXLOG_INFO("[DRAW_DIST] sub_821A5898 first zFar raise: {:.1f} -> {:.1f}",
+                    orig_zfar, needed);
+      }
+      __imp__sub_821A5898(ctx, base);
+      std::memcpy(zfar_ptr, &raw_be, sizeof(raw_be));
+      return;
+    }
+  }
+  __imp__sub_821A5898(ctx, base);
 }

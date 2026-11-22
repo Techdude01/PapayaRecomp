@@ -105,6 +105,8 @@ class CosmicSettings final : public rex::SettingOwner {
               "0 = auto (1080p at 4K, 720p otherwise)");
   REX_SETTING(bool, high_fps_fixes, true,
               "Enable high-FPS (>60 Hz) Havok physics and camera timing fixes");
+  REX_SETTING(double, draw_distance_scale, 2.5,
+              "CPU frustum far-plane draw distance multiplier (1.0=stock Xbox 360, up to 10.0)");
 };
 
 }  // namespace cosmic
@@ -352,6 +354,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     cosmic::SetHighFpsFixesEnabled(cosmic_settings_.high_fps_fixes.Get());
+    cosmic::SetDrawDistanceScale(static_cast<float>(cosmic_settings_.draw_distance_scale.Get()));
     metal_guest_selected_ =
         cosmic_settings_.metal_guest.Get() && (cosmic_settings_.backend.Get() == "metal");
 
