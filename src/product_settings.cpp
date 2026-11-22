@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -17,7 +18,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 12> kDefinitions{{
+constexpr std::array<Definition, 15> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -30,6 +31,9 @@ constexpr std::array<Definition, 12> kDefinitions{{
     {Field::MetalMsaa, "metal_msaa", "Native Metal MSAA", ApplyPolicy::RestartGame},
     {Field::MetalFx, "metal_fx", "Apple MetalFX Spatial", ApplyPolicy::RestartGame},
     {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
+    {Field::HdTextures, "hd_textures", "HD Texture Pack", ApplyPolicy::RestartGame},
+    {Field::HdTextureDump, "hd_texture_dump", "Dump new textures", ApplyPolicy::RestartGame},
+    {Field::HdTexturePackDir, "hd_texture_pack_dir", "HD Texture Pack folder", ApplyPolicy::RestartGame},
 }};
 
 bool Equal(Field field, const Values& a, const Values& b) {
@@ -46,6 +50,9 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::MetalMsaa: return a.metal_msaa == b.metal_msaa;
     case Field::MetalFx: return a.metal_fx == b.metal_fx;
     case Field::AudioMute: return a.audio_mute == b.audio_mute;
+    case Field::HdTextures: return a.hd_textures == b.hd_textures;
+    case Field::HdTextureDump: return a.hd_texture_dump == b.hd_texture_dump;
+    case Field::HdTexturePackDir: return a.hd_texture_pack_dir == b.hd_texture_pack_dir;
   }
   return false;
 }
@@ -167,7 +174,10 @@ std::string Serialize(const Values& v) {
                    {"graphics_backend", BackendName(v.graphics_backend)},
                    {"metal_msaa", int(v.metal_msaa)},
                    {"metal_fx", v.metal_fx},
-                   {"audio_mute", v.audio_mute}};
+                   {"audio_mute", v.audio_mute},
+                   {"hd_textures", v.hd_textures},
+                   {"hd_texture_dump", v.hd_texture_dump},
+                   {"hd_texture_pack_dir", v.hd_texture_pack_dir}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
                    {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
   std::ostringstream text;
@@ -243,6 +253,9 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1 or 2"});
   get(video, "metal_fx", candidate.metal_fx, Field::MetalFx);
   get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
+  get(video, "hd_textures", candidate.hd_textures, Field::HdTextures);
+  get(video, "hd_texture_dump", candidate.hd_texture_dump, Field::HdTextureDump);
+  get(video, "hd_texture_pack_dir", candidate.hd_texture_pack_dir, Field::HdTexturePackDir);
   std::string path = candidate.game_data_root.string();
   get(game, "game_data_root", path, Field::GameDataRoot);
   candidate.game_data_root = path;
@@ -254,7 +267,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
       "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
-      "metal_msaa", "metal_fx", "audio_mute"};
+      "metal_msaa", "metal_fx", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -265,7 +278,19 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 12>& Definitions() { return kDefinitions; }
+const std::array<Definition, 15>& Definitions() { return kDefinitions; }
+
+std::filesystem::path DefaultHdTexturePackDir() {
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  return std::filesystem::path(home) / "Library/Application Support/cosmicR/textures";
+}
+
+std::filesystem::path DefaultHdTextureDumpDir() {
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  return std::filesystem::path(home) / "Library/Application Support/cosmicR/textures-dump";
+}
 
 Result Validate(const Values& v) {
   Result r;
@@ -286,6 +311,9 @@ Result Validate(const Values& v) {
   if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
       v.game_data_root.string().find('\0') != std::string::npos)
     invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
+  if ((!v.hd_texture_pack_dir.empty() && !std::filesystem::path(v.hd_texture_pack_dir).is_absolute()) ||
+      v.hd_texture_pack_dir.find('\0') != std::string::npos)
+    invalid(Field::HdTexturePackDir, "HD texture pack path must be empty or an absolute path without NUL characters");
   return r;
 }
 
@@ -389,6 +417,25 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::MetalFx, "native_metal.metalfx", enable_mfx ? "true" : "false");
     add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));
+    if (v.hd_textures) {
+      const std::filesystem::path dir = v.hd_texture_pack_dir.empty()
+                                            ? DefaultHdTexturePackDir()
+                                            : std::filesystem::path(v.hd_texture_pack_dir);
+      std::error_code ec;
+      if (!dir.empty() && std::filesystem::exists(dir, ec)) {
+        add(Field::HdTextures, "native_metal.texture_pack_dir", dir.string());
+      } else {
+        add(Field::HdTextures, "native_metal.texture_pack_dir", "");
+      }
+    } else {
+      add(Field::HdTextures, "native_metal.texture_pack_dir", "");
+    }
+    if (v.hd_texture_dump) {
+      const auto dump_dir = DefaultHdTextureDumpDir();
+      add(Field::HdTextureDump, "native_metal.texture_dump_dir", dump_dir.string());
+    } else {
+      add(Field::HdTextureDump, "native_metal.texture_dump_dir", "");
+    }
   } else {
     add(Field::GraphicsBackend, "nxr.enabled", "true");
     add(Field::GraphicsBackend, "cosmic.backend", "vulkan");

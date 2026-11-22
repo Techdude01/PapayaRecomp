@@ -72,6 +72,15 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x : msaa_val == 2 ? MetalMsaa::Msaa2x : MetalMsaa::Auto;
     baseline.metal_fx = Boolean("native_metal.metalfx", false);
     baseline.audio_mute = Boolean("apu.mute", false);
+    const auto pack_val = BaselineValue("native_metal.texture_pack_dir");
+    if (!pack_val.empty()) {
+      baseline.hd_textures = true;
+      baseline.hd_texture_pack_dir = pack_val;
+    }
+    const auto dump_val = BaselineValue("native_metal.texture_dump_dir");
+    if (!dump_val.empty()) {
+      baseline.hd_texture_dump = true;
+    }
     baseline.game_data_root = BaselineValue("title.game_root");
     if (!baseline.game_data_root.empty()) baseline.game_data_root = std::filesystem::absolute(baseline.game_data_root);
     auto locks = ExplicitLaunchLocks();
@@ -85,7 +94,9 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::FrameRateMode, "ui.video_mode_refresh_rate"}, {Field::Vsync, "nxr.present_mode"},
       {Field::GameDataRoot, "title.game_root"}, {Field::GraphicsBackend, "cosmic.backend"},
       {Field::MetalMsaa, "native_metal.msaa"}, {Field::MetalFx, "native_metal.metalfx"},
-      {Field::AudioMute, "apu.mute"}};
+      {Field::AudioMute, "apu.mute"}, {Field::HdTextures, "native_metal.texture_pack_dir"},
+      {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
+      {Field::HdTextureDump, "native_metal.texture_dump_dir"}};
     for (const auto& [field, key] : keys) descriptions[field] = GetSettingText(key);
     descriptions[Field::OutputSize] = GetSettingText("ui.window_width") + " x " + GetSettingText("ui.window_height");
     if (const char* hud = std::getenv("MTL_HUD_ENABLED")) descriptions[Field::MetalHud] = hud;

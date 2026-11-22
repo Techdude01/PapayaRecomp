@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <vector>
 #include <mach-o/dyld.h>
@@ -82,6 +83,231 @@ std::optional<std::filesystem::path> ChooseGameFolder() {
     const char* path = [[[panel URLs] firstObject] fileSystemRepresentation];
     return path ? std::optional<std::filesystem::path>(path) : std::nullopt;
   }
+}
+
+bool OpenFolderInFinder(const std::filesystem::path& dir) {
+  if (dir.empty()) return false;
+  @autoreleasepool {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.c_str()] isDirectory:YES];
+    if (!url) return false;
+    return [[NSWorkspace sharedWorkspace] openURL:url] ? true : false;
+  }
+}
+
+namespace {
+
+std::filesystem::path FindHdGeneratorScript() {
+  @autoreleasepool {
+    std::vector<std::filesystem::path> candidates;
+    if (NSString* resPath = [[NSBundle mainBundle] resourcePath]) {
+      candidates.push_back(std::filesystem::path([resPath fileSystemRepresentation]) /
+                           "hd-tools/generate-hd-pack.py");
+    }
+    char exe_buf[1024];
+    uint32_t exe_size = sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &exe_size) == 0) {
+      std::error_code ec;
+      auto exe_dir = std::filesystem::weakly_canonical(exe_buf, ec).parent_path();
+      if (!exe_dir.empty()) {
+        candidates.push_back(exe_dir.parent_path() / "Resources/hd-tools/generate-hd-pack.py");
+        auto cur = exe_dir;
+        for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+          candidates.push_back(cur / "tools/hd-textures/generate-hd-pack.py");
+          candidates.push_back(cur / "tools/hd-textures/upscale_pack.py");
+          if (cur == cur.parent_path()) break;
+          cur = cur.parent_path();
+        }
+      }
+    }
+    std::error_code ec;
+    auto cwd = std::filesystem::current_path(ec);
+    for (int depth = 0; depth < 4 && !cwd.empty(); ++depth) {
+      candidates.push_back(cwd / "tools/hd-textures/generate-hd-pack.py");
+      candidates.push_back(cwd / "tools/hd-textures/upscale_pack.py");
+      if (cwd == cwd.parent_path()) break;
+      cwd = cwd.parent_path();
+    }
+    for (const auto& path : candidates) {
+      if (std::filesystem::is_regular_file(path, ec)) return path;
+    }
+    return {};
+  }
+}
+
+std::string FindPython3() {
+  std::error_code ec;
+  for (const char* p : {"/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"}) {
+    if (std::filesystem::is_regular_file(p, ec)) return p;
+  }
+  return "/usr/bin/python3";
+}
+
+struct HdGenSharedState {
+  std::mutex mutex;
+  HdGenProgress progress;
+  std::string line_buf;
+  std::string last_line;
+  bool cancelled = false;
+
+  void ConsumeChunkLocked(const char* data, size_t len) {
+    line_buf.append(data, len);
+    size_t nl = std::string::npos;
+    while ((nl = line_buf.find('\n')) != std::string::npos) {
+      std::string line = line_buf.substr(0, nl);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      line_buf.erase(0, nl + 1);
+      if (line.empty()) continue;
+      if (line.rfind("PROGRESS ", 0) == 0) {
+        std::istringstream iss(line.substr(9));
+        int done = 0, total = 0;
+        if (iss >> done >> total) {
+          progress.done = done;
+          progress.total = total;
+          std::string rest;
+          std::getline(iss, rest);
+          size_t first = rest.find_first_not_of(" \t");
+          if (first != std::string::npos) {
+            progress.message = rest.substr(first);
+          }
+        }
+      } else {
+        last_line = line;
+      }
+    }
+  }
+};
+
+}  // namespace
+
+struct HdPackGenerator::Impl {
+  std::shared_ptr<HdGenSharedState> state = std::make_shared<HdGenSharedState>();
+  NSTask* task = nil;
+  NSPipe* pipe = nil;
+};
+
+HdPackGenerator::HdPackGenerator() : impl_(std::make_unique<Impl>()) {}
+
+HdPackGenerator::~HdPackGenerator() {
+  Cancel();
+}
+
+bool HdPackGenerator::Start(const std::filesystem::path& input_dir,
+                            const std::filesystem::path& output_dir,
+                            std::string& error) {
+  @autoreleasepool {
+    {
+      std::lock_guard<std::mutex> lock(impl_->state->mutex);
+      if (impl_->state->progress.running) {
+        error = "HD texture generation is already running.";
+        return false;
+      }
+    }
+    const auto script = FindHdGeneratorScript();
+    if (script.empty()) {
+      error = "HD texture generator script (generate-hd-pack.py) not found.";
+      return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(output_dir, ec);
+
+    auto state = std::make_shared<HdGenSharedState>();
+    state->progress.running = true;
+    state->progress.finished = false;
+    state->progress.ok = false;
+    state->progress.done = 0;
+    state->progress.total = 0;
+    state->progress.message = "Starting HD texture upscaler...";
+    impl_->state = state;
+
+    NSPipe* pipe = [NSPipe pipe];
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:FindPython3().c_str()]];
+    task.arguments = @[
+      @"-u",
+      [NSString stringWithUTF8String:script.c_str()],
+      @"--input",
+      [NSString stringWithUTF8String:input_dir.c_str()],
+      @"--output",
+      [NSString stringWithUTF8String:output_dir.c_str()],
+    ];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+
+    NSFileHandle* reader = [pipe fileHandleForReading];
+    reader.readabilityHandler = ^(NSFileHandle* handle) {
+      NSData* data = [handle availableData];
+      if (!data || data.length == 0) {
+        handle.readabilityHandler = nil;
+        return;
+      }
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->ConsumeChunkLocked(static_cast<const char*>(data.bytes), data.length);
+    };
+
+    task.terminationHandler = ^(NSTask* finished_task) {
+      reader.readabilityHandler = nil;
+      NSData* remaining = [reader readDataToEndOfFile];
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (remaining && remaining.length > 0) {
+        state->ConsumeChunkLocked(static_cast<const char*>(remaining.bytes), remaining.length);
+      }
+      state->progress.running = false;
+      state->progress.finished = true;
+      const bool ok = !state->cancelled && finished_task.terminationStatus == 0;
+      state->progress.ok = ok;
+      if (state->cancelled) {
+        state->progress.message = "HD texture generation cancelled.";
+      } else if (!ok) {
+        state->progress.message = state->last_line.empty()
+                                      ? "HD texture generation failed."
+                                      : ("Failed: " + state->last_line);
+      } else if (state->progress.message.empty()) {
+        state->progress.message = "HD texture pack ready.";
+      }
+    };
+
+    NSError* launch_err = nil;
+    if (![task launchAndReturnError:&launch_err]) {
+      reader.readabilityHandler = nil;
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->progress.running = false;
+      state->progress.finished = true;
+      state->progress.ok = false;
+      error = launch_err ? std::string([[launch_err localizedDescription] UTF8String])
+                         : "Failed to launch HD texture generator.";
+      state->progress.message = error;
+      return false;
+    }
+
+    impl_->task = task;
+    impl_->pipe = pipe;
+    return true;
+  }
+}
+
+void HdPackGenerator::Cancel() {
+  @autoreleasepool {
+    if (!impl_) return;
+    {
+      std::lock_guard<std::mutex> lock(impl_->state->mutex);
+      impl_->state->cancelled = true;
+    }
+    if (impl_->task && [impl_->task isRunning]) {
+      [impl_->task terminate];
+    }
+    if (impl_->pipe) {
+      [impl_->pipe fileHandleForReading].readabilityHandler = nil;
+    }
+    impl_->task = nil;
+    impl_->pipe = nil;
+  }
+}
+
+HdGenProgress HdPackGenerator::Poll() {
+  std::lock_guard<std::mutex> lock(impl_->state->mutex);
+  return impl_->state->progress;
 }
 
 void SaveMetalHudPreference(bool enable) {

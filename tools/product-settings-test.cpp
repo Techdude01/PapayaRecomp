@@ -199,7 +199,7 @@ int main() {
     Check(!Validate(wrong_enum).ok(), "invalid typed enum accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 12, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 15, "product allowlist changed unexpectedly");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     metal_mode.render_resolution = RenderResolution::Native4K;
     metal_mode.metal_fx = true;

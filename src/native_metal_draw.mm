@@ -26,11 +26,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -89,6 +92,8 @@ struct CachedGuestTex {
   uint32_t mip_address = 0;
   uint32_t mip_extent = 0;
   bool watch_covers_writes = false;
+  uint64_t hd_hash = 0;
+  bool hd_replaced = false;
 };
 
 struct TexKey {
@@ -311,7 +316,6 @@ std::atomic<uint64_t> s_hd_textures_replaced{0};
 std::once_flag s_hd_summary_once;
 std::mutex s_hd_hook_mutex;
 std::unordered_set<uint64_t> s_hd_dumped_hashes;
-std::unordered_set<uint64_t> s_hd_missing_pack_hashes;
 
 void RegisterHdTextureSummaryOnce() {
   std::call_once(s_hd_summary_once, []() {
@@ -542,6 +546,219 @@ id<MTLTexture> LoadReplacementBc7Dds(id<MTLDevice> d, const std::filesystem::pat
   return tex;
 }
 
+struct ReadyHdTexture {
+  id<MTLTexture> texture = nil;
+  uint32_t levels = 1;
+  bool is_srgb = false;
+  id<MTLDevice> device = nil;
+};
+
+class HdPackAsyncLoader {
+ public:
+  HdPackAsyncLoader() = default;
+  ~HdPackAsyncLoader() { Shutdown(); }
+
+  HdPackAsyncLoader(const HdPackAsyncLoader&) = delete;
+  HdPackAsyncLoader& operator=(const HdPackAsyncLoader&) = delete;
+
+  bool HasReady() const noexcept {
+    return ready_count_.load(std::memory_order_relaxed) > 0;
+  }
+
+  void SetPackDir(const std::string& pack_dir) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pack_dir == pack_dir_) return;
+    pack_dir_ = pack_dir;
+    ++generation_;
+    queue_.clear();
+    pending_hashes_.clear();
+    ready_textures_.clear();
+    missing_hashes_.clear();
+    ready_count_.store(0, std::memory_order_relaxed);
+  }
+
+  bool TryPopReady(uint64_t hash64, id<MTLDevice> device, ReadyHdTexture& out) {
+    if (!HasReady()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = ready_textures_.find(hash64);
+    if (it == ready_textures_.end()) return false;
+    if ((__bridge void*)it->second.device != (__bridge void*)device) return false;
+    out = std::move(it->second);
+    ready_textures_.erase(it);
+    ready_count_.store(ready_textures_.size(), std::memory_order_relaxed);
+    return true;
+  }
+
+  void EnqueueIfNeeded(uint64_t hash64, const std::filesystem::path& dds_path,
+                       id<MTLDevice> device, bool want_srgb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) return;
+    if (missing_hashes_.count(hash64) > 0) return;
+    if (pending_hashes_.count(hash64) > 0) return;
+    if (ready_textures_.count(hash64) > 0) return;
+    EnsureWorkerStartedLocked();
+    pending_hashes_.insert(hash64);
+    queue_.push_back(Job{hash64, dds_path, device, want_srgb, generation_});
+    cv_.notify_one();
+  }
+
+  void Shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) return;
+      stopping_ = true;
+      queue_.clear();
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_hashes_.clear();
+    ready_textures_.clear();
+    ready_count_.store(0, std::memory_order_relaxed);
+  }
+
+ private:
+  struct Job {
+    uint64_t hash64 = 0;
+    std::filesystem::path dds_path;
+    id<MTLDevice> device = nil;
+    bool want_srgb = false;
+    uint64_t generation = 0;
+  };
+
+  void EnsureWorkerStartedLocked() {
+    if (worker_started_) return;
+    worker_started_ = true;
+    worker_ = std::thread([this]() { WorkerLoop(); });
+    std::atexit([]() { GetInstance().Shutdown(); });
+  }
+
+  void WorkerLoop() {
+    for (;;) {
+      Job job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+        if (stopping_) return;
+        job = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      @autoreleasepool {
+        uint32_t levels = 1;
+        id<MTLTexture> tex = nil;
+        std::error_code ec;
+        if (std::filesystem::exists(job.dds_path, ec)) {
+          tex = LoadReplacementBc7Dds(job.device, job.dds_path, levels);
+        }
+        bool became_ready = false;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (stopping_ || job.generation != generation_) {
+            continue;
+          }
+          pending_hashes_.erase(job.hash64);
+          if (tex) {
+            const bool is_srgb = (tex.pixelFormat == MTLPixelFormatBC7_RGBAUnorm_sRGB);
+            ready_textures_[job.hash64] = ReadyHdTexture{tex, levels, is_srgb, job.device};
+            ready_count_.store(ready_textures_.size(), std::memory_order_relaxed);
+            became_ready = true;
+          } else {
+            missing_hashes_.insert(job.hash64);
+          }
+        }
+        if (became_ready) {
+          // Wake DXT fast-path cache so cached non-HD entries upgrade on next draw.
+          s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+
+ public:
+  static HdPackAsyncLoader& GetInstance();
+
+ private:
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  std::thread worker_;
+  bool worker_started_ = false;
+  bool stopping_ = false;
+  std::string pack_dir_;
+  uint64_t generation_ = 1;
+  std::deque<Job> queue_;
+  std::unordered_set<uint64_t> pending_hashes_;
+  std::unordered_map<uint64_t, ReadyHdTexture> ready_textures_;
+  std::unordered_set<uint64_t> missing_hashes_;
+  std::atomic<size_t> ready_count_{0};
+};
+
+HdPackAsyncLoader& HdPackAsyncLoader::GetInstance() {
+  static HdPackAsyncLoader instance;
+  return instance;
+}
+
+HdPackAsyncLoader& GetHdPackAsyncLoader() {
+  static HdPackAsyncLoader& ref = []() -> HdPackAsyncLoader& {
+    return HdPackAsyncLoader::GetInstance();
+  }();
+  return ref;
+}
+
+id<MTLTexture> UploadTextureToPrivate(id<MTLDevice> d, id<MTLCommandQueue> upload_queue,
+                                      id<MTLTexture> shared_tex, uint32_t levels, std::string& e) {
+  timing::Scope upload_scope(timing::TextureUpload);
+  auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:shared_tex.pixelFormat
+                                                               width:shared_tex.width
+                                                              height:shared_tex.height
+                                                           mipmapped:levels > 1];
+  td.mipmapLevelCount = levels;
+  td.storageMode = MTLStorageModePrivate;
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+  id<MTLTexture> private_texture = [d newTextureWithDescriptor:td];
+  auto command = private_texture ? BatchCommand(upload_queue) : nil;
+  auto blit = [command blitCommandEncoder];
+  if (!blit) {
+    e = "private guest texture upload allocation failed";
+    return nil;
+  }
+  blit.label = @"GuestTexture.UploadPrivate";
+  [blit copyFromTexture:shared_tex sourceSlice:0 sourceLevel:0
+              toTexture:private_texture destinationSlice:0 destinationLevel:0
+              sliceCount:1 levelCount:levels];
+  [blit endEncoding];
+  timing::CountAllocation();
+  if (timing::active) ++timing::active->counters.guest_texture_private_uploads;
+  return private_texture;
+}
+
+bool TryUpgradeCachedEntryToHd(id<MTLDevice> d, id<MTLCommandQueue> upload_queue,
+                               CachedGuestTex& entry, std::string& e) {
+  ReadyHdTexture ready;
+  if (!GetHdPackAsyncLoader().TryPopReady(entry.hd_hash, d, ready)) {
+    return true;
+  }
+  id<MTLTexture> upgraded = ready.texture;
+  timing::CountAllocation();
+  if (upload_queue) {
+    upgraded = UploadTextureToPrivate(d, upload_queue, ready.texture, ready.levels, e);
+    if (!upgraded) return false;
+  }
+  RemoveTextureViews(entry.texture);
+  entry.texture = upgraded;
+  entry.levels = ready.levels;
+  entry.hd_replaced = true;
+  s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  RegisterHdTextureSummaryOnce();
+  const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (count == 1) {
+    const std::string& pack_dir = GetNativeMetalSettings().texture_pack_dir.Get();
+    std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
+  }
+  return true;
+}
+
 }  // namespace
 
 bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& fetch,
@@ -625,6 +842,12 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  auto it = s_tex_cache.find(tkey);
  if (it != s_tex_cache.end() && !debug_evidence && session && it->second.session == session) {
    if (it->second.watch_covers_writes || it->second.last_verified_batch == current_batch) {
+     if (!it->second.hd_replaced && it->second.hd_hash != 0 &&
+         GetHdPackAsyncLoader().HasReady()) {
+       if (!TryUpgradeCachedEntryToHd(d, upload_queue, it->second, e)) {
+         return false;
+       }
+     }
      it->second.last_use = ++s_texture_access;
      timing::CountTextureVerificationHit();
      timing::CountTextureHit();
@@ -663,6 +886,12 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
 
  if (it != s_tex_cache.end() && it->second.mem_hash == mem_hash && !debug_evidence &&
      (!upload_queue || it->second.session == session)) {
+   if (!it->second.hd_replaced && it->second.hd_hash != 0 &&
+       GetHdPackAsyncLoader().HasReady()) {
+     if (!TryUpgradeCachedEntryToHd(d, upload_queue, it->second, e)) {
+       return false;
+     }
+   }
    it->second.last_verified_batch = current_batch;
    it->second.session = session;
    it->second.last_use = ++s_texture_access;
@@ -693,6 +922,8 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:host width:w height:h mipmapped:levels>1];
  td.mipmapLevelCount=levels;td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
  out=nil;
+ uint64_t hd_content_hash = 0;
+ bool hd_replaced = false;
 
  const uint32_t bw=fmt->block_width;
  const uint32_t bh=fmt->block_height;
@@ -736,6 +967,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   if (level == 0 && hd_eligible) {
     const uint64_t content_hash =
         HashGuestTextureContentFnv1a(w, h, uint32_t(fetch.format), linear.data(), linear.size());
+    hd_content_hash = content_hash;
     const std::string hash_hex = FormatHash16(content_hash);
     if (!dump_dir.empty()) {
       bool should_dump = false;
@@ -759,39 +991,23 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
       }
     }
     if (!pack_dir.empty()) {
-      bool known_missing = false;
-      {
-        std::lock_guard<std::mutex> hlock(s_hd_hook_mutex);
-        known_missing = s_hd_missing_pack_hashes.count(content_hash) > 0;
-      }
-      if (!known_missing) {
-        const std::filesystem::path dds_path = std::filesystem::path(pack_dir) / (hash_hex + ".dds");
-        std::error_code ec;
-        if (std::filesystem::exists(dds_path, ec)) {
-          uint32_t replaced_levels = 1;
-          id<MTLTexture> replaced = LoadReplacementBc7Dds(d, dds_path, replaced_levels);
-          if (replaced) {
-            out = replaced;
-            levels = replaced_levels;
-            td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat
-                                                                    width:out.width
-                                                                   height:out.height
-                                                                mipmapped:levels > 1];
-            td.mipmapLevelCount = levels;
-            td.storageMode = MTLStorageModeShared;
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-            timing::CountAllocation();
-            RegisterHdTextureSummaryOnce();
-            const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (count == 1) {
-              std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
-            }
-            break;
-          }
+      auto& loader = GetHdPackAsyncLoader();
+      loader.SetPackDir(pack_dir);
+      ReadyHdTexture ready;
+      if (loader.TryPopReady(content_hash, d, ready)) {
+        out = ready.texture;
+        levels = ready.levels;
+        hd_replaced = true;
+        timing::CountAllocation();
+        RegisterHdTextureSummaryOnce();
+        const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1) {
+          std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
         }
-        std::lock_guard<std::mutex> hlock(s_hd_hook_mutex);
-        s_hd_missing_pack_hashes.insert(content_hash);
+        break;
       }
+      const std::filesystem::path dds_path = std::filesystem::path(pack_dir) / (hash_hex + ".dds");
+      loader.EnqueueIfNeeded(content_hash, dds_path, d, /*want_srgb=*/false);
     }
   }
   if (!out) {
@@ -830,23 +1046,9 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   {"packed_level",layout.packed_level},{"mip_max_level",mip_max},{"levels",level_json},{"file",file_name},
   {"cpu_write_provenance_verified",true}};
  if (upload_queue) {
-   timing::Scope upload_scope(timing::TextureUpload);
-   td.storageMode = MTLStorageModePrivate;
-   auto private_texture = [d newTextureWithDescriptor:td];
-   auto command = private_texture ? BatchCommand(upload_queue) : nil;
-   auto blit = [command blitCommandEncoder];
-   if (!blit) {
-     e = "private guest texture upload allocation failed";
-     return false;
-   }
-   blit.label = @"GuestTexture.UploadPrivate";
-   [blit copyFromTexture:out sourceSlice:0 sourceLevel:0
-               toTexture:private_texture destinationSlice:0 destinationLevel:0
-               sliceCount:1 levelCount:levels];
-   [blit endEncoding];
+   id<MTLTexture> private_texture = UploadTextureToPrivate(d, upload_queue, out, levels, e);
+   if (!private_texture) return false;
    out = private_texture;
-   timing::CountAllocation();
-   if (timing::active) ++timing::active->counters.guest_texture_private_uploads;
  }
   if (it != s_tex_cache.end()) {
     RemoveTextureViews(it->second.texture);
@@ -859,7 +1061,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   s_tex_cache.insert_or_assign(tkey, CachedGuestTex{
       out, levels, mem_hash, current_batch, session, ++s_texture_access,
       uint32_t(base_origin), base_extent, uint32_t(mip_origin), mip_extent,
-      watch_covers_writes});
+      watch_covers_writes, hd_content_hash, hd_replaced});
  timing::RecordTextureResourceEvent(conversion);
  return true;
 }

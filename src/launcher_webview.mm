@@ -1,7 +1,10 @@
 #include "launcher_webview.h"
+#include "launcher_platform.h"
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include <nlohmann/json.hpp>
+#include <chrono>
+#include <unordered_set>
 
 namespace cosmic::launcher {
 using namespace settings;
@@ -48,8 +51,53 @@ std::string AaToStr(Antialiasing a) {
   return "FXAA";
 }
 
-std::string BuildStateJson(Model& model) {
+struct HdUiState {
+  int installed_count = 0;
+  int ready_count = 0;
+  bool running = false;
+  int done = 0;
+  int total = 0;
+  std::string message;
+};
+
+std::filesystem::path EffectiveHdPackDir(const Values& d) {
+  return d.hd_texture_pack_dir.empty() ? DefaultHdTexturePackDir()
+                                       : std::filesystem::path(d.hd_texture_pack_dir);
+}
+
+void ScanHdTextureCounts(const std::filesystem::path& pack_dir,
+                         const std::filesystem::path& dump_dir,
+                         int& installed_count,
+                         int& ready_count) {
+  installed_count = 0;
+  ready_count = 0;
+  std::unordered_set<std::string> installed_stems;
+  std::error_code ec;
+  if (!pack_dir.empty() && std::filesystem::is_directory(pack_dir, ec)) {
+    for (const auto& entry : std::filesystem::directory_iterator(pack_dir, ec)) {
+      if (ec) break;
+      if (entry.is_regular_file(ec) && entry.path().extension() == ".dds") {
+        ++installed_count;
+        installed_stems.insert(entry.path().stem().string());
+      }
+    }
+  }
+  ec.clear();
+  if (!dump_dir.empty() && std::filesystem::is_directory(dump_dir, ec)) {
+    for (const auto& entry : std::filesystem::directory_iterator(dump_dir, ec)) {
+      if (ec) break;
+      if (entry.is_regular_file(ec) && entry.path().extension() == ".png") {
+        if (installed_stems.find(entry.path().stem().string()) == installed_stems.end()) {
+          ++ready_count;
+        }
+      }
+    }
+  }
+}
+
+std::string BuildStateJson(Model& model, const HdUiState& hd) {
   const auto& d = model.Draft();
+  const auto pack_dir = EffectiveHdPackDir(d);
   nlohmann::json j = {
       {"backend", d.graphics_backend == GraphicsBackend::Metal ? "Metal" : "Vulkan"},
       {"res", ResolutionToStr(d.render_resolution)},
@@ -61,6 +109,15 @@ std::string BuildStateJson(Model& model) {
       {"vsync", d.vsync},
       {"hud", d.metal_hud},
       {"mute", d.audio_mute},
+      {"hdTextures", d.hd_textures},
+      {"hdTextureDump", d.hd_texture_dump},
+      {"hdPackDir", pack_dir.string()},
+      {"hdInstalledCount", hd.installed_count},
+      {"hdReadyToUpscaleCount", hd.ready_count},
+      {"hdGenRunning", hd.running},
+      {"hdGenDone", hd.done},
+      {"hdGenTotal", hd.total},
+      {"hdGenMessage", hd.message},
       {"gameRoot", model.GameRoot().string()},
       {"verified", model.Verified()},
       {"busy", model.Busy()},
@@ -79,6 +136,9 @@ std::string BuildStateJson(Model& model) {
           {"vsync", model.Locked(Field::Vsync)},
           {"hud", model.Locked(Field::MetalHud)},
           {"mute", model.Locked(Field::AudioMute)},
+          {"hdTextures", model.Locked(Field::HdTextures)},
+          {"hdTextureDump", model.Locked(Field::HdTextureDump)},
+          {"hdPackDir", model.Locked(Field::HdTexturePackDir)},
           {"gameRoot", model.Locked(Field::GameDataRoot)},
       }},
   };
@@ -316,6 +376,27 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
   }
   .btn-play:hover:not(:disabled) { filter: brightness(1.07); }
   .btn-play:disabled { opacity: 0.38; box-shadow: none; cursor: default; }
+  .btn-accent-sec {
+    background: var(--accent-soft); border: 1px solid rgba(46, 230, 54, 0.35); color: var(--accent);
+    padding: 7px 12px; border-radius: 7px; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.03em; cursor: pointer; transition: background 0.12s, border-color 0.12s;
+  }
+  .btn-accent-sec:hover:not(:disabled) { background: rgba(46, 230, 54, 0.18); border-color: var(--accent); }
+  .btn-accent-sec:disabled { opacity: 0.38; cursor: default; }
+  .hd-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  .hd-prog-wrap { margin-top: 10px; }
+  .hd-prog-bar {
+    width: 100%; height: 6px; border-radius: 999px; background: #0c0e0d;
+    border: 1px solid var(--card-border); overflow: hidden;
+  }
+  .hd-prog-fill {
+    height: 100%; background: var(--accent); border-radius: 999px;
+    transition: width 0.18s ease-out;
+  }
+  .hd-prog-text {
+    font-size: 11px; color: var(--muted); margin-top: 5px; font-variant-numeric: tabular-nums;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
 </style>
 </head>
 <body>
@@ -383,6 +464,9 @@ let tab = 'video';
 let st = {
   backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', metalfx: false, aa: 'FXAA',
   fullscreen: true, vsync: false, hud: false, mute: false,
+  hdTextures: false, hdTextureDump: false, hdPackDir: '',
+  hdInstalledCount: 0, hdReadyToUpscaleCount: 0,
+  hdGenRunning: false, hdGenDone: 0, hdGenTotal: 0, hdGenMessage: '',
   gameRoot: '', verified: false, busy: false, canPlay: false, unsaved: false,
   message: 'Loading preferences...', error: '', locked: {}
 };
@@ -520,6 +604,48 @@ function render() {
         </div>`}
       </div>
 
+      ${isMetal ? `
+      <div class="pane-header"><div class="pane-title">HD Texture Pack</div></div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-title">Enable HD Texture Pack (4× BC7)</div>
+            <div class="row-sub">${st.hdInstalledCount} HD textures installed · ${st.hdReadyToUpscaleCount} dumped textures ready to upscale</div>
+          </div>
+          ${sw('hdTextures', !!st.hdTextures, lk.hdTextures)}
+        </div>
+        <div class="row" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div class="row-title">Texture Pack Folder</div>
+              <div class="row-sub">${st.hdPackDir ? esc(st.hdPackDir) : 'Default Application Support folder'}</div>
+            </div>
+            <div class="hd-actions" style="margin-top:0;">
+              <button type="button" class="btn-sec" ${lk.hdPackDir||st.hdGenRunning?'disabled':''} onclick="send({action:'chooseHdFolder'})">Choose Folder…</button>
+              <button type="button" class="btn-sec" onclick="send({action:'openHdFolder'})">Open Folder</button>
+              ${st.hdGenRunning
+                ? `<button type="button" class="btn-sec" onclick="send({action:'cancelHd'})">Cancel</button>`
+                : `<button type="button" class="btn-accent-sec" onclick="send({action:'generateHd'})">Generate HD Textures</button>`}
+            </div>
+          </div>
+          ${(st.hdGenRunning || st.hdGenMessage) ? `
+          <div class="hd-prog-wrap">
+            ${st.hdGenRunning ? `
+            <div class="hd-prog-bar">
+              <div class="hd-prog-fill" style="width:${st.hdGenTotal > 0 ? Math.min(100, Math.round((st.hdGenDone * 100) / st.hdGenTotal)) : 12}%"></div>
+            </div>` : ''}
+            <div class="hd-prog-text">${st.hdGenRunning && st.hdGenTotal > 0 ? `${st.hdGenDone}/${st.hdGenTotal} · ` : ''}${esc(st.hdGenMessage)}</div>
+          </div>` : ''}
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-title">Dump New Textures While Playing</div>
+            <div class="row-sub">Captures newly encountered level textures so you can upscale them with one click</div>
+          </div>
+          ${sw('hdTextureDump', !!st.hdTextureDump, lk.hdTextureDump)}
+        </div>
+      </div>` : ''}
+
       <div class="pane-header"><div class="pane-title">Display &amp; Audio</div></div>
       <div class="card" style="margin-bottom:0">
         <div class="row">
@@ -580,10 +706,48 @@ struct WebViewWindow::Impl {
   std::function<void()> on_quit;
   std::string last_json;
   bool closing_for_launch = false;
+  HdPackGenerator hd_gen;
+  HdUiState hd_state;
+  bool hd_was_running = false;
+  std::chrono::steady_clock::time_point last_hd_scan{};
+
+  void RefreshHdCounts(bool force = false) {
+    if (!model) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && last_hd_scan.time_since_epoch().count() != 0 &&
+        (now - last_hd_scan) < std::chrono::seconds(2)) {
+      return;
+    }
+    last_hd_scan = now;
+    ScanHdTextureCounts(EffectiveHdPackDir(model->Draft()), DefaultHdTextureDumpDir(),
+                        hd_state.installed_count, hd_state.ready_count);
+  }
+
+  void TickHdGen() {
+    const auto p = hd_gen.Poll();
+    if (p.running || hd_was_running) {
+      hd_state.running = p.running;
+      hd_state.done = p.done;
+      hd_state.total = p.total;
+      if (!p.message.empty()) hd_state.message = p.message;
+      if (hd_was_running && !p.running && p.finished) {
+        hd_was_running = false;
+        RefreshHdCounts(true);
+        if (p.ok && model && !model->Locked(Field::HdTextures) && hd_state.installed_count > 0) {
+          model->Draft().hd_textures = true;
+          if (hd_state.message.empty() || hd_state.message.find("Done") != std::string::npos) {
+            hd_state.message = "Generated HD textures (" + std::to_string(hd_state.installed_count) +
+                               " installed) — HD Texture Pack enabled.";
+          }
+        }
+      }
+    }
+    RefreshHdCounts(false);
+  }
 
   void PushState(bool force = false) {
     if (!webview || !model) return;
-    std::string json = BuildStateJson(*model);
+    std::string json = BuildStateJson(*model, hd_state);
     if (!force && json == last_json) return;
     last_json = json;
     NSString* js = [NSString stringWithFormat:@"if(window.__updateState){window.__updateState(%s);}", json.c_str()];
@@ -661,6 +825,10 @@ struct WebViewWindow::Impl {
         d.metal_hud = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"mute"] && [val isKindOfClass:[NSNumber class]]) {
         d.audio_mute = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"hdTextures"] && [val isKindOfClass:[NSNumber class]]) {
+        d.hd_textures = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"hdTextureDump"] && [val isKindOfClass:[NSNumber class]]) {
+        d.hd_texture_dump = [(NSNumber*)val boolValue];
       }
       PushState();
       return;
@@ -738,6 +906,69 @@ struct WebViewWindow::Impl {
           }
         }
       }];
+      return;
+    }
+    if ([action isEqualToString:@"chooseHdFolder"]) {
+      NSOpenPanel* panel = [NSOpenPanel openPanel];
+      [panel setTitle:@"Choose HD Texture Pack folder"];
+      [panel setCanChooseDirectories:YES];
+      [panel setCanChooseFiles:NO];
+      [panel setAllowsMultipleSelection:NO];
+      [panel setCanCreateDirectories:YES];
+      const auto current = EffectiveHdPackDir(model->Draft());
+      if (!current.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(current, ec)) {
+          [panel setDirectoryURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:current.c_str()] isDirectory:YES]];
+        }
+      }
+      [panel beginSheetModalForWindow:panel_window completionHandler:^(NSModalResponse resp) {
+        if (resp == NSModalResponseOK) {
+          const char* p = [[[panel URLs] firstObject] fileSystemRepresentation];
+          if (p && *p && model && !model->Locked(Field::HdTexturePackDir)) {
+            model->Draft().hd_texture_pack_dir = p;
+            RefreshHdCounts(true);
+            PushState(true);
+          }
+        }
+      }];
+      return;
+    }
+    if ([action isEqualToString:@"openHdFolder"]) {
+      OpenFolderInFinder(EffectiveHdPackDir(model->Draft()));
+      return;
+    }
+    if ([action isEqualToString:@"generateHd"]) {
+      RefreshHdCounts(true);
+      const auto dump_dir = DefaultHdTextureDumpDir();
+      const auto pack_dir = EffectiveHdPackDir(model->Draft());
+      if (hd_state.ready_count == 0) {
+        hd_state.message = hd_state.installed_count > 0
+                               ? "All dumped textures are already upscaled. Enable 'Dump New Textures While Playing' to capture new levels."
+                               : "No dumped textures found yet. Enable 'Dump New Textures While Playing' and play a level first.";
+        PushState(true);
+        return;
+      }
+      std::string err;
+      if (hd_gen.Start(dump_dir, pack_dir, err)) {
+        hd_was_running = true;
+        hd_state.running = true;
+        hd_state.done = 0;
+        hd_state.total = hd_state.ready_count;
+        hd_state.message = "Starting HD texture upscaler...";
+      } else {
+        hd_state.message = err;
+      }
+      PushState(true);
+      return;
+    }
+    if ([action isEqualToString:@"cancelHd"]) {
+      hd_gen.Cancel();
+      hd_was_running = false;
+      hd_state.running = false;
+      hd_state.message = "HD texture generation cancelled.";
+      RefreshHdCounts(true);
+      PushState(true);
       return;
     }
     if ([action isEqualToString:@"quit"]) {
@@ -825,9 +1056,11 @@ void WebViewWindow::Show() {
     [NSApp activateIgnoringOtherApps:YES];
 
     auto* raw_impl = impl_.get();
+    raw_impl->RefreshHdCounts(true);
     impl_->tick_timer = [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer*) {
       if (raw_impl->model) {
         raw_impl->model->Tick();
+        raw_impl->TickHdGen();
         raw_impl->PushState();
       }
     }];
@@ -836,6 +1069,7 @@ void WebViewWindow::Show() {
 
 void WebViewWindow::CloseAndRestoreHost(bool restore_host) {
   @autoreleasepool {
+    impl_->hd_gen.Cancel();
     if (impl_->tick_timer) {
       [impl_->tick_timer invalidate];
       impl_->tick_timer = nil;

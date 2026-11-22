@@ -16,7 +16,8 @@ enum class GraphicsBackend { Diligent, Metal };
 enum class MetalMsaa { Auto = 0, Msaa1x = 1, Msaa2x = 2 };
 enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
                    FrameRateMode, Vsync, MetalHud, GameDataRoot, GraphicsBackend,
-                   MetalMsaa, MetalFx, AudioMute };
+                   MetalMsaa, MetalFx, AudioMute, HdTextures, HdTextureDump,
+                   HdTexturePackDir };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -25,7 +26,10 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 12>& Definitions();
+const std::array<Definition, 15>& Definitions();
+
+std::filesystem::path DefaultHdTexturePackDir();
+std::filesystem::path DefaultHdTextureDumpDir();
 
 // These value initializers are not applied to the app. Construction requires the
 // caller's baseline; integration must preserve the existing configured defaults.
@@ -41,6 +45,9 @@ struct Values {
   MetalMsaa metal_msaa = MetalMsaa::Auto;
   bool metal_fx = false;
   bool audio_mute = false;
+  bool hd_textures = false;
+  bool hd_texture_dump = false;
+  std::string hd_texture_pack_dir;
   bool operator==(const Values&) const = default;
 };
 

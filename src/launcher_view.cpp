@@ -280,6 +280,16 @@ void VideoPage(const View& view, Model& model) {
     ImGui::TableNextColumn();
     if (!model.Locked(Field::AudioMute)) ImGui::Checkbox("Mute Audio", &draft.audio_mute);
     else ImGui::TextDisabled("Mute Audio: %s", model.OverrideLabel(Field::AudioMute).c_str());
+
+    if (is_metal) {
+      ImGui::TableNextRow(0, 38);
+      ImGui::TableNextColumn();
+      if (!model.Locked(Field::HdTextures)) ImGui::Checkbox("HD Texture Pack (4x BC7)", &draft.hd_textures);
+      else ImGui::TextDisabled("HD Textures: %s", model.OverrideLabel(Field::HdTextures).c_str());
+      ImGui::TableNextColumn();
+      if (!model.Locked(Field::HdTextureDump)) ImGui::Checkbox("Dump New Textures", &draft.hd_texture_dump);
+      else ImGui::TextDisabled("Dump Textures: %s", model.OverrideLabel(Field::HdTextureDump).c_str());
+    }
     ImGui::EndTable();
   }
   ImGui::EndChild();

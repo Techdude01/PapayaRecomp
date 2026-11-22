@@ -24,6 +24,9 @@ std::vector<Field> ExplicitLaunchLocks() {
       {Field::GraphicsBackend, "cosmic.backend"}, {Field::GraphicsBackend, "cosmic.metal_guest"},
       {Field::MetalMsaa, "native_metal.msaa"}, {Field::MetalFx, "native_metal.metalfx"},
       {Field::AudioMute, "apu.mute"},
+      {Field::HdTextures, "native_metal.texture_pack_dir"},
+      {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
+      {Field::HdTextureDump, "native_metal.texture_dump_dir"},
   };
   auto& reg = REX_SETTINGS();
   std::vector<Field> result;

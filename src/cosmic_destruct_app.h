@@ -1082,6 +1082,19 @@ class CosmicDestructApp : public rex::app::TitleApp {
     try {
       std::ifstream in(config_path);
       std::string line;
+      bool hd_textures_enabled = false;
+      bool hd_texture_dump_enabled = false;
+      std::string hd_texture_pack_dir;
+      auto extract_quoted = [](const std::string& ln) -> std::string {
+        const size_t eq = ln.find('=');
+        if (eq == std::string::npos) return {};
+        size_t q1 = ln.find_first_of("'\"", eq + 1);
+        if (q1 == std::string::npos) return {};
+        const char quote = ln[q1];
+        size_t q2 = ln.find(quote, q1 + 1);
+        if (q2 == std::string::npos || q2 <= q1 + 1) return {};
+        return ln.substr(q1 + 1, q2 - q1 - 1);
+      };
       while (std::getline(in, line)) {
         if (line.find("graphics_backend") != std::string::npos) {
           if (line.find("metal") != std::string::npos) {
@@ -1128,6 +1141,14 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("apu.mute", "true");
           else if (line.find("false") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("apu.mute", "false");
+        } else if (line.find("hd_texture_pack_dir") != std::string::npos) {
+          hd_texture_pack_dir = extract_quoted(line);
+        } else if (line.find("hd_texture_dump") != std::string::npos) {
+          if (line.find("true") != std::string::npos) hd_texture_dump_enabled = true;
+          else if (line.find("false") != std::string::npos) hd_texture_dump_enabled = false;
+        } else if (line.find("hd_textures") != std::string::npos) {
+          if (line.find("true") != std::string::npos) hd_textures_enabled = true;
+          else if (line.find("false") != std::string::npos) hd_textures_enabled = false;
         } else if (line.find("render_resolution") != std::string::npos) {
           if (line.find("4k") != std::string::npos || line.find("4K") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "3");
@@ -1140,6 +1161,20 @@ class CosmicDestructApp : public rex::app::TitleApp {
           } else if (line.find("auto") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "0");
           }
+        }
+      }
+      if (hd_textures_enabled) {
+        const std::filesystem::path dir = hd_texture_pack_dir.empty()
+                                              ? cosmic::settings::DefaultHdTexturePackDir()
+                                              : std::filesystem::path(hd_texture_pack_dir);
+        if (!dir.empty() && std::filesystem::exists(dir)) {
+          cosmic::settings::ApplySavedLaunchFlag("native_metal.texture_pack_dir", dir.string());
+        }
+      }
+      if (hd_texture_dump_enabled) {
+        const auto dump_dir = cosmic::settings::DefaultHdTextureDumpDir();
+        if (!dump_dir.empty()) {
+          cosmic::settings::ApplySavedLaunchFlag("native_metal.texture_dump_dir", dump_dir.string());
         }
       }
     } catch (...) {

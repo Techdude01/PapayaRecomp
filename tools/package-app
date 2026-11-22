@@ -143,6 +143,25 @@ cp "$RES/Info.plist" "$APP/Contents/Info.plist"
 cp "$RES/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
 
+# Bundle standalone HD texture generator tools when present
+HD_SRC="$ROOT/tools/hd-textures"
+if [[ -f "$HD_SRC/generate-hd-pack.py" ]]; then
+  HD_DST="$RESOURCES/hd-tools"
+  mkdir -p "$HD_DST"
+  cp "$HD_SRC/generate-hd-pack.py" "$HD_DST/generate-hd-pack.py"
+  chmod +x "$HD_DST/generate-hd-pack.py"
+  for bin_name in realesrgan-ncnn-vulkan bc7enc; do
+    if [[ -f "$HD_SRC/bin/$bin_name" ]]; then
+      cp "$HD_SRC/bin/$bin_name" "$HD_DST/$bin_name"
+      chmod +x "$HD_DST/$bin_name"
+    fi
+  done
+  if [[ -d "$HD_SRC/bin/models" ]]; then
+    rm -rf "$HD_DST/models"
+    cp -R "$HD_SRC/bin/models" "$HD_DST/models"
+  fi
+fi
+
 ENT="$(mktemp)"
 cat >"$ENT" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
