@@ -129,28 +129,6 @@ class CosmicDestructApp : public rex::app::TitleApp {
     metal_guest_.SetCpuWriteWatch({});
   }
 
-  void TriggerLiveHudProbe() {
-    if (!metal_guest_selected_) return;
-    static std::atomic<uint32_t> capture_index{0};
-    const uint32_t idx = ++capture_index;
-    const auto dir = rex::platform::GetExecutableFolder() / "logs" /
-                     ("live-probe-" + std::to_string(idx));
-    metal_guest_.RequestLiveProbe(dir);
-    const uint32_t win_num = metal_backend_.window_number();
-    REXLOG_INFO("[LIVE_PROBE] Y pressed (#{}) — armed capture to {} (window={})", idx,
-                dir.string(), win_num);
-    if (win_num) {
-      std::thread([dir, win_num]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        const std::string cmd = "/usr/sbin/screencapture -x -o -l " + std::to_string(win_num) +
-                                " \"" + (dir / "window.png").string() + "\" >/dev/null 2>&1";
-        (void)std::system(cmd.c_str());
-      }).detach();
-    }
-  }
-
   std::filesystem::path GuestEvidenceDir() const {
     const auto dir_str = cosmic_settings_.metal_guest_dir.Get();
     if (!dir_str.empty()) return std::filesystem::path(dir_str);
@@ -508,8 +486,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
         });
       }
       metal_guest_.SetGuestDirectWriter([phys_base](uint32_t address, uint32_t word) {
-        if (!phys_base || address >= 0x20000000u - 4) return false;
-        *reinterpret_cast<uint32_t*>(phys_base + address) = word;
+        if (!phys_base || address % alignof(uint32_t) || address > 0x20000000u - 4) return false;
+        std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + address))
+            .store(word, std::memory_order_release);
         return true;
       });
 
@@ -1044,12 +1023,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
           break;
       }
     }
-    void OnInputEvent(rex::InputEvent& event) override {
-      if (event.type == rex::InputEvent::Type::kKeyDown && !event.repeat &&
-          event.key == rex::VirtualKey::kY) {
-        app_.TriggerLiveHudProbe();
-      }
-    }
+    void OnInputEvent(rex::InputEvent&) override {}
 
    private:
     CosmicDestructApp& app_;

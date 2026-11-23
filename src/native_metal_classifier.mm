@@ -181,8 +181,10 @@ std::vector<std::string> ClassifyCommand(
       if (!(flags & 3)) {
         errors.push_back("Query flags unsupported (neither BEGIN nor END set): flags=" + std::to_string(flags));
       }
-      if ((flags & 1) && c.address >= (512u << 20)) {
+      if ((flags & 1) && uint64_t(c.address) + sizeof(rex::xenos::DepthSampleCounts) > (512u << 20)) {
         errors.push_back("Query result address outside 512MB physical memory: 0x" + std::to_string(c.address));
+      } else if ((flags & 1) && c.address % alignof(rex::xenos::DepthSampleCounts)) {
+        errors.push_back("Query result address is not dword aligned");
       }
       break;
     }

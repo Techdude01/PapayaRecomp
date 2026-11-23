@@ -1,9 +1,8 @@
 #include "native_metal_guest.h"
 #include "native_metal_classifier.h"
 #include "commands.h"
-#include <rex/graphics/register_file.h>
-#include <rex/graphics/registers.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/register.h>
+#include <rex/xenos/state.h>
 #import <Metal/Metal.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -12,8 +11,7 @@
 #include <cstring>
 
 using native_x_renderer::Command;
-namespace rg = rex::graphics;
-namespace x = rg::xenos;
+namespace x = rex::xenos;
 
 static void Require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
@@ -52,7 +50,7 @@ int main(int argc, char** argv) try {
     // Test 1: Classifier audit for all Command::Type values
     {
       std::cout << "Test 1: Classifier Command::Type completeness...\n";
-      rg::RegisterFile regs{};
+      x::RegisterFile regs{};
       std::vector<cosmic::metal::ResolvedTexture> resolved;
 
       // kNone
@@ -101,9 +99,12 @@ int main(int argc, char** argv) try {
       Command c_qoob{};
       c_qoob.type = Command::Type::kQuery;
       c_qoob.r[1] = 1;
-      c_qoob.address = 0x20000000; // >= 512MB
+      c_qoob.address = 0x20000000 - sizeof(x::DepthSampleCounts) + 4;
       auto oob_errs = cosmic::metal::ClassifyCommand(c_qoob, regs, memory.data(), resolved);
       Require(!oob_errs.empty() && oob_errs[0].find("Query result address outside 512MB") != std::string::npos, "OOB query address rejected");
+      c_qoob.address = 0x20000000 - sizeof(x::DepthSampleCounts);
+      Require(cosmic::metal::ClassifyCommand(c_qoob, regs, memory.data(), resolved).empty(),
+              "Last complete query block in physical memory should be valid");
 
       std::cout << "  Passed: All Command::Type values correctly classified and bounds-checked.\n";
     }
@@ -197,7 +198,7 @@ int main(int argc, char** argv) try {
       if (pass_face) {
         // Authentically back-facing draw is flipped to pass all covered samples
         c.registers.push_back(0x02000001);
-        c.registers.push_back(rg::XE_GPU_REG_PA_SU_SC_MODE_CNTL);
+        c.registers.push_back(static_cast<uint32_t>(x::Register::PA_SU_SC_MODE_CNTL));
         c.registers.push_back(4);
       }
       return c;
@@ -230,7 +231,7 @@ int main(int argc, char** argv) try {
 
       // 3c. Issue END with writeback to guest memory at 0x1000
       const uint32_t query_addr = 0x00001000;
-      std::memset(memory.data() + query_addr, 0, 16);
+      std::memset(memory.data() + query_addr, 0xFF, sizeof(x::DepthSampleCounts));
 
       Command c_end{};
       c_end.type = Command::Type::kQuery;
@@ -242,15 +243,15 @@ int main(int argc, char** argv) try {
       uint64_t recorded_samples = executor.GetQueryResult(query_addr);
       Require(recorded_samples > 0, "Occlusion query measured 0 samples on covered geometry (expected > 0)");
 
-      uint64_t written_in_memory = 0;
-      std::memcpy(&written_in_memory, memory.data() + query_addr, 8);
-      uint64_t host_endian_val = __builtin_bswap64(written_in_memory);
-      Require(host_endian_val == recorded_samples,
-              "Guest memory writeback mismatch: got " + std::to_string(host_endian_val) +
-              " expected " + std::to_string(recorded_samples));
+      x::DepthSampleCounts counts{};
+      std::memcpy(&counts, memory.data() + query_addr, sizeof(counts));
+      Require(counts.Total_A == recorded_samples && counts.ZPass_A == recorded_samples &&
+              counts.Total_B == 0 && counts.ZPass_B == 0 && counts.ZFail_A == 0 &&
+              counts.ZFail_B == 0 && counts.StencilFail_A == 0 && counts.StencilFail_B == 0,
+              "Guest depth sample counters do not match the Metal measurement");
 
       std::cout << "  Passed: Query accurately measured " << recorded_samples
-                << " passing samples and performed exact guest big-endian writeback.\n";
+                << " passing samples and published the XDK counter block.\n";
     }
 
     // Test 4: Occluded geometry with failing depth / culled winding yields 0 samples
@@ -260,9 +261,9 @@ int main(int argc, char** argv) try {
       std::string error;
       Require(executor.Initialize((__bridge void*)device, (__bridge void*)queue, out / "query_culled", error), error);
       executor.SetGuestMemory(memory.data());
-      executor.SetGuestWriter([&](uint32_t a, std::span<const uint8_t> b, std::string& err) {
-        if (uint64_t(a) + b.size() > memory.size()) { err = "write bounds"; return false; }
-        std::memcpy(memory.data() + a, b.data(), b.size());
+      executor.SetGuestDirectWriter([&](uint32_t a, uint32_t word) {
+        if (uint64_t(a) + sizeof(word) > memory.size()) return false;
+        std::memcpy(memory.data() + a, &word, sizeof(word));
         return true;
       });
 
@@ -277,7 +278,7 @@ int main(int argc, char** argv) try {
       Require(executor.Execute(c_draw, error), "Culled draw failed: " + error);
 
       const uint32_t query_addr = 0x00002000;
-      std::memset(memory.data() + query_addr, 0xFF, 16);
+      std::memset(memory.data() + query_addr, 0xFF, sizeof(x::DepthSampleCounts));
 
       Command c_end{};
       c_end.type = Command::Type::kQuery;
@@ -288,10 +289,10 @@ int main(int argc, char** argv) try {
       uint64_t culled_samples = executor.GetQueryResult(query_addr);
       Require(culled_samples == 0, "Culled geometry measured nonzero samples: " + std::to_string(culled_samples));
 
-      uint64_t written_in_memory = 0;
-      std::memcpy(&written_in_memory, memory.data() + query_addr, 8);
-      uint64_t host_val = __builtin_bswap64(written_in_memory);
-      Require(host_val == 0, "Expected 0 samples written to guest memory for culled geometry");
+      Require(std::all_of(memory.begin() + query_addr,
+                          memory.begin() + query_addr + sizeof(x::DepthSampleCounts),
+                          [](uint8_t byte) { return byte == 0; }),
+              "Expected all eight guest counters to be cleared for culled geometry");
 
       std::cout << "  Passed: Culled geometry strictly measured 0 passing samples.\n";
     }
