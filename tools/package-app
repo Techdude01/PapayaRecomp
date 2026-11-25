@@ -142,6 +142,10 @@ PY
 cp "$RES/Info.plist" "$APP/Contents/Info.plist"
 cp "$RES/AppIcon.icns" "$RESOURCES/AppIcon.icns"
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
+if [[ -f "$MACOS/kosmickrisp_icd.json" ]]; then
+  mkdir -p "$RESOURCES/vulkan/icd.d"
+  cp "$MACOS/kosmickrisp_icd.json" "$RESOURCES/vulkan/icd.d/kosmickrisp_icd.json"
+fi
 
 # Bundle standalone HD texture generator tools when present
 HD_SRC="$ROOT/tools/hd-textures"
