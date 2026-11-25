@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -10,6 +11,7 @@ namespace cosmic::metal {
 class MetalGpuCensus;
 struct FrontBuffer;
 struct ResolvedTexture;
+struct TemporalInputs;
 struct GuestFrameStats {
   // Display truth, pushed from the backend's presentedTime metrics. HUD and
   // window readouts use these so the in-game number matches the window.
@@ -37,6 +39,17 @@ class GuestExecutor {
   void SetGuestWriter(GuestWriter writer);
   using DirectWriter = std::function<bool(uint32_t address, uint32_t word)>;
   void SetGuestDirectWriter(DirectWriter writer);
+  struct SyncAction {
+    enum class Kind : uint8_t { kWrite32, kInterrupt, kWaitMem };
+    Kind kind = Kind::kWrite32;
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+    uint32_t d = 0;
+  };
+  using GpuInterruptDispatcher = std::function<void(std::vector<SyncAction>)>;
+  void SetGpuInterruptDispatcher(GpuInterruptDispatcher dispatcher);
+  void SetVblankCounterSource(const std::atomic<uint32_t>* counter);
   using AddressTranslator = std::function<uint32_t(uint32_t)>;
   using Presenter = std::function<bool(const FrontBuffer&, std::span<const uint8_t>,
                                        void* front_texture,
@@ -81,6 +94,8 @@ class GuestExecutor {
   void SetDisplayStats(double fps, double frame_time_ms, uint64_t frame_count,
                        uint64_t coalesced_count, double last_interval_ms);
   bool Execute(const native_x_renderer::Command&, std::string&);
+  void FlushPendingRetirementsIfIdle();
+  bool GetTemporalInputs(TemporalInputs& out) const;
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

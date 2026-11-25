@@ -42,6 +42,16 @@ std::string MsaaToStr(MetalMsaa m) {
   return "Auto";
 }
 
+std::string ShadowScaleToStr(MetalShadowScale s) {
+  switch (s) {
+    case MetalShadowScale::Auto: return "Auto";
+    case MetalShadowScale::Scale1x: return "1x";
+    case MetalShadowScale::Scale2x: return "2x";
+    case MetalShadowScale::Scale3x: return "3x";
+  }
+  return "Auto";
+}
+
 std::string AaToStr(Antialiasing a) {
   switch (a) {
     case Antialiasing::Off: return "Off";
@@ -103,7 +113,10 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
       {"res", ResolutionToStr(d.render_resolution)},
       {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
       {"msaa", MsaaToStr(d.metal_msaa)},
+      {"shadowScale", ShadowScaleToStr(d.metal_shadow_scale)},
       {"metalfx", d.metal_fx},
+      {"metalfxTemporal", d.metal_fx_temporal},
+      {"metalStandalone", d.metal_standalone},
       {"aa", AaToStr(d.antialiasing)},
       {"fullscreen", d.fullscreen},
       {"vsync", d.vsync},
@@ -130,7 +143,10 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
           {"res", model.Locked(Field::RenderResolution)},
           {"fps", model.Locked(Field::FrameRateMode)},
           {"msaa", model.Locked(Field::MetalMsaa)},
+          {"shadowScale", model.Locked(Field::MetalShadowScale)},
           {"metalfx", model.Locked(Field::MetalFx)},
+          {"metalfxTemporal", model.Locked(Field::MetalFxTemporal)},
+          {"metalStandalone", model.Locked(Field::MetalStandalone)},
           {"aa", model.Locked(Field::Antialiasing)},
           {"fullscreen", model.Locked(Field::Fullscreen)},
           {"vsync", model.Locked(Field::Vsync)},
@@ -397,6 +413,26 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
     font-size: 11px; color: var(--muted); margin-top: 5px; font-variant-numeric: tabular-nums;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .exp-bar {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    background: var(--card-bg); border: 1px solid var(--card-border);
+    border-radius: var(--radius); padding: 10px 16px; cursor: pointer;
+    margin-top: 14px; transition: border-color 0.14s, background 0.14s;
+  }
+  .exp-bar:hover { border-color: rgba(255,255,255,0.16); }
+  .exp-bar.open { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-color: transparent; }
+  .exp-bar-left { display: flex; align-items: center; gap: 8px; }
+  .exp-badge {
+    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
+    background: rgba(16,185,129,.16); color: #34d399; letter-spacing: .04em; text-transform: uppercase;
+  }
+  .exp-chev { transition: transform 0.16s ease; color: var(--muted); }
+  .exp-bar.open .exp-chev { transform: rotate(90deg); color: var(--text); }
+  .exp-card {
+    background: var(--card-bg); border: 1px solid var(--card-border); border-top: 1px solid var(--divider);
+    border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius);
+    padding: 10px 16px; margin-bottom: 0;
+  }
 </style>
 </head>
 <body>
@@ -461,8 +497,9 @@ const ICONS = {
 };
 
 let tab = 'video';
+let expOpen = false;
 let st = {
-  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', metalfx: false, aa: 'FXAA',
+  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', shadowScale: 'Auto', metalfx: false, metalfxTemporal: false, metalStandalone: false, aa: 'FXAA',
   fullscreen: true, vsync: false, hud: false, mute: false,
   hdTextures: false, hdTextureDump: false, hdPackDir: '',
   hdInstalledCount: 0, hdReadyToUpscaleCount: 0,
@@ -480,6 +517,10 @@ function setTab(t) {
   tab = t;
   document.getElementById('nav-video').classList.toggle('active', t === 'video');
   document.getElementById('nav-files').classList.toggle('active', t === 'files');
+  render();
+}
+function toggleExp() {
+  expOpen = !expOpen;
   render();
 }
 function setField(field, value) { send({ action: 'set', field, value }); }
@@ -545,14 +586,10 @@ function render() {
     const p4 = isMetal && st.res==='4K' && !st.metalfx && st.fps==='60';
     const fpsOpts = is4k ? ['30', '60', '120'] : ['30', '60', '120', '180', '240'];
     const fpsDisabled = (is4k && !mfxActive) ? ['120'] : [];
-    const fpsSub = is4k
-      ? (mfxActive ? '4K MetalFX supports up to 120 Hz' : '4K Native supports up to 60 Hz · enable MetalFX for 120 Hz')
-      : 'Guest presentation refresh cadence';
+    const fpsSub = (is4k && !mfxActive) ? 'Enable MetalFX for 120 Hz' : '';
     const mfxSub = is720
-      ? 'Select 1080p, 1440p, or 4K to enable Apple MetalFX Spatial upscaling'
-      : (is4k ? 'Renders internally at 1080p (1.5×) and spatially upscales to 4K · unlocks 120 Hz'
-              : (st.res === '1080p' ? 'Renders internally at 720p (1×) and spatially upscales to 1080p for max FPS'
-                                    : 'Renders internally at 720p (1×) and spatially upscales to 1440p for locked 120+ FPS'));
+      ? 'Requires 1080p or higher'
+      : (mfxActive ? (is4k ? '1080p → 4K' : `720p → ${st.res}`) : '');
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">
@@ -577,29 +614,29 @@ function render() {
       <div class="pane-header"><div class="pane-title">Graphics &amp; Engine</div></div>
       <div class="card">
         <div class="row">
-          <div><div class="row-title">Graphics Backend</div><div class="row-sub">Native Apple Silicon Metal or Vulkan fallback</div></div>
+          <div class="row-title">Graphics Backend</div>
           ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
         </div>
         <div class="row">
-          <div><div class="row-title">Resolution</div><div class="row-sub">${isMetal ? '720p (1×), 1080p (1.5×), 1440p (2×), or 4K (3×)' : 'Internal Vulkan render scale'}</div></div>
+          <div class="row-title">Resolution</div>
           ${seg('res', st.res, isMetal ? ['720p', '1080p', '1440p', '4K'] : ['720p', '1080p', '1440p', '4K', 'auto'], lk.res)}
         </div>
         ${isMetal ? `
         <div class="row">
-          <div><div class="row-title">Apple MetalFX Spatial</div><div class="row-sub">${mfxSub}</div></div>
+          <div><div class="row-title">Apple MetalFX</div>${mfxSub ? `<div class="row-sub">${mfxSub}</div>` : ''}</div>
           ${sw('metalfx', mfxActive, lk.metalfx || is720)}
         </div>` : ''}
         <div class="row">
-          <div><div class="row-title">Frame Rate Target</div><div class="row-sub">${fpsSub}</div></div>
+          <div><div class="row-title">Frame Rate Target</div>${fpsSub ? `<div class="row-sub">${fpsSub}</div>` : ''}</div>
           ${seg('fps', st.fps, fpsOpts, lk.fps, fpsDisabled)}
         </div>
         ${isMetal ? `
         <div class="row">
-          <div><div class="row-title">Native Metal MSAA</div><div class="row-sub">Auto uses 1× at 1440p/4K/MetalFX and 2× at 720p</div></div>
+          <div><div class="row-title">Native Metal MSAA</div>${st.msaa === 'Auto' ? '<div class="row-sub">1× at 1440p/4K/MetalFX · 2× at 720p</div>' : ''}</div>
           ${seg('msaa', st.msaa, ['Auto', '1x', '2x'], lk.msaa)}
         </div>` : `
         <div class="row">
-          <div><div class="row-title">Antialiasing</div><div class="row-sub">Vulkan post-process antialiasing</div></div>
+          <div class="row-title">Antialiasing</div>
           ${seg('aa', st.aa, ['Off', 'FXAA', 'SMAA'], lk.aa)}
         </div>`}
       </div>
@@ -610,7 +647,7 @@ function render() {
         <div class="row">
           <div>
             <div class="row-title">Enable HD Texture Pack (4× BC7)</div>
-            <div class="row-sub">${st.hdInstalledCount} HD textures installed · ${st.hdReadyToUpscaleCount} dumped textures ready to upscale</div>
+            <div class="row-sub">${st.hdInstalledCount} installed${st.hdReadyToUpscaleCount > 0 ? ` · ${st.hdReadyToUpscaleCount} ready to upscale` : ''}</div>
           </div>
           ${sw('hdTextures', !!st.hdTextures, lk.hdTextures)}
         </div>
@@ -637,34 +674,47 @@ function render() {
             <div class="hd-prog-text">${st.hdGenRunning && st.hdGenTotal > 0 ? `${st.hdGenDone}/${st.hdGenTotal} · ` : ''}${esc(st.hdGenMessage)}</div>
           </div>` : ''}
         </div>
-        <div class="row">
-          <div>
-            <div class="row-title">Dump New Textures While Playing</div>
-            <div class="row-sub">Captures newly encountered level textures so you can upscale them with one click</div>
-          </div>
-          ${sw('hdTextureDump', !!st.hdTextureDump, lk.hdTextureDump)}
-        </div>
       </div>` : ''}
 
       <div class="pane-header"><div class="pane-title">Display &amp; Audio</div></div>
       <div class="card" style="margin-bottom:0">
         <div class="row">
-          <div><div class="row-title">Fullscreen</div><div class="row-sub">Launch directly into fullscreen</div></div>
+          <div class="row-title">Fullscreen</div>
           ${sw('fullscreen', st.fullscreen, lk.fullscreen)}
         </div>
         <div class="row">
-          <div><div class="row-title">VSync</div><div class="row-sub">Display sync pacing</div></div>
+          <div class="row-title">VSync</div>
           ${sw('vsync', st.vsync, lk.vsync)}
         </div>
         <div class="row">
-          <div><div class="row-title">Metal Performance HUD</div><div class="row-sub">Apple native FPS &amp; GPU frame-time overlay</div></div>
+          <div class="row-title">Metal Performance HUD</div>
           ${sw('hud', st.hud, lk.hud)}
         </div>
         <div class="row">
-          <div><div class="row-title">Mute Audio</div><div class="row-sub">Silences output while keeping guest audio clock active</div></div>
+          <div class="row-title">Mute Audio</div>
           ${sw('mute', st.mute, lk.mute)}
         </div>
-      </div>`;
+      </div>
+
+      ${isMetal ? `
+      <button type="button" class="exp-bar ${expOpen?'open':''}" onclick="toggleExp()">
+        <div class="exp-bar-left">
+          <span class="row-title">Experimental</span>
+          <span class="exp-badge">Lab</span>
+        </div>
+        <svg class="exp-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
+      ${expOpen ? `
+      <div class="exp-card">
+        <div class="row">
+          <div class="row-title">Direct Metal (No Xenos)</div>
+          ${sw('metalStandalone', !!st.metalStandalone, lk.metalStandalone)}
+        </div>
+        <div class="row">
+          <div class="row-title">Shadow Scale</div>
+          ${seg('shadowScale', st.shadowScale, ['Auto', '1x', '2x', '3x'], lk.shadowScale)}
+        </div>
+      </div>` : ''}` : ''}`;
   }
   c.scrollTop = prevScroll;
 
@@ -799,6 +849,10 @@ struct WebViewWindow::Impl {
       } else if ([field isEqualToString:@"metalfx"] && [val isKindOfClass:[NSNumber class]]) {
         d.metal_fx = [(NSNumber*)val boolValue] && (d.render_resolution != RenderResolution::Native720);
         clamp4kFps();
+      } else if ([field isEqualToString:@"metalfxTemporal"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_fx_temporal = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"metalStandalone"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_standalone = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"fps"] && [val isKindOfClass:[NSString class]]) {
         int r = [(NSString*)val intValue];
         if (r == 30) d.frame_rate_mode = FrameRateMode::Fps30;
@@ -812,6 +866,12 @@ struct WebViewWindow::Impl {
         if ([s isEqualToString:@"1x"]) d.metal_msaa = MetalMsaa::Msaa1x;
         else if ([s isEqualToString:@"2x"]) d.metal_msaa = MetalMsaa::Msaa2x;
         else d.metal_msaa = MetalMsaa::Auto;
+      } else if ([field isEqualToString:@"shadowScale"] && [val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"1x"]) d.metal_shadow_scale = MetalShadowScale::Scale1x;
+        else if ([s isEqualToString:@"2x"]) d.metal_shadow_scale = MetalShadowScale::Scale2x;
+        else if ([s isEqualToString:@"3x"]) d.metal_shadow_scale = MetalShadowScale::Scale3x;
+        else d.metal_shadow_scale = MetalShadowScale::Auto;
       } else if ([field isEqualToString:@"aa"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"Off"]) d.antialiasing = Antialiasing::Off;
@@ -942,20 +1002,19 @@ struct WebViewWindow::Impl {
       RefreshHdCounts(true);
       const auto dump_dir = DefaultHdTextureDumpDir();
       const auto pack_dir = EffectiveHdPackDir(model->Draft());
-      if (hd_state.ready_count == 0) {
-        hd_state.message = hd_state.installed_count > 0
-                               ? "All dumped textures are already upscaled. Enable 'Dump New Textures While Playing' to capture new levels."
-                               : "No dumped textures found yet. Enable 'Dump New Textures While Playing' and play a level first.";
+      const auto game_root = model->GameRoot();
+      if (hd_state.ready_count == 0 && game_root.empty()) {
+        hd_state.message = "Select your game folder first to extract and generate HD textures.";
         PushState(true);
         return;
       }
       std::string err;
-      if (hd_gen.Start(dump_dir, pack_dir, err)) {
+      if (hd_gen.Start(dump_dir, pack_dir, game_root, err)) {
         hd_was_running = true;
         hd_state.running = true;
         hd_state.done = 0;
         hd_state.total = hd_state.ready_count;
-        hd_state.message = "Starting HD texture upscaler...";
+        hd_state.message = "Extracting & upscaling game textures...";
       } else {
         hd_state.message = err;
       }

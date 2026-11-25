@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <string>
@@ -22,6 +23,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
   REX_SETTING(bool, metalfx, false,
               "Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
+  REX_SETTING(bool, metalfx_temporal, false,
+              "Use Apple MetalFX Temporal Scaler (MTLFXTemporalScaler) with depth, Halton jitter, and camera motion vectors when MetalFX is enabled");
   REX_SETTING(rex::u32, cas_sharpness, 50,
               "Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
   REX_SETTING(bool, capture_gameplay_frame, false,
@@ -68,7 +71,26 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Directory to dump unique decoded 2D guest textures as <hash16>.png");
   REX_SETTING(std::string, texture_pack_dir, "",
               "Directory containing HD replacement <hash16>.dds (DX10 BC7) textures");
+  REX_SETTING(bool, standalone, false,
+              "Run Native Metal standalone without Xenos graphics driver");
+  REX_SETTING(bool, native_retirement, false,
+              "Retire guest GPU fences natively on the Metal executor");
+  REX_SETTING(bool, observe_submissions, false,
+              "Log Native Metal submission cadence diagnostics");
+  REX_SETTING(rex::u32, retirement_delay_us, 0,
+              "Optional coalescing delay in microseconds before flushing pure retirement packets");
 };
+
+inline std::atomic<uint32_t>& CommittedRetirementSeqAtomic() {
+  static std::atomic<uint32_t> s_seq{0};
+  return s_seq;
+}
+inline void RecordCommittedRetirementSeq(uint32_t seq) {
+  CommittedRetirementSeqAtomic().store(seq, std::memory_order_release);
+}
+inline uint32_t LastCommittedRetirementSeq() {
+  return CommittedRetirementSeqAtomic().load(std::memory_order_acquire);
+}
 
 inline NativeMetalSettings& GetNativeMetalSettings() {
   static NativeMetalSettings s_settings;

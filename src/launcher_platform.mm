@@ -195,6 +195,7 @@ HdPackGenerator::~HdPackGenerator() {
 
 bool HdPackGenerator::Start(const std::filesystem::path& input_dir,
                             const std::filesystem::path& output_dir,
+                            const std::filesystem::path& game_root,
                             std::string& error) {
   @autoreleasepool {
     {
@@ -224,14 +225,19 @@ bool HdPackGenerator::Start(const std::filesystem::path& input_dir,
     NSPipe* pipe = [NSPipe pipe];
     NSTask* task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:FindPython3().c_str()]];
-    task.arguments = @[
+    NSMutableArray<NSString*>* args = [NSMutableArray arrayWithArray:@[
       @"-u",
       [NSString stringWithUTF8String:script.c_str()],
       @"--input",
       [NSString stringWithUTF8String:input_dir.c_str()],
       @"--output",
       [NSString stringWithUTF8String:output_dir.c_str()],
-    ];
+    ]];
+    if (!game_root.empty()) {
+      [args addObject:@"--game-root"];
+      [args addObject:[NSString stringWithUTF8String:game_root.c_str()]];
+    }
+    task.arguments = args;
     task.standardOutput = pipe;
     task.standardError = pipe;
 

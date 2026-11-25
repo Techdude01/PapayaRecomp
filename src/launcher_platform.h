@@ -26,6 +26,7 @@ class HdPackGenerator {
 
   bool Start(const std::filesystem::path& input_dir,
              const std::filesystem::path& output_dir,
+             const std::filesystem::path& game_root,
              std::string& error);
   void Cancel();
   HdGenProgress Poll();

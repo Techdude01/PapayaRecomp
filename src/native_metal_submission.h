@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "native_metal_timing.h"
 #include "native_metal_census.h"
+#include "native_metal_settings.h"
 #include <string>
 #include <array>
 #include <atomic>
@@ -196,6 +197,61 @@ struct SubmissionBatch {
 
   EncoderState encoder_state;
 
+  bool temporal_enabled = false;
+  bool temporal_prev_had_depth = false;
+  uint32_t temporal_target_w = 0;
+  uint32_t temporal_target_h = 0;
+  float temporal_jitter_x = 0.0f;
+  float temporal_jitter_y = 0.0f;
+  id<MTLTexture> temporal_depth = nil;
+  bool temporal_depth_reversed = false;
+  struct TemporalMatrixCandidate {
+    float m[16] = {};
+    uint32_t count = 0;
+  };
+  std::array<TemporalMatrixCandidate, 16> temporal_vp_candidates{};
+  size_t temporal_vp_count = 0;
+
+  void ResetTemporalFrame(bool enabled, bool prev_had_depth, uint32_t w, uint32_t h, float jx, float jy) {
+    temporal_enabled = enabled;
+    temporal_prev_had_depth = prev_had_depth;
+    temporal_target_w = w;
+    temporal_target_h = h;
+    temporal_jitter_x = jx;
+    temporal_jitter_y = jy;
+    temporal_depth = nil;
+    temporal_depth_reversed = false;
+    temporal_vp_count = 0;
+  }
+
+  void RecordTemporalVpCandidate(const float m[16]) {
+    for (size_t i = 0; i < temporal_vp_count; ++i) {
+      if (std::memcmp(temporal_vp_candidates[i].m, m, 64) == 0) {
+        ++temporal_vp_candidates[i].count;
+        return;
+      }
+    }
+    if (temporal_vp_count < temporal_vp_candidates.size()) {
+      std::memcpy(temporal_vp_candidates[temporal_vp_count].m, m, 64);
+      temporal_vp_candidates[temporal_vp_count].count = 1;
+      ++temporal_vp_count;
+    }
+  }
+
+  bool BestTemporalVp(float out[16]) const {
+    size_t best = SIZE_MAX;
+    uint32_t best_count = 0;
+    for (size_t i = 0; i < temporal_vp_count; ++i) {
+      if (temporal_vp_candidates[i].count > best_count) {
+        best_count = temporal_vp_candidates[i].count;
+        best = i;
+      }
+    }
+    if (best == SIZE_MAX || best_count < 2) return false;
+    std::memcpy(out, temporal_vp_candidates[best].m, 64);
+    return true;
+  }
+
   static constexpr size_t kFrames=4;
   static constexpr size_t kIndexRingBytes = 4u << 20;
   static constexpr size_t kConstantRingBytes = 32u << 20;
@@ -233,8 +289,11 @@ struct SubmissionBatch {
     if(compute_encoder)[compute_encoder endEncoding];
     compute_encoder=nil;
   }
-  void EndRender(bool discard_depth = false, bool discard_stencil = false) {
+  void EndRender(bool discard_depth = false, bool discard_stencil = false, bool discard_color = false) {
     if(render_encoder){
+      if(current_render_target){
+        [render_encoder setColorStoreAction:discard_color ? MTLStoreActionDontCare : MTLStoreActionStore atIndex:0];
+      }
       if(current_depth_target){
         // Preserve both aspects unless the caller is about to clear the entire aspect.
         [render_encoder setDepthStoreAction:discard_depth ? MTLStoreActionDontCare : MTLStoreActionStore];
@@ -258,11 +317,37 @@ struct SubmissionBatch {
     }
     return true;
   }
-  bool Flush(std::string& error,bool async=false) {
+  std::vector<std::function<void(bool, uint32_t)>> pending_completions;
+  uint32_t pending_max_retirement_seq = 0;
+  std::atomic<uint32_t> async_in_flight{0};
+  void AttachCompletion(std::function<void(bool, uint32_t)> fn, uint32_t retirement_seq = 0) {
+    if (fn) pending_completions.push_back(std::move(fn));
+    if (retirement_seq != 0) pending_max_retirement_seq = retirement_seq;
+  }
+  bool HasPendingCompletions() const { return !pending_completions.empty(); }
+
+  bool Flush(std::string& error,bool async=false,
+             std::function<void(bool ok, uint32_t status)> on_complete={},
+             uint32_t retirement_seq = 0) {
     EndRender();
     EndCompute();
-    if(!command)return true;
+    const uint32_t flushed_seq = retirement_seq ? retirement_seq : pending_max_retirement_seq;
+    pending_max_retirement_seq = 0;
+    if(!command){
+      auto pending_list = std::move(pending_completions);
+      pending_completions.clear();
+      if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
+      for (auto& fn : pending_list) {
+        if (fn) fn(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
+      }
+      if(on_complete) on_complete(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
+      return true;
+    }
     auto submitted=command;command=nil;queue=nil;
+    auto completions = std::make_shared<std::vector<std::function<void(bool, uint32_t)>>>(
+        std::move(pending_completions));
+    pending_completions.clear();
+    if (on_complete) completions->push_back(std::move(on_complete));
     auto census = MetalGpuCensus::GetGlobalInstance();
     std::shared_ptr<GpuSubmissionRecord> record = nullptr;
     if (census && census->IsEnabled()) {
@@ -275,10 +360,13 @@ struct SubmissionBatch {
       if(timing::active)++timing::active->flushes_async;
       dispatch_semaphore_wait(in_flight,DISPATCH_TIME_FOREVER);
       auto semaphore=in_flight;
+      async_in_flight.fetch_add(1, std::memory_order_relaxed);
+      auto* in_flight_counter = &async_in_flight;
       [submitted addCompletedHandler:^(id<MTLCommandBuffer> completed_cb){
+        const bool ok = (completed_cb.status == MTLCommandBufferStatusCompleted);
         if (record) {
           uint64_t start_ns = 0, end_ns = 0;
-          if (completed_cb.status == MTLCommandBufferStatusCompleted) {
+          if (ok) {
             const CFTimeInterval start_s = completed_cb.GPUStartTime;
             const CFTimeInterval end_s = completed_cb.GPUEndTime;
             if (start_s > 0.0) start_ns = static_cast<uint64_t>(start_s * 1e9);
@@ -289,15 +377,28 @@ struct SubmissionBatch {
             global_census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(completed_cb.status));
           }
         }
+        in_flight_counter->fetch_sub(1, std::memory_order_release);
+        for (auto& fn : *completions) {
+          if (fn) fn(ok, static_cast<uint32_t>(completed_cb.status));
+        }
         dispatch_semaphore_signal(semaphore);
       }];
       pending[batch_id%kFrames]=submitted;[submitted commit];
+      if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
       ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;return true;
     }
     if(timing::active)++timing::active->flushes_sync;
     timing::Scope wait(timing::GpuWait);
-    [submitted commit];[submitted waitUntilCompleted];wait.Stop();
-    if(submitted.status!=MTLCommandBufferStatusCompleted){error="Metal batched execution failed: "+std::string(submitted.error.localizedDescription.UTF8String?:"unknown");return false;}
+    [submitted commit];
+    if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
+    [submitted waitUntilCompleted];wait.Stop();
+    if(submitted.status!=MTLCommandBufferStatusCompleted){
+      error="Metal batched execution failed: "+std::string(submitted.error.localizedDescription.UTF8String?:"unknown");
+      for (auto& fn : *completions) {
+        if (fn) fn(false, static_cast<uint32_t>(submitted.status));
+      }
+      return false;
+    }
     timing::Gpu(submitted.GPUStartTime,submitted.GPUEndTime);
     if (record) {
       uint64_t start_ns = 0, end_ns = 0;
@@ -309,6 +410,9 @@ struct SubmissionBatch {
     }
     guest_writes.clear(); // This queue's older submissions are also complete.
     ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;
+    for (auto& fn : *completions) {
+      if (fn) fn(true, static_cast<uint32_t>(submitted.status));
+    }
     return true;
   }
   bool Drain(std::string& error) {

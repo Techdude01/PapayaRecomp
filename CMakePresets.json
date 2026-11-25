@@ -71,6 +71,7 @@
             "hidden": true,
             "inherits": "mac-base",
             "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
                 "CMAKE_C_FLAGS": "-march=armv8-a",
                 "CMAKE_CXX_FLAGS": "-march=armv8-a",
                 "CMAKE_OSX_ARCHITECTURES": "arm64"

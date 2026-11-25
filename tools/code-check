@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Preview formatting and check changed handwritten files without editing them."""
+
+import argparse
+import ast
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tokenize
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CPP_SOURCES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm"}
+CPP_HEADERS = {".h", ".hh", ".hpp", ".hxx"}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def changed_files(base, scopes):
+    tracked = git("diff", "--name-only", "--diff-filter=ACMR", "-z", base, "--", *scopes)
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z", "--", *scopes)
+    paths = {Path(os.fsdecode(name)) for name in (tracked + untracked).split(b"\0") if name}
+    return sorted(
+        p for p in paths if p.parts[0] in {"src", "tools"} and (ROOT / p).is_file()
+        and not (ROOT / p).is_symlink()
+    )
+
+
+def script_language(path):
+    if path.suffix in {".py", ".sh", ".bash"}:
+        return "python" if path.suffix == ".py" else "shell"
+    if path.suffix or not (ROOT / path).stat().st_mode & 0o111:
+        return None
+    with (ROOT / path).open("rb") as file:
+        first = file.readline(256)
+    if first.startswith(b"#!"):
+        if re.search(rb"(?:[ /])python[\d.]*\b", first):
+            return "python"
+        if re.search(rb"(?:[ /])(?:ba)?sh\b", first):
+            return "shell"
+    return None
+
+
+def preview_format(base, paths):
+    if not paths:
+        return
+    formatter = shutil.which("clang-format")
+    if not formatter and shutil.which("xcrun"):
+        result = subprocess.run(["xcrun", "--find", "clang-format"], capture_output=True, text=True)
+        if result.returncode == 0:
+            formatter = result.stdout.strip()
+    if not formatter:
+        print("clang-format unavailable. Skipping formatting preview.", file=sys.stderr)
+        return
+
+    for path in paths:
+        patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base, "--", str(path))
+        ranges = []
+        for start, length in re.findall(rb"^@@ .* \+(\d+)(?:,(\d+))? @@", patch, re.MULTILINE):
+            start, length = int(start), int(length or b"1")
+            if length:
+                ranges.append(f"--lines={start}:{start + length - 1}")
+        if patch and not ranges:
+            continue
+        before = (ROOT / path).read_bytes()
+        after = subprocess.check_output([formatter, *ranges, str(path)], cwd=ROOT)
+        patch_lines = difflib.diff_bytes(
+            difflib.unified_diff, before.splitlines(keepends=True), after.splitlines(keepends=True),
+            b"a/" + os.fsencode(path), b"b/" + os.fsencode(path),
+        )
+        sys.stdout.buffer.writelines(patch_lines)
+    sys.stdout.flush()
+
+
+def check_python(paths):
+    if not paths:
+        return True
+    if shutil.which("ruff"):
+        return run(["ruff", "check", "--no-cache", "--isolated", "--select", "E9,F63,F7,F82", *paths])
+    print("Ruff unavailable. Checking Python syntax only.", file=sys.stderr)
+    passed = True
+    for path in paths:
+        try:
+            with tokenize.open(ROOT / path) as file:
+                ast.parse(file.read(), filename=str(path))
+        except (SyntaxError, UnicodeError) as error:
+            print(f"{path}: {error}", file=sys.stderr)
+            passed = False
+    return passed
+
+
+def check_shell(paths):
+    if not paths:
+        return True
+    if shutil.which("shellcheck"):
+        return run(["shellcheck", *paths])
+    print("ShellCheck unavailable. Checking shell syntax only.", file=sys.stderr)
+    results = [run(["bash", "-n", path]) for path in paths]
+    return all(results)
+
+
+def check_clang_tidy(paths):
+    tool = shutil.which("clang-tidy")
+    database = ROOT / "out/build/mac-arm64-release/compile_commands.json"
+    if not tool:
+        print("clang-tidy unavailable on PATH.", file=sys.stderr)
+        return False
+    if not database.is_file():
+        print("Compilation database missing. Run cmake --preset mac-arm64-release.", file=sys.stderr)
+        return False
+    entries = json.loads(database.read_text())
+    compiled = {(Path(row["directory"]) / row["file"]).resolve() for row in entries}
+    present = [p for p in paths if (ROOT / p) in compiled]
+    for path in sorted(set(paths) - set(present)):
+        print(f"{path}: missing from the compilation database. Reconfigure the release preset.", file=sys.stderr)
+    passed = not present or run([tool, "-p", database.parent, "--checks=-*,clang-analyzer-*", *present])
+    return passed and len(present) == len(paths)
+
+
+def run(command):
+    return subprocess.run(command, cwd=ROOT).returncode == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="HEAD", help="compare changes against this Git revision")
+    parser.add_argument("--clang-tidy", action="store_true", help="also analyze changed compiled sources")
+    parser.add_argument("paths", nargs="*", help="limit checks to these paths under src/ or tools/")
+    args = parser.parse_args()
+    base = git("rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").decode().strip()
+    scopes = args.paths or ["src", "tools"]
+    paths = changed_files(base, scopes)
+    cpp = [p for p in paths if p.suffix in CPP_SOURCES | CPP_HEADERS]
+    languages = {p: script_language(p) for p in paths if p not in cpp}
+    passed = run(["git", "diff", "--check", base, "--", *paths]) if paths else True
+    preview_format(base, cpp)
+    passed = check_python([p for p, lang in languages.items() if lang == "python"]) and passed
+    passed = check_shell([p for p, lang in languages.items() if lang == "shell"]) and passed
+    sources = [p for p in cpp if p.suffix in CPP_SOURCES]
+    if args.clang_tidy and sources:
+        passed = check_clang_tidy(sources) and passed
+    print(f"Checked {len(paths)} changed files. Formatting previews are advisory.")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        print(f"code-check: {error}", file=sys.stderr)
+        sys.exit(1)

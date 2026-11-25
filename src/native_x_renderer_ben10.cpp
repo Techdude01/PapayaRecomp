@@ -1,6 +1,7 @@
 // cosmic_destruct - Ben 10 XDK D3D Hooks & Profile Implementation
 
 #include "native_x_renderer_ben10.h"
+#include "native_metal_settings.h"
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
@@ -8,9 +9,12 @@
 
 #include <native_x_renderer/hooks.h>
 #include <native_x_renderer/native_x_renderer.h>
+#include "renderer.h"
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace cosmic_destruct {
 
@@ -40,9 +44,42 @@ struct HookTelemetry {
   std::atomic<uint64_t> set_sampler_state{0};
   std::atomic<uint64_t> swap{0};
   std::atomic<uint64_t> present{0};
+  std::atomic<uint64_t> retirement_built{0};
+  std::atomic<uint64_t> segment_submits{0};
+  std::atomic<uint64_t> segment_submits_with_retirement{0};
+  std::atomic<uint64_t> segment_submits_nested{0};
+  std::atomic<uint64_t> segment_ring_wraps{0};
 };
 
 static HookTelemetry g_telemetry;
+
+inline uint32_t GuestVaToPhys(uint32_t va) {
+  return (va & 0x1FFFFFFFu) + ((((va >> 20) & 0xFFFu) + 512u) & 0x1000u);
+}
+
+inline void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
+  uint32_t be = __builtin_bswap32(value);
+  std::memcpy(rex::memory::GuestPtr<uint8_t*>(base, guest_addr), &be, sizeof(be));
+}
+
+struct PendingRetirement {
+  uint32_t pkt1_va = 0;
+  uint32_t pkt1_phys = 0;
+  uint32_t pkt2_va = 0;
+  uint32_t pkt2_phys = 0;
+  uint32_t progress_dest_raw = 0;
+  uint32_t progress_val = 0;
+  uint32_t seq_dest_raw = 0;
+  uint32_t seq_val = 0;
+  uint32_t caller_lr = 0;
+};
+
+static std::mutex g_retirement_mutex;
+static std::vector<PendingRetirement> g_pending_retirements;
+static std::atomic<uint64_t> g_next_submit_id{0};
+static std::atomic<uint32_t> g_last_ring_wptr{0};
+static thread_local uint32_t g_nxr_hook_depth = 0;
+static thread_local bool g_in_present_body = false;
 
 const native_x_renderer::Profile& GetBen10Profile() {
   static const native_x_renderer::Profile profile = [] {
@@ -179,11 +216,13 @@ using namespace cosmic_destruct;
       on_enter_action;                                                             \
     }                                                                              \
     if (nxr_active) {                                                              \
+      ++g_nxr_hook_depth;                                                          \
       ::native_x_renderer::detail::Enter(::native_x_renderer::Call::k##call_id, ctx, base); \
     }                                                                              \
     __imp__sub_##address(ctx, base);                                               \
     if (nxr_active) {                                                              \
       ::native_x_renderer::detail::Leave(::native_x_renderer::Call::k##call_id, ctx, base); \
+      --g_nxr_hook_depth;                                                          \
     }                                                                              \
   }
 
@@ -388,12 +427,472 @@ BEN10_NXR_HOOK(82486A88, Swap, g_telemetry.swap, {
 })
 
 // 18. Present (0x8248B2F0) - calls VdSwap (0x82648594)
-BEN10_NXR_HOOK(8248B2F0, Present, g_telemetry.present, {
-  if (count < 5 || (count % 150 == 0)) {
+REX_EXTERN(__imp__sub_8248B2F0);
+REX_HOOK_RAW(sub_8248B2F0) {
+  const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;
+  const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);
+  const bool observe = cosmic::metal::GetNativeMetalSettings().observe_submissions.Get();
+  if (!nxr_active && !telem_active && !observe) [[likely]] {
+    __imp__sub_8248B2F0(ctx, base);
+    return;
+  }
+  uint64_t count = g_telemetry.present.fetch_add(1, std::memory_order_relaxed);
+  if (telem_active && (count < 5 || (count % 150 == 0))) {
     REXLOG_INFO("[D3D_HOOK] Present #{} dev={:08X} frontTexture={:08X} presentationArgs={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
     if (count % 300 == 0 && count > 0) {
       PrintBen10HookTelemetry();
     }
   }
-})
+  const uint32_t dev = ctx.r3.u32;
+  if (observe && (count < 10 || (count % 200 == 0))) {
+    const uint32_t wb = ReadGuestU32(base, dev + Ben10DeviceOffsets::kWriteBackBlock);
+    const uint32_t wb_seq = wb ? ReadGuestU32(base, wb) : 0;
+    const uint32_t wait_target = ReadGuestU32(base, dev + 15152);
+    const uint32_t next_seq = ReadGuestU32(base, dev + Ben10DeviceOffsets::kFenceCounter);
+    REXLOG_INFO("[SUBMIT_TRACE] PresentEnter #{} wb_seq={:08X} prev_wait_target={:08X} next_seq={:08X}",
+                count + 1, wb_seq, wait_target, next_seq);
+  }
+  if (nxr_active) {
+    ++g_nxr_hook_depth;
+    ::native_x_renderer::detail::Enter(::native_x_renderer::Call::kPresent, ctx, base);
+  }
+  g_in_present_body = true;
+  __imp__sub_8248B2F0(ctx, base);
+  g_in_present_body = false;
+  if (observe && (count < 10 || (count % 200 == 0))) {
+    const uint32_t wb = ReadGuestU32(base, dev + Ben10DeviceOffsets::kWriteBackBlock);
+    const uint32_t wb_seq = wb ? ReadGuestU32(base, wb) : 0;
+    const uint32_t new_target = ReadGuestU32(base, dev + 15152);
+    REXLOG_INFO("[SUBMIT_TRACE] PresentLeave #{} wb_seq={:08X} new_wait_target={:08X} submits={}",
+                count + 1, wb_seq, new_target, g_next_submit_id.load(std::memory_order_relaxed));
+  }
+  if (nxr_active) {
+    ::native_x_renderer::detail::Leave(::native_x_renderer::Call::kPresent, ctx, base);
+    --g_nxr_hook_depth;
+  }
+}
+
+// 19. Two-write retirement packet builder (0x82482420)
+REX_EXTERN(__imp__sub_82482420);
+REX_HOOK_RAW(sub_82482420) {
+  const auto& settings = cosmic::metal::GetNativeMetalSettings();
+  const bool observe = settings.observe_submissions.Get();
+  const bool standalone = settings.standalone.Get();
+  const bool native_retire = settings.native_retirement.Get() || standalone;
+  if ((!observe && !native_retire) || !::native_x_renderer::detail::g_hooks_active) [[likely]] {
+    __imp__sub_82482420(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t start_wp = ctx.r4.u32;
+  const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);
+  __imp__sub_82482420(ctx, base);
+  const uint8_t flags10941 = *rex::memory::GuestPtr<const uint8_t*>(base, dev + 10941);
+  if ((flags10941 & 0x2) != 0) return;  // CPU-direct software/paused path
+
+  const uint32_t pkt1_va = start_wp + 12;
+  const uint32_t pkt2_va = start_wp + 28;
+  const uint32_t hdr1 = ReadGuestU32(base, pkt1_va);
+  const uint32_t init1 = ReadGuestU32(base, pkt1_va + 4);
+  const uint32_t hdr2 = ReadGuestU32(base, pkt2_va);
+  const uint32_t init2 = ReadGuestU32(base, pkt2_va + 4);
+  if (hdr1 != 0xC0025800u || init1 != 0x00000003u ||
+      hdr2 != 0xC0025800u || init2 != 0x00000003u) {
+    REXLOG_WARN("[SUBMIT_TRACE] Unexpected retirement packet layout at {:08X}: hdr1={:08X} hdr2={:08X}",
+                start_wp, hdr1, hdr2);
+    return;
+  }
+  PendingRetirement rec;
+  rec.pkt1_va = pkt1_va;
+  rec.pkt1_phys = GuestVaToPhys(pkt1_va);
+  rec.pkt2_va = pkt2_va;
+  rec.pkt2_phys = GuestVaToPhys(pkt2_va);
+  rec.progress_dest_raw = ReadGuestU32(base, pkt1_va + 8);
+  rec.progress_val = ReadGuestU32(base, pkt1_va + 12);
+  rec.seq_dest_raw = ReadGuestU32(base, pkt2_va + 8);
+  rec.seq_val = ReadGuestU32(base, pkt2_va + 12);
+  rec.caller_lr = caller_lr;
+  g_telemetry.retirement_built.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_retirement_mutex);
+  if (g_pending_retirements.size() > 256) {
+    g_pending_retirements.erase(g_pending_retirements.begin());
+  }
+  g_pending_retirements.push_back(rec);
+}
+
+namespace {
+std::mutex g_submit_scan_mutex;
+uint32_t g_standalone_scratch_addr = 0u;
+uint32_t g_standalone_scratch_umsk = 0xFFu;
+uint64_t g_standalone_bin_mask = ~0ull;
+uint64_t g_standalone_bin_select = ~0ull;
+}  // namespace
+
+// 20a. Direct ring-buffer packet writer (0x82481550): used by sub_8248EDE8 to emit
+// PM4_SET_BIN_SELECT_LO directly into the primary ring buffer for predicated tiling replays.
+REX_EXTERN(__imp__sub_82481550);
+REX_HOOK_RAW(sub_82481550) {
+  const bool standalone = cosmic::metal::GetNativeMetalSettings().standalone.Get();
+  if (standalone && ::native_x_renderer::detail::g_hooks_active) {
+    const uint32_t dwords_va = ctx.r4.u32;
+    const uint32_t count_dw = ctx.r5.u32;
+    if (dwords_va != 0 && count_dw > 0 && count_dw <= 4096u) {
+      std::lock_guard<std::mutex> lock(g_submit_scan_mutex);
+      uint32_t pos = 0;
+      while (pos < count_dw) {
+        const uint32_t pkt = ReadGuestU32(base, dwords_va + pos * 4u);
+        const uint32_t type = pkt >> 30;
+        if (type == 2u) {
+          ++pos;
+          continue;
+        }
+        if (type == 0u) {
+          const uint32_t count = ((pkt >> 16) & 0x3FFFu) + 1u;
+          const uint32_t base_reg = pkt & 0x7FFFu;
+          const bool one_reg = (pkt & 0x8000u) != 0;
+          if (pos + 1u + count > count_dw) break;
+          for (uint32_t j = 0; j < count; ++j) {
+            const uint32_t reg = one_reg ? base_reg : (base_reg + j);
+            if (reg == 0x575u) {
+              g_standalone_scratch_umsk = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
+            } else if (reg == 0x576u) {
+              g_standalone_scratch_addr = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
+            }
+          }
+          pos += 1u + count;
+          continue;
+        }
+        if (type == 3u) {
+          const uint32_t count = ((pkt >> 16) & 0x3FFFu) + 1u;
+          const uint32_t opcode = (pkt >> 8) & 0x7Fu;
+          if (pos + 1u + count > count_dw) break;
+          if (opcode == 0x60u && count >= 1u) {
+            const uint32_t val = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            g_standalone_bin_mask = (g_standalone_bin_mask & 0xFFFFFFFF00000000ull) | val;
+          } else if (opcode == 0x61u && count >= 1u) {
+            const uint32_t val = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            g_standalone_bin_mask =
+                (g_standalone_bin_mask & 0xFFFFFFFFull) | (static_cast<uint64_t>(val) << 32);
+          } else if (opcode == 0x62u && count >= 1u) {
+            const uint32_t val = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            g_standalone_bin_select = (g_standalone_bin_select & 0xFFFFFFFF00000000ull) | val;
+          } else if (opcode == 0x63u && count >= 1u) {
+            const uint32_t val = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            g_standalone_bin_select =
+                (g_standalone_bin_select & 0xFFFFFFFFull) | (static_cast<uint64_t>(val) << 32);
+          } else if (opcode == 0x50u && count >= 2u) {
+            const uint64_t hi = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            const uint64_t lo = ReadGuestU32(base, dwords_va + (pos + 2u) * 4u);
+            g_standalone_bin_mask = (hi << 32) | lo;
+          } else if (opcode == 0x51u && count >= 2u) {
+            const uint64_t hi = ReadGuestU32(base, dwords_va + (pos + 1u) * 4u);
+            const uint64_t lo = ReadGuestU32(base, dwords_va + (pos + 2u) * 4u);
+            g_standalone_bin_select = (hi << 32) | lo;
+          }
+          pos += 1u + count;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  __imp__sub_82481550(ctx, base);
+}
+
+// 20. Segment ring submitter (0x82482010)
+REX_EXTERN(__imp__sub_82482010);
+REX_HOOK_RAW(sub_82482010) {
+  const auto& settings = cosmic::metal::GetNativeMetalSettings();
+  const bool observe = settings.observe_submissions.Get();
+  const bool standalone = settings.standalone.Get();
+  const bool native_retire = settings.native_retirement.Get() || standalone;
+  if ((!observe && !native_retire) || !::native_x_renderer::detail::g_hooks_active) [[likely]] {
+    __imp__sub_82482010(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t entries_va = ctx.r4.u32;
+  const uint32_t entry_count = ctx.r5.u32;
+  const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);
+  const uint8_t flags10941 = *rex::memory::GuestPtr<const uint8_t*>(base, dev + 10941);
+  if ((flags10941 & 0x2) == 0 && entry_count > 0) {
+    std::lock_guard<std::mutex> submit_lock(g_submit_scan_mutex);
+    const uint32_t ring_wptr = ReadGuestU32(base, dev + 10956);
+    const uint32_t prev_wptr = g_last_ring_wptr.exchange(ring_wptr, std::memory_order_relaxed);
+    const bool wrapped = (ring_wptr < prev_wptr);
+    if (wrapped) {
+      g_telemetry.segment_ring_wraps.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool nested = (g_nxr_hook_depth > 0);
+    if (nested) {
+      g_telemetry.segment_submits_nested.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (uint32_t i = 0; i < entry_count; ++i) {
+      const uint32_t word0 = ReadGuestU32(base, entries_va + i * 8);
+      const uint32_t dwords = word0 & 0x00FFFFFFu;
+      const uint32_t ib_phys = ReadGuestU32(base, entries_va + i * 8 + 4);
+      if (dwords == 0) continue;
+      const uint32_t ib_end = ib_phys + dwords * 4u;
+      const uint64_t sub_idx = g_telemetry.segment_submits.fetch_add(1, std::memory_order_relaxed) + 1;
+
+      std::vector<PendingRetirement> matched;
+      {
+        std::lock_guard<std::mutex> lock(g_retirement_mutex);
+        for (auto it = g_pending_retirements.begin(); it != g_pending_retirements.end();) {
+          if (it->pkt1_phys >= ib_phys && it->pkt2_phys + 16u <= ib_end) {
+            matched.push_back(*it);
+            it = g_pending_retirements.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
+
+      // In standalone mode, scan the submitted indirect buffer (and nested IBs) for guest-visible
+      // GPU sync/writeback packets: SCRATCH_REG0..7 (0x578..0x57F), PM4_WAIT_REG_MEM (0x3C),
+      // PM4_INTERRUPT (0x54), EVENT_WRITE_SHD (0x58), EVENT_WRITE_EXT (0x5A).
+      std::vector<uint32_t> counter_dests;
+      std::vector<uint32_t> extent_dests;
+      using SyncAction = native_x_renderer::renderer::SubmitRetirementInfo::SyncAction;
+      std::vector<SyncAction> sync_actions;
+      if (standalone && ib_phys < 0x20000000u && dwords <= (0x20000000u - ib_phys) / 4u) {
+        const uint32_t dev_scratch_va = ReadGuestU32(base, dev + 10900);
+        const uint32_t fallback_scratch_phys = dev_scratch_va ? GuestVaToPhys(dev_scratch_va) : 0u;
+        auto swap_for_endian = [](uint32_t value, uint32_t endian_bits) -> uint32_t {
+          switch (endian_bits & 3u) {
+            case 2u: return __builtin_bswap32(value);
+            case 1u: return ((value & 0x00FF00FFu) << 8) | ((value & 0xFF00FF00u) >> 8);
+            default: return value;
+          }
+        };
+        auto scan_ib = [&](auto&& self, uint32_t cur_phys, uint32_t cur_dwords, uint32_t depth) -> void {
+          if (depth >= 8u || cur_phys >= 0x20000000u || cur_dwords == 0 ||
+              cur_dwords > (0x20000000u - cur_phys) / 4u) {
+            return;
+          }
+          const uint32_t cur_va = 0xA0000000u + cur_phys;
+          uint32_t pos = 0;
+          while (pos < cur_dwords) {
+            const uint32_t pkt = ReadGuestU32(base, cur_va + pos * 4u);
+            const uint32_t type = pkt >> 30;
+            if (type == 2u) {
+              ++pos;  // Type2 NOP
+              continue;
+            }
+            if (type == 0u) {
+              const uint32_t count = ((pkt >> 16) & 0x3FFFu) + 1u;
+              const uint32_t base_reg = pkt & 0x7FFFu;
+              const bool one_reg = (pkt & 0x8000u) != 0;
+              if (pos + 1u + count > cur_dwords) break;
+              for (uint32_t j = 0; j < count; ++j) {
+                const uint32_t reg = one_reg ? base_reg : (base_reg + j);
+                if (reg == 0x575u) {  // SCRATCH_UMSK
+                  g_standalone_scratch_umsk = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                } else if (reg == 0x576u) {  // SCRATCH_ADDR
+                  g_standalone_scratch_addr = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                } else if (reg >= 0x578u && reg <= 0x57Fu) {  // SCRATCH_REG0..7
+                  const uint32_t sidx = reg - 0x578u;
+                  uint32_t saddr =
+                      g_standalone_scratch_addr ? g_standalone_scratch_addr : fallback_scratch_phys;
+                  if (saddr && ((g_standalone_scratch_umsk & (1u << sidx)) != 0)) {
+                    const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                    sync_actions.push_back({SyncAction::Kind::kWrite32,
+                                            (saddr & 0x1FFFFFFFu) + sidx * 4u,
+                                            __builtin_bswap32(val), 0u, 0u});
+                  }
+                }
+              }
+              pos += 1u + count;
+              continue;
+            }
+            if (type == 3u) {
+              const uint32_t count = ((pkt >> 16) & 0x3FFFu) + 1u;
+              const uint32_t opcode = (pkt >> 8) & 0x7Fu;
+              if (pos + 1u + count > cur_dwords) break;
+              if ((pkt & 1u) != 0u &&
+                  ((g_standalone_bin_select & g_standalone_bin_mask) == 0ull || opcode == 0x64u)) {
+                pos += 1u + count;
+                continue;
+              }
+              if (opcode == 0x60u && count >= 1u) {  // PM4_SET_BIN_MASK_LO
+                const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                g_standalone_bin_mask = (g_standalone_bin_mask & 0xFFFFFFFF00000000ull) | val;
+              } else if (opcode == 0x61u && count >= 1u) {  // PM4_SET_BIN_MASK_HI
+                const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                g_standalone_bin_mask =
+                    (g_standalone_bin_mask & 0xFFFFFFFFull) | (static_cast<uint64_t>(val) << 32);
+              } else if (opcode == 0x62u && count >= 1u) {  // PM4_SET_BIN_SELECT_LO
+                const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                g_standalone_bin_select = (g_standalone_bin_select & 0xFFFFFFFF00000000ull) | val;
+              } else if (opcode == 0x63u && count >= 1u) {  // PM4_SET_BIN_SELECT_HI
+                const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                g_standalone_bin_select =
+                    (g_standalone_bin_select & 0xFFFFFFFFull) | (static_cast<uint64_t>(val) << 32);
+              } else if (opcode == 0x50u && count >= 2u) {  // PM4_SET_BIN_MASK
+                const uint64_t hi = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                const uint64_t lo = ReadGuestU32(base, cur_va + (pos + 2u) * 4u);
+                g_standalone_bin_mask = (hi << 32) | lo;
+              } else if (opcode == 0x51u && count >= 2u) {  // PM4_SET_BIN_SELECT
+                const uint64_t hi = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                const uint64_t lo = ReadGuestU32(base, cur_va + (pos + 2u) * 4u);
+                g_standalone_bin_select = (hi << 32) | lo;
+              } else if ((opcode == 0x3Fu || opcode == 0x04u) && count >= 2u) {
+                // PM4_INDIRECT_BUFFER / PM4_INDIRECT_BUFFER_PFD
+                const uint32_t sub_ptr = ReadGuestU32(base, cur_va + (pos + 1u) * 4u) & 0x1FFFFFFFu;
+                const uint32_t sub_len = ReadGuestU32(base, cur_va + (pos + 2u) * 4u) & 0xFFFFFu;
+                self(self, sub_ptr, sub_len, depth + 1u);
+              } else if (opcode == 0x3Cu && count >= 5u) {  // PM4_WAIT_REG_MEM
+                const uint32_t wait_info = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                if (wait_info & 0x10u) {  // memory wait
+                  const uint32_t poll_raw = ReadGuestU32(base, cur_va + (pos + 2u) * 4u);
+                  const uint32_t ref = ReadGuestU32(base, cur_va + (pos + 3u) * 4u);
+                  const uint32_t mask = ReadGuestU32(base, cur_va + (pos + 4u) * 4u);
+                  sync_actions.push_back(
+                      {SyncAction::Kind::kWaitMem, poll_raw, ref, mask, wait_info & 0x7u});
+                }
+              } else if (opcode == 0x54u && count >= 1u) {  // PM4_INTERRUPT
+                sync_actions.push_back({SyncAction::Kind::kInterrupt,
+                                        ReadGuestU32(base, cur_va + (pos + 1u) * 4u), 0u, 0u, 0u});
+              } else if (opcode == 0x58u && count >= 3u) {  // PM4_EVENT_WRITE_SHD
+                const uint32_t init = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                const uint32_t dest_raw = ReadGuestU32(base, cur_va + (pos + 2u) * 4u);
+                const uint32_t val = ReadGuestU32(base, cur_va + (pos + 3u) * 4u);
+                if (init & 0x80000000u) {
+                  counter_dests.push_back(dest_raw);
+                } else {
+                  sync_actions.push_back({SyncAction::Kind::kWrite32, dest_raw & ~3u,
+                                          swap_for_endian(val, dest_raw & 3u), 0u, 0u});
+                }
+              } else if (opcode == 0x5Au && count >= 2u) {  // PM4_EVENT_WRITE_EXT
+                extent_dests.push_back(ReadGuestU32(base, cur_va + (pos + 2u) * 4u));
+              } else if (opcode == 0x3Du || opcode == 0x3Eu || opcode == 0x5Bu) {
+                static std::atomic<uint32_t> warn_count{0};
+                if (warn_count.fetch_add(1, std::memory_order_relaxed) < 16) {
+                  REXLOG_WARN("[METAL_STANDALONE] Unhandled guest-memory PM4 opcode={:02X} count={} ib={:08X}+{:X}",
+                              opcode, count, cur_phys, pos * 4u);
+                }
+              } else if (opcode == 0x45u && count >= 6u) {  // PM4_COND_WRITE
+                const uint32_t info = ReadGuestU32(base, cur_va + (pos + 1u) * 4u);
+                if (info & 0x100u) {
+                  static std::atomic<uint32_t> cond_warn{0};
+                  if (cond_warn.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    REXLOG_WARN("[METAL_STANDALONE] Unhandled memory-writing PM4_COND_WRITE info={:08X} ib={:08X}+{:X}",
+                                info, cur_phys, pos * 4u);
+                  }
+                }
+              }
+              pos += 1u + count;
+              continue;
+            }
+            break;
+          }
+        };
+        scan_ib(scan_ib, ib_phys, dwords, 0u);
+      }
+
+      if (matched.empty()) {
+        if (standalone && (!counter_dests.empty() || !extent_dests.empty() || !sync_actions.empty())) {
+          const uint64_t submit_id = g_next_submit_id.fetch_add(1, std::memory_order_relaxed) + 1;
+          native_x_renderer::renderer::SubmitRetirementInfo info;
+          info.submit_id = submit_id;
+          info.ib_phys_addr = ib_phys;
+          info.ib_dwords = dwords;
+          info.ring_wptr = ring_wptr;
+          info.caller_lr = caller_lr;
+          info.has_retirement = false;
+          info.native_publish = true;
+          info.nested = nested;
+          info.counter_dests = std::move(counter_dests);
+          info.extent_dests = std::move(extent_dests);
+          info.sync_actions = std::move(sync_actions);
+          native_x_renderer::renderer::CaptureSubmitRetirement(info);
+        } else if (observe && (sub_idx <= 25 || (sub_idx % 500 == 0))) {
+          REXLOG_INFO("[SUBMIT_TRACE] submit={} ib={:08X} dwords={} wptr={:04X} wrap={} nested={} in_present={} caller={:08X} retirement=none",
+                      sub_idx, ib_phys, dwords, ring_wptr, wrapped, nested, g_in_present_body, caller_lr);
+        }
+        continue;
+      }
+      for (size_t mi = 0; mi < matched.size(); ++mi) {
+        const auto& rec = matched[mi];
+        const uint32_t h1 = ReadGuestU32(base, rec.pkt1_va);
+        const uint32_t h2 = ReadGuestU32(base, rec.pkt2_va);
+        if (h1 != 0xC0025800u || h2 != 0xC0025800u) {
+          REXLOG_WARN("[SUBMIT_TRACE] Retirement packet mutated before submit: va={:08X} h1={:08X} h2={:08X}",
+                      rec.pkt1_va, h1, h2);
+          continue;
+        }
+        const uint64_t submit_id = g_next_submit_id.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_telemetry.segment_submits_with_retirement.fetch_add(1, std::memory_order_relaxed);
+        if (native_retire && !standalone) {
+          WriteGuestU32(base, rec.pkt1_va, 0xC0021000u);
+          WriteGuestU32(base, rec.pkt2_va, 0xC0021000u);
+        }
+        native_x_renderer::renderer::SubmitRetirementInfo info;
+        info.submit_id = submit_id;
+        info.progress_dest_raw = rec.progress_dest_raw;
+        info.progress_val = rec.progress_val;
+        info.seq_dest_raw = rec.seq_dest_raw;
+        info.seq_val = rec.seq_val;
+        info.ib_phys_addr = ib_phys;
+        info.ib_dwords = dwords;
+        info.ring_wptr = ring_wptr;
+        info.caller_lr = caller_lr;
+        info.has_retirement = true;
+        info.native_publish = native_retire;
+        info.nested = nested;
+        if (mi + 1 == matched.size() && standalone) {
+          info.counter_dests = std::move(counter_dests);
+          info.extent_dests = std::move(extent_dests);
+          info.sync_actions = std::move(sync_actions);
+        }
+        native_x_renderer::renderer::CaptureSubmitRetirement(info);
+        if (observe && (submit_id <= 25 || wrapped || (submit_id % 500 == 0))) {
+          REXLOG_INFO("[SUBMIT_TRACE] submit_id={} ib={:08X} dwords={} wptr={:04X} wrap={} nested={} in_present={} seq_dest={:08X} seq={:08X} prog_dest={:08X} prog={:08X} native_owner={}",
+                      submit_id, ib_phys, dwords, ring_wptr, wrapped, nested, g_in_present_body,
+                      rec.seq_dest_raw, rec.seq_val, rec.progress_dest_raw, rec.progress_val, native_retire);
+        }
+      }
+    }
+  }
+  __imp__sub_82482010(ctx, base);
+}
+
+// 21. Guest GPU fence waiter (0x82481B50):
+// - On BlockUntilIdle (target == next_seq outside Present, e.g. Bink/level teardown),
+//   drain in-flight Metal CBs after the guest wait so shared_guest_memory is never freed
+//   while the GPU is still reading it (0 calls/frame during steady-state gameplay).
+// - When retirement_delay_us > 0 (delayed/coalesced retirement path), wake the executor
+//   immediately if waiting on an uncommitted coalesced fence.
+REX_EXTERN(__imp__sub_82481B50);
+REX_HOOK_RAW(sub_82481B50) {
+  bool block_until_idle = false;
+  if (cosmic::metal::GetNativeMetalSettings().standalone.Get() &&
+      ::native_x_renderer::detail::g_hooks_active) {
+    const uint32_t dev = ctx.r3.u32;
+    const uint32_t target = ctx.r4.u32;
+    if (dev != 0 && target != 0) {
+      const uint32_t next_seq = ReadGuestU32(base, dev + 10908);
+      if (!g_in_present_body && target == next_seq) {
+        block_until_idle = true;
+      }
+      if (cosmic::metal::GetNativeMetalSettings().retirement_delay_us.Get() > 0) {
+        const uint32_t wb_ptr = ReadGuestU32(base, dev + 10896);
+        const uint32_t wb_seq = wb_ptr ? ReadGuestU32(base, wb_ptr) : 0;
+        const uint32_t dist_target = next_seq - target;
+        const uint32_t dist_wb = next_seq - wb_seq;
+        if (dist_target < dist_wb) {
+          const uint32_t committed = cosmic::metal::LastCommittedRetirementSeq();
+          const uint32_t dist_committed = next_seq - committed;
+          if (committed == 0 || dist_target < dist_committed) {
+            native_x_renderer::renderer::WakeExecutor();
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_82481B50(ctx, base);
+  if (block_until_idle) {
+    native_x_renderer::renderer::WaitGpuIdle();
+  }
+}

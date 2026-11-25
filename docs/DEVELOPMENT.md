@@ -16,6 +16,18 @@ tools/package-app
 
 Open `out/build/mac-arm64-release/cosmicR.app` for the launcher, or use `tools/run-game run play` for a terminal launch with `./game`. The launcher normally saves video settings in `~/Library/Application Support/cosmicR/config.toml`. The v0.11.0 migration uses `~/.local/share/cosmic_destruct/` for Xbox 360 saves by default.
 
+## Check changed code
+
+Run `tools/code-check` before handing off a patch. It reads changed files under `src/` and `tools/`, previews ClangFormat edits, runs Ruff correctness checks for Python, and checks shell scripts with ShellCheck. It uses Xcode's formatter when needed and reports when it falls back to syntax checks for Python or Bash.
+
+```sh
+tools/code-check
+tools/code-check --base main src tools
+tools/code-check --clang-tidy src
+```
+
+Formatting diffs are advisory. A failed whitespace, lint, or explicitly requested analysis check exits nonzero. The analysis option uses `clang-tidy` from `PATH` and the compilation database from `cmake --preset mac-arm64-release`. Select only files relevant to the patch when the working tree contains concurrent edits. [Tool comparisons and rollout](code-quality-tooling.md)
+
 ## Verify a build
 
 1. Run the host settings tests. They exercise preferences and launch overrides.

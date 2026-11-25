@@ -1233,8 +1233,16 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                                     not read_json(result).get("first_unsupported") and
                                     all(v.get("exists") and v.get("returncode") == 0 for v in phase_captures.values()) and
                                     (not profile.get("metal_phase_captures") or len(phase_captures) == 3))
+            no_xenos_verified = None
+            if profile.get("metal_no_xenos"):
+                log_text = (directory / "process.log").read_text(errors="replace") if (directory / "process.log").exists() else ""
+                xenos_loaded = "rexgpu-xenos-" in log_text
+                standalone_active = "Standalone Native Metal active: HasDriver=false HasXenos=false" in log_text
+                no_xenos_verified = (not xenos_loaded) and standalone_active
+                valid_timing = bool(valid_timing and no_xenos_verified)
             summary = {"valid_capture": valid_timing, "diagnostic_only": True, "milestone_complete": False,
                        "authentic_guest": True, "synthetic": False,
+                       "no_xenos_verified": no_xenos_verified,
                        "result": read_json(result) if result.exists() else None,
                        "timing": timing_summary,
                        "error": manifest.get("error")}

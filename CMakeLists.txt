@@ -285,6 +285,14 @@ if(APPLE)
         -Wl,-unexported_symbol,"*glslang*"
         -Wl,-unexported_symbol,"*TPoolAllocator*"
     )
+    add_executable(extract_game_textures tools/hd-textures/extract_game_textures.mm)
+    target_compile_features(extract_game_textures PRIVATE cxx_std_20)
+    target_link_libraries(extract_game_textures PRIVATE
+        "-framework Foundation"
+        "-framework CoreGraphics"
+        "-framework ImageIO"
+        "-framework UniformTypeIdentifiers"
+    )
 endif()
 
 # Focused host-only test: the actual game profile feeds the actual surface decoder.

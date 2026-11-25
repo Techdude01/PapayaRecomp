@@ -261,16 +261,50 @@ def main() -> int:
     )
     parser.add_argument("--input", "-i", type=Path, required=True, help="Directory of dumped <hash16>.png files")
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output directory for <hash16>.dds files")
+    parser.add_argument("--game-root", "-g", type=Path, default=None, help="Game data root to auto-extract all textures from .xbx archives")
     parser.add_argument("--scale", type=int, default=4, choices=[2, 3, 4], help="Upscale factor (default: 4)")
     parser.add_argument("--model", "-n", default="realesr-animevideov3", help="realesrgan-ncnn-vulkan model name")
-    parser.add_argument("--quality", type=int, default=3, choices=[0, 1, 2, 3, 4], help="bc7enc quality 0..4 (default: 3)")
+    parser.add_argument("--quality", type=int, default=1, choices=[0, 1, 2, 3, 4], help="bc7enc quality 0..4 (default: 1)")
     parser.add_argument("--max-size", type=int, default=4096, help="Max output width/height cap (default: 4096)")
     parser.add_argument("--srgb", action="store_true", help="Tag DDS as DXGI_FORMAT_BC7_UNORM_SRGB")
-    parser.add_argument("--workers", type=int, default=4, help="Parallel threads for BC7 mip encoding (default: 4)")
+    parser.add_argument("--workers", type=int, default=min(10, os.cpu_count() or 8), help="Parallel CPU threads for mipmap/BC7 packing")
+    parser.add_argument("--batch-size", type=int, default=32, help="Textures per realesrgan-ncnn-vulkan GPU batch (default: 32)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing .dds files")
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
+    args.input.mkdir(parents=True, exist_ok=True)
+    args.output.mkdir(parents=True, exist_ok=True)
+
+    if args.game_root and args.game_root.is_dir():
+        extractor = find_tool(script_dir, "extract_game_textures")
+        if extractor:
+            emit_progress(0, 0, "Extracting all textures from game archives...")
+            ext_proc = subprocess.Popen(
+                [
+                    str(extractor),
+                    "--game-root",
+                    str(args.game_root),
+                    "--output",
+                    str(args.input),
+                    "--pack-dir",
+                    str(args.output),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert ext_proc.stdout is not None
+            for line in ext_proc.stdout:
+                line = line.rstrip()
+                if line:
+                    print(line, flush=True)
+            ext_rc = ext_proc.wait()
+            if ext_rc != 0:
+                emit_progress(0, 0, f"Texture extraction failed (exit {ext_rc})")
+                return ext_rc
+
     if not args.input.is_dir():
         emit_progress(0, 0, f"Input directory not found: {args.input}")
         return 1
@@ -293,65 +327,139 @@ def main() -> int:
         emit_progress(0, 0, "All dumped textures are already upscaled.")
         return 0
 
-    emit_progress(0, total, f"Upscaling {total} textures with Real-ESRGAN (Vulkan)...")
+    emit_progress(0, total, f"Upscaling {total} textures (batched GPU + {args.workers}-core BC7)...")
     packed = 0
     failed = 0
+    done_count = 0
     t0 = time.monotonic()
 
-    for idx, png_path in enumerate(todo, 1):
+    batch_size = max(1, args.batch_size)
+    batches = [todo[i : i + batch_size] for i in range(0, total, batch_size)]
+
+    def start_gpu_batch(batch: list[Path]) -> tuple[tempfile.TemporaryDirectory[str], Path, subprocess.Popen[str] | None, list[Path]]:
+        td = tempfile.TemporaryDirectory(prefix="cosmic_hd_batch_")
+        root = Path(td.name)
+        in_dir = root / "in"
+        out_dir = root / "out"
+        in_dir.mkdir()
+        out_dir.mkdir()
+        small_files: list[Path] = []
+        gpu_count = 0
+        for p in batch:
+            try:
+                sw, sh = read_png_size(p)
+            except Exception:
+                sw, sh = 32, 32
+            if sw < 32 or sh < 32:
+                small_files.append(p)
+            else:
+                dst_in = in_dir / p.name
+                try:
+                    os.link(p.resolve(), dst_in)
+                except OSError:
+                    shutil.copy2(p, dst_in)
+                gpu_count += 1
+        proc: subprocess.Popen[str] | None = None
+        if gpu_count > 0:
+            cmd = [
+                str(realesrgan_bin),
+                "-i",
+                str(in_dir),
+                "-o",
+                str(out_dir),
+                "-s",
+                str(args.scale),
+                "-m",
+                str(models_dir),
+                "-n",
+                args.model,
+                "-f",
+                "png",
+                "-j",
+                "2:4:4",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return td, out_dir, proc, small_files
+
+    def pack_one_texture(png_path: Path, up_png: Path, is_small: bool) -> tuple[str, int, int, int, str | None]:
         out_dds = args.output / f"{png_path.stem}.dds"
         try:
-            with tempfile.TemporaryDirectory(prefix="cosmic_hd_") as td:
-                tmp_dir = Path(td)
-                up_png = tmp_dir / "upscaled.png"
-                src_w, src_h = read_png_size(png_path)
-                if src_w < 32 or src_h < 32:
-                    resize_png(png_path, up_png, min(src_w * args.scale, args.max_size), min(src_h * args.scale, args.max_size))
-                else:
-                    cmd = [
-                        str(realesrgan_bin),
-                        "-i",
-                        str(png_path),
-                        "-o",
-                        str(up_png),
-                        "-s",
-                        str(args.scale),
-                        "-m",
-                        str(models_dir),
-                        "-n",
-                        args.model,
-                    ]
-                    res = subprocess.run(cmd, capture_output=True, text=True)
-                    if res.returncode != 0 or not up_png.is_file():
-                        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "realesrgan failed")
+            with tempfile.TemporaryDirectory(prefix="cosmic_hd_mip_") as mtd:
+                tmp_dir = Path(mtd)
+                src_png = up_png
+                if is_small:
+                    sw, sh = read_png_size(png_path)
+                    src_png = tmp_dir / "upscaled.png"
+                    resize_png(png_path, src_png, min(sw * args.scale, args.max_size), min(sh * args.scale, args.max_size))
+                elif not src_png.is_file():
+                    raise RuntimeError("realesrgan did not produce output PNG")
 
-                w, h = read_png_size(up_png)
+                w, h = read_png_size(src_png)
                 if w > args.max_size or h > args.max_size:
                     ratio = min(args.max_size / float(w), args.max_size / float(h))
                     nw = max(4, int(round(w * ratio)))
                     nh = max(4, int(round(h * ratio)))
                     clamped = tmp_dir / "clamped.png"
-                    resize_png(up_png, clamped, nw, nh)
-                    up_png = clamped
+                    resize_png(src_png, clamped, nw, nh)
+                    src_png = clamped
 
                 fw, fh, mips = pack_mipmapped_bc7_from_png(
-                    base_png=up_png,
+                    base_png=src_png,
                     out_dds=out_dds,
                     bc7enc_bin=bc7enc_bin,
                     quality=args.quality,
                     srgb=args.srgb,
-                    workers=args.workers,
+                    workers=1,
                     tmp_dir=tmp_dir,
                 )
-            packed += 1
-            emit_progress(idx, total, f"Packed {png_path.stem}.dds ({fw}x{fh}, {mips} mips)")
+            return png_path.stem, fw, fh, mips, None
         except Exception as exc:
-            failed += 1
-            emit_progress(idx, total, f"Failed {png_path.name}: {exc}")
-            print(f"[hd-pack] FAILED {png_path.name}: {exc}", file=sys.stderr, flush=True)
+            return png_path.stem, 0, 0, 0, str(exc)
+
+    # Double-buffered pipeline: overlap GPU upscaling of batch N+1 with CPU BC7 packing of batch N.
+    current_gpu = start_gpu_batch(batches[0])
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        for b_idx, batch in enumerate(batches):
+            td, out_dir, proc, small_files = current_gpu
+            small_set = set(small_files)
+            gpu_err = ""
+            if proc is not None:
+                _, stderr_text = proc.communicate()
+                if proc.returncode != 0:
+                    gpu_err = stderr_text.strip() or f"realesrgan exited {proc.returncode}"
+
+            # Launch next GPU batch immediately before CPU packing begins!
+            next_gpu = start_gpu_batch(batches[b_idx + 1]) if b_idx + 1 < len(batches) else None
+
+            if gpu_err:
+                for p in batch:
+                    if p not in small_set:
+                        done_count += 1
+                        failed += 1
+                        emit_progress(done_count, total, f"Failed {p.name}: {gpu_err}")
+                pack_items = [(p, out_dir / p.name, True) for p in batch if p in small_set]
+            else:
+                pack_items = [(p, out_dir / p.name, p in small_set) for p in batch]
+
+            futures = [pool.submit(pack_one_texture, p, up, sm) for p, up, sm in pack_items]
+            for fut in futures:
+                stem, fw, fh, mips, err_msg = fut.result()
+                done_count += 1
+                if err_msg is None:
+                    packed += 1
+                    emit_progress(done_count, total, f"Packed {stem}.dds ({fw}x{fh}, {mips} mips)")
+                else:
+                    failed += 1
+                    emit_progress(done_count, total, f"Failed {stem}.png: {err_msg}")
+                    print(f"[hd-pack] FAILED {stem}.png: {err_msg}", file=sys.stderr, flush=True)
+
+            td.cleanup()
+            if next_gpu is not None:
+                current_gpu = next_gpu
 
     elapsed = time.monotonic() - t0
-    emit_progress(total, total, f"Done in {elapsed:.1f}s: {packed} packed, {failed} failed")
+    rate = packed / elapsed if elapsed > 0 else 0.0
+    emit_progress(total, total, f"Done in {elapsed:.1f}s ({rate:.1f}/s): {packed} packed, {failed} failed")
     return 0 if failed == 0 else 1
 
 

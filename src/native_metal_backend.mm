@@ -64,6 +64,10 @@ struct Bookkeeping {
   // Guest-path CPU pacing: at most kPacingDepth presentation command buffers
   // may be outstanding before nextDrawable is acquired.
   uint32_t pacing_in_flight = 0;
+  // Number of CAMetalDrawables committed via presentDrawable and awaiting
+  // their addPresentedHandler callback from WindowServer.
+  uint32_t drawables_in_flight = 0;
+  std::chrono::steady_clock::time_point last_drawable_submit{};
 };
 
 bool Layout(id<MTLDevice> device, uint32_t width, uint32_t height,
@@ -157,6 +161,7 @@ struct Backend::Impl {
   NSView* child = nil;
   CAMetalLayer* layer = nil;
   bool initialized = false;
+  bool uncapped_present = false;
   uint32_t width = 0, height = 0;
   size_t row_bytes = 0, byte_count = 0;
   uint64_t next_frame = 1;
@@ -174,6 +179,14 @@ struct Backend::Impl {
   id<MTLTexture> metalfx_output = nil;
   uint32_t metalfx_in_w = 0, metalfx_in_h = 0;
   uint32_t metalfx_out_w = 0, metalfx_out_h = 0;
+  id<MTLFXTemporalScaler> temporal_scaler = nil;
+  id<MTLTexture> temporal_depth = nil;
+  id<MTLTexture> temporal_motion = nil;
+  id<MTLTexture> temporal_output = nil;
+  id<MTLComputePipelineState> temporal_mv_pso = nil;
+  id<MTLComputePipelineState> temporal_mv_ms_pso = nil;
+  uint32_t temporal_in_w = 0, temporal_in_h = 0;
+  uint32_t temporal_out_w = 0, temporal_out_h = 0;
   std::vector<Completion> ready;
 
   // Retire in submission order even when callbacks arrive out of order.
@@ -349,12 +362,16 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.maximumDrawableCount = kSlotCount;
-    layer.allowsNextDrawableTimeout = NO;  // Non-blocking acquisition; drops frame rather than stalling under slot_mutex.
+    layer.allowsNextDrawableTimeout = NO;  // Disable 1-second timeout (blocks if drawable pool is full; uncapped_present guards against blocking).
     layer.presentsWithTransaction = NO;
     auto present_mode = REX_SETTINGS().Find("nxr.present_mode");
     layer.displaySyncEnabled =
         (present_mode.has_value() && present_mode.value() &&
          present_mode.value()->GetText() == "vsync") ? YES : NO;
+    auto gpu_vsync = REX_SETTINGS().Find("gpu.vsync");
+    impl_->uncapped_present =
+        (gpu_vsync.has_value() && gpu_vsync.value() &&
+         gpu_vsync.value()->GetText() == "false");
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
     layer.colorspace = nullptr;
@@ -386,6 +403,8 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
       impl_->book->presented_next = 0;
       impl_->book->presented_count = 0;
       impl_->book->pacing_in_flight = 0;
+      impl_->book->drawables_in_flight = 0;
+      impl_->book->last_drawable_submit = {};
     }
     impl_->initialized = true;
     return true;
@@ -445,7 +464,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   std::span<const uint8_t> expected_bgra,
                                   const std::filesystem::path& capture, std::string& error,
                                   const FrontBuffer* raw_front,
-                                  void* front_texture, uint64_t guest_frame_id) {
+                                  void* front_texture, uint64_t guest_frame_id,
+                                  const TemporalInputs* temporal) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
       letterbox_rect.size()!=4 || (!capture.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
     error="Native Metal PresentQuad invalid source or capture reference";
@@ -478,6 +498,18 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     // the consumer thread waits on GPU completion. Main-thread diagnostic
     // submits are not paced; they must never block AppKit.
     const bool paced_present = front_texture != nullptr;
+    if (paced_present && capture.empty() && impl_->uncapped_present) {
+      // Uncapped mode (gpu.vsync=false): when WindowServer already holds kSlotCount-1
+      // drawables awaiting scanout, skip nextDrawable instead of blocking the executor
+      // thread on the display's refresh cadence.
+      std::lock_guard<std::mutex> lock(impl_->book->mutex);
+      const auto now = std::chrono::steady_clock::now();
+      if (impl_->book->drawables_in_flight >= (kSlotCount - 1) &&
+          (now - impl_->book->last_drawable_submit) < std::chrono::milliseconds(20)) {
+        ++impl_->book->stats.coalesced_presents;
+        return SubmitResult::busy;
+      }
+    }
     bool pacing_reserved = false;
     struct PacingGuard {
       Impl* impl;
@@ -651,7 +683,171 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     const uint32_t out_h = (letterbox_rect.size() >= 4 && letterbox_rect[3] >= 1.0f)
                                ? uint32_t(letterbox_rect[3] + 0.5f)
                                : impl_->height;
-    if (GetNativeMetalSettings().metalfx.Get() && capture.empty() && src_tex &&
+    bool used_temporal_fx = false;
+    const bool want_temporal_fx =
+        GetNativeMetalSettings().metalfx.Get() &&
+        GetNativeMetalSettings().metalfx_temporal.Get() &&
+        capture.empty();
+    if (want_temporal_fx && src_tex && src_tex.storageMode == MTLStorageModePrivate &&
+        out_w >= uint32_t(src_tex.width) && out_h >= uint32_t(src_tex.height) &&
+        temporal && temporal->depth_texture &&
+        [MTLFXTemporalScalerDescriptor supportsDevice:impl_->device]) {
+      id<MTLTexture> depth_in = (__bridge id<MTLTexture>)temporal->depth_texture;
+      const uint32_t in_w = uint32_t(src_tex.width);
+      const uint32_t in_h = uint32_t(src_tex.height);
+      if (depth_in && depth_in.width == in_w && depth_in.height == in_h) {
+        if (!impl_->temporal_mv_pso) {
+          static NSString* const kMvMsl = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct MvParams {
+  float4x4 cur_to_prev;
+  uint width;
+  uint height;
+  uint has_matrix;
+  uint depth_reversed;
+};
+static inline float2 compute_mv(uint2 gid, float z, constant MvParams& p) {
+  if (!p.has_matrix) return float2(0.0f);
+  if ((!p.depth_reversed && z >= 0.99999f) || (p.depth_reversed && z <= 0.00001f)) {
+    return float2(0.0f);
+  }
+  float2 cur_px = float2(gid) + 0.5f;
+  float2 ndc_xy = float2(cur_px.x / float(p.width) * 2.0f - 1.0f,
+                         1.0f - cur_px.y / float(p.height) * 2.0f);
+  float4 prev_clip = p.cur_to_prev * float4(ndc_xy, z, 1.0f);
+  if (prev_clip.w <= 1e-5f) return float2(0.0f);
+  float2 prev_ndc = prev_clip.xy / prev_clip.w;
+  float2 prev_px = float2((prev_ndc.x * 0.5f + 0.5f) * float(p.width),
+                          (0.5f - prev_ndc.y * 0.5f) * float(p.height));
+  return prev_px - cur_px;
+}
+kernel void build_temporal_inputs(
+    depth2d<float, access::read> depth_in [[texture(0)]],
+    texture2d<float, access::write> depth_out [[texture(1)]],
+    texture2d<half, access::write> motion_out [[texture(2)]],
+    constant MvParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.width || gid.y >= p.height) return;
+  float z = depth_in.read(gid);
+  depth_out.write(float4(z, 0.0f, 0.0f, 1.0f), gid);
+  float2 mv = compute_mv(gid, z, p);
+  motion_out.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+}
+kernel void build_temporal_inputs_ms(
+    depth2d_ms<float, access::read> depth_in [[texture(0)]],
+    texture2d<float, access::write> depth_out [[texture(1)]],
+    texture2d<half, access::write> motion_out [[texture(2)]],
+    constant MvParams& p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.width || gid.y >= p.height) return;
+  float z = depth_in.read(gid, 0);
+  depth_out.write(float4(z, 0.0f, 0.0f, 1.0f), gid);
+  float2 mv = compute_mv(gid, z, p);
+  motion_out.write(half4(half(mv.x), half(mv.y), 0.0h, 0.0h), gid);
+}
+)MSL";
+          NSError* merr = nil;
+          id<MTLLibrary> mlib = [impl_->device newLibraryWithSource:kMvMsl options:nil error:&merr];
+          if (mlib) {
+            impl_->temporal_mv_pso = [impl_->device newComputePipelineStateWithFunction:[mlib newFunctionWithName:@"build_temporal_inputs"] error:&merr];
+            impl_->temporal_mv_ms_pso = [impl_->device newComputePipelineStateWithFunction:[mlib newFunctionWithName:@"build_temporal_inputs_ms"] error:&merr];
+          } else {
+            std::fprintf(stderr, "[METALFX_TEMPORAL] MV compute shader compile error: %s\n",
+                         merr ? merr.localizedDescription.UTF8String : "unknown");
+          }
+        }
+        if (!impl_->temporal_scaler || !impl_->temporal_output ||
+            !impl_->temporal_depth || !impl_->temporal_motion ||
+            impl_->temporal_in_w != in_w || impl_->temporal_in_h != in_h ||
+            impl_->temporal_out_w != out_w || impl_->temporal_out_h != out_h) {
+          auto desc = [MTLFXTemporalScalerDescriptor new];
+          desc.colorTextureFormat = src_tex.pixelFormat;
+          desc.depthTextureFormat = MTLPixelFormatR32Float;
+          desc.motionTextureFormat = MTLPixelFormatRG16Float;
+          desc.outputTextureFormat = src_tex.pixelFormat;
+          desc.inputWidth = in_w;
+          desc.inputHeight = in_h;
+          desc.outputWidth = out_w;
+          desc.outputHeight = out_h;
+          desc.autoExposureEnabled = NO;
+          impl_->temporal_scaler = [desc newTemporalScalerWithDevice:impl_->device];
+          if (impl_->temporal_scaler) {
+            auto dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                          width:in_w height:in_h mipmapped:NO];
+            dtd.storageMode = MTLStorageModePrivate;
+            dtd.usage = impl_->temporal_scaler.depthTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+            impl_->temporal_depth = [impl_->device newTextureWithDescriptor:dtd];
+
+            auto mtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                                          width:in_w height:in_h mipmapped:NO];
+            mtd.storageMode = MTLStorageModePrivate;
+            mtd.usage = impl_->temporal_scaler.motionTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+            impl_->temporal_motion = [impl_->device newTextureWithDescriptor:mtd];
+
+            auto otd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_tex.pixelFormat
+                                                                          width:out_w height:out_h mipmapped:NO];
+            otd.storageMode = MTLStorageModePrivate;
+            otd.usage = impl_->temporal_scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+            impl_->temporal_output = [impl_->device newTextureWithDescriptor:otd];
+          } else {
+            impl_->temporal_depth = nil;
+            impl_->temporal_motion = nil;
+            impl_->temporal_output = nil;
+          }
+          impl_->temporal_in_w = in_w;
+          impl_->temporal_in_h = in_h;
+          impl_->temporal_out_w = out_w;
+          impl_->temporal_out_h = out_h;
+        }
+        id<MTLComputePipelineState> mv_pso =
+            (depth_in.sampleCount > 1) ? impl_->temporal_mv_ms_pso : impl_->temporal_mv_pso;
+        if (impl_->temporal_scaler && impl_->temporal_output && impl_->temporal_depth &&
+            impl_->temporal_motion && mv_pso &&
+            ((src_tex.usage & impl_->temporal_scaler.colorTextureUsage) ==
+             impl_->temporal_scaler.colorTextureUsage)) {
+          struct alignas(16) MvParams {
+            float cur_to_prev[16];
+            uint32_t width;
+            uint32_t height;
+            uint32_t has_matrix;
+            uint32_t depth_reversed;
+          } mv_params{};
+          std::memcpy(mv_params.cur_to_prev, temporal->cur_to_prev_clip, 64);
+          mv_params.width = in_w;
+          mv_params.height = in_h;
+          mv_params.has_matrix = temporal->has_motion_matrix ? 1u : 0u;
+          mv_params.depth_reversed = temporal->depth_reversed ? 1u : 0u;
+
+          auto cenc = [command computeCommandEncoder];
+          cenc.label = @"MetalFX.TemporalMotionDepth";
+          [cenc setComputePipelineState:mv_pso];
+          [cenc setTexture:depth_in atIndex:0];
+          [cenc setTexture:impl_->temporal_depth atIndex:1];
+          [cenc setTexture:impl_->temporal_motion atIndex:2];
+          [cenc setBytes:&mv_params length:sizeof(mv_params) atIndex:0];
+          [cenc dispatchThreads:MTLSizeMake(in_w, in_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+          [cenc endEncoding];
+
+          impl_->temporal_scaler.colorTexture = src_tex;
+          impl_->temporal_scaler.depthTexture = impl_->temporal_depth;
+          impl_->temporal_scaler.motionTexture = impl_->temporal_motion;
+          impl_->temporal_scaler.outputTexture = impl_->temporal_output;
+          impl_->temporal_scaler.inputContentWidth = in_w;
+          impl_->temporal_scaler.inputContentHeight = in_h;
+          impl_->temporal_scaler.jitterOffsetX = temporal->jitter_x;
+          impl_->temporal_scaler.jitterOffsetY = temporal->jitter_y;
+          impl_->temporal_scaler.motionVectorScaleX = 1.0f;
+          impl_->temporal_scaler.motionVectorScaleY = 1.0f;
+          impl_->temporal_scaler.depthReversed = temporal->depth_reversed ? YES : NO;
+          impl_->temporal_scaler.reset = temporal->reset ? YES : NO;
+          [impl_->temporal_scaler encodeToCommandBuffer:command];
+          sample_tex = impl_->temporal_output;
+          used_temporal_fx = true;
+        }
+      }
+    }
+    if (!used_temporal_fx && GetNativeMetalSettings().metalfx.Get() && capture.empty() && src_tex &&
         src_tex.storageMode == MTLStorageModePrivate &&
         out_w > uint32_t(src_tex.width) && out_h > uint32_t(src_tex.height) &&
         [MTLFXSpatialScalerDescriptor supportsDevice:impl_->device]) {
@@ -854,6 +1050,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
         if (!state) return;
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->active && state->generation == generation) {
+          if (state->drawables_in_flight) --state->drawables_in_flight;
           ++state->stats.presentation_callbacks;
           if (presented.presentedTime > 0) {
             // A coalesced present reports 0; only a real display timestamp
@@ -874,6 +1071,11 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
         global_census->RecordDrawableOutcome(pres_record, presented.presentedTime);
       }
     }];
+    {
+      std::lock_guard<std::mutex> lock(book->mutex);
+      ++book->drawables_in_flight;
+      book->last_drawable_submit = std::chrono::steady_clock::now();
+    }
     [command presentDrawable:drawable];
     [command commit];
     return SubmitResult::submitted;
@@ -1065,6 +1267,7 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
         if (!state) return;
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->active && state->generation == generation) {
+          if (state->drawables_in_flight) --state->drawables_in_flight;
           ++state->stats.presentation_callbacks;
           if (presented.presentedTime > 0) {
             // A coalesced present reports 0; only a real display timestamp
@@ -1085,6 +1288,11 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
         global_census->RecordDrawableOutcome(pres_record, presented.presentedTime);
       }
     }];
+    {
+      std::lock_guard<std::mutex> lock(book->mutex);
+      ++book->drawables_in_flight;
+      book->last_drawable_submit = std::chrono::steady_clock::now();
+    }
     [command presentDrawable:drawable];
     [command commit];
     return SubmitResult::submitted;

@@ -820,7 +820,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
         if (tail[i] != 0) { has_nonzero = true; break; }
       }
     }
-    if (has_nonzero) {
+    if (has_nonzero || !debug_evidence) {
       RegisterGuestMemoryRange(uint32_t(base_origin), layout.base.level_data_extent_bytes);
     } else {
       char addrbuf[16]; std::snprintf(addrbuf, sizeof(addrbuf), "0x%08x", uint32_t(base_origin));
@@ -1719,6 +1719,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  if(!null_texture){e="null texture allocation failed";return false;}
 
  uint32_t scaled_texture_mask=0;
+ bool samples_resolved_rt = false;
  const auto upload_queue = defer_draw && GetNativeMetalSettings().private_guest_textures.Get() ? q : nil;
  auto load_texture_fetch = [&](uint32_t fetch_idx, id<MTLTexture> __strong& out_base, id<MTLTexture> __strong& out_view) -> bool {
    timing::Scope tex_lookup(timing::TextureLookupVerification);
@@ -1781,6 +1782,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      if(!r.HasCompleteCoverage(w,h)){rejection=timing::ProducerRejection::Coverage;continue;}
      source=&r;rejection=timing::ProducerRejection::None;break;
    }
+   if (source || planar) samples_resolved_rt = true;
    timing::TextureResourceStat producer_event{};
    producer_event.address=addr;producer_event.mip_address=fetch.mip_address<<12;
    producer_event.format=uint32_t(fetch.format);producer_event.width=w;producer_event.height=h;
@@ -2054,6 +2056,31 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
  }
  for(int i=0;i<3;++i){sys.ndc_scale[i]=vp.ndc_scale[i];sys.ndc_offset[i]=vp.ndc_offset[i];}
+ if (active_submission && active_submission->temporal_enabled &&
+     target &&
+     target.width == active_submission->temporal_target_w &&
+     target.height == active_submission->temporal_target_h) {
+   const bool is_3d_scene = (depth_target != nil) && depth.z_enable;
+   const bool is_2d_ui = !is_3d_scene && !samples_resolved_rt && active_submission->temporal_prev_had_depth;
+   if (is_3d_scene || is_2d_ui) {
+     sys.ndc_offset[0] += 2.0f * active_submission->temporal_jitter_x / float(target.width);
+     sys.ndc_offset[1] -= 2.0f * active_submission->temporal_jitter_y / float(target.height);
+   }
+   if (is_3d_scene) {
+     active_submission->temporal_depth = depth_target;
+     active_submission->temporal_depth_reversed =
+         (depth.zfunc == x::CompareFunction::kGreater || depth.zfunc == x::CompareFunction::kGreaterEqual);
+     if (depth.z_write_enable) {
+       float vp_mat[16];
+       std::memcpy(vp_mat, &regs[std::to_underlying(x::Register::SHADER_CONSTANT_000_X) + 8 * 4], 64);
+       // Filter out degenerate/zero matrices
+       if (std::isfinite(vp_mat[0]) && std::isfinite(vp_mat[15]) &&
+           (std::fabs(vp_mat[3]) + std::fabs(vp_mat[7]) + std::fabs(vp_mat[11]) + std::fabs(vp_mat[15])) > 1e-4f) {
+         active_submission->RecordTemporalVpCandidate(vp_mat);
+       }
+     }
+   }
+ }
  auto clip_reg=regs.Get<reg::PA_CL_CLIP_CNTL>();
  if(!clip_reg.clip_disable && clip_reg.ucp_ena){
    float* ucp_ptr=sys.user_clip_planes[0];
@@ -2471,7 +2498,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    if(target){
      pass.colorAttachments[0].texture=target;
      pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
-     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+     pass.colorAttachments[0].storeAction=defer_draw&&active_submission?MTLStoreActionUnknown:MTLStoreActionStore;
    }
    if(!defer_draw)pass.visibilityResultBuffer=visibility;
    if(depth_target){

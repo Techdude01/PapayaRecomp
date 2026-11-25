@@ -115,14 +115,26 @@ class CosmicDestructApp : public rex::app::TitleApp {
  public:
   CosmicDestructApp() : rex::app::TitleApp("cosmic_destruct", kPPCImageConfig) {}
   ~CosmicDestructApp() override {
+    StopStandaloneMetalVsync();
     StopMetalProducer();
     REX_SETTINGS().Unregister(cosmic_settings_);
+  }
+
+  rex::AppSysRequirements GetRequirements() const override {
+    auto needs = rex::app::TitleApp::GetRequirements();
+    if (cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
+      needs.graphics_family = rex::GraphicsFamily::kNone;
+    }
+    return needs;
   }
 
   bool IsWaitingForLauncher() const { return waiting_for_launcher_; }
   bool IsMetalLifecycleProbe() const { return metal_selected_; }
 
   void ReleaseTitleHandles() {
+    // Stop and release the standalone Metal VSync host-thread ScopeGuard before
+    // TitleContext::~TitleContext() waits for live_handles_ == 0.
+    StopStandaloneMetalVsync();
     cosmic::PrintHighFpsFixesSummary();
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
@@ -200,8 +212,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // never flashes a black/fullscreen game window before the launcher panel appears.
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.sdl.start_hidden", "true");
 
-    // Pre-seed kRestart refresh rate from saved user preferences at kTitle layer so
-    // CLI/env overrides still win, and saved 120/180/240 Hz takes effect on first launch.
+    // Pre-seed kRestart settings (refresh rate, standalone gpu.driver, vsync) from saved user
+    // preferences at kTitle layer so CLI/env overrides still win, and saved values take effect on first launch.
     if (const char* home = std::getenv("HOME")) {
       const auto config_path =
           std::filesystem::path(home) / "Library/Application Support/cosmicR/config.toml";
@@ -209,6 +221,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
         try {
           std::ifstream in(config_path);
           std::string line;
+          bool saved_vulkan = false;
+          bool saved_metal_standalone = false;
           while (std::getline(in, line)) {
             if (line.find("frame_rate_mode") != std::string::npos) {
               if (line.find("240") != std::string::npos) {
@@ -222,8 +236,26 @@ class CosmicDestructApp : public rex::app::TitleApp {
               } else if (line.find("30") != std::string::npos) {
                 (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_refresh_rate", "30.0");
               }
-              break;
+            } else if (line.find("graphics_backend") != std::string::npos) {
+              if (line.find("diligent") != std::string::npos || line.find("vulkan") != std::string::npos) {
+                saved_vulkan = true;
+              }
+            } else if (line.find("metal_standalone") != std::string::npos) {
+              if (line.find("true") != std::string::npos) {
+                saved_metal_standalone = true;
+              }
+            } else if (line.find("vsync") != std::string::npos &&
+                       line.find("gpu") == std::string::npos) {
+              if (line.find("false") != std::string::npos) {
+                (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.vsync", "false");
+              } else if (line.find("true") != std::string::npos) {
+                (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true");
+              }
             }
+          }
+          if (saved_metal_standalone && !saved_vulkan) {
+            (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver", "none");
+            (void)settings.SetText(rex::SettingLayer::kTitle, "native_metal.standalone", "true");
           }
         } catch (...) {
         }
@@ -316,7 +348,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
         cosmic::launcher::ShowHostWindow(nw->window, ReadBoolSetting("ui.fullscreen", false));
       }
     }
-    if (metal_guest_selected_ || ReadBoolSetting("nxr.enabled", false)) {
+    if ((metal_guest_selected_ || ReadBoolSetting("nxr.enabled", false)) &&
+        GetGraphics().HasDriver()) {
       GetGraphics().SetHostRendering(false);
     }
     if (GetTitleRuntime().GetTitlePaths().game_root.Get().empty()) {
@@ -370,7 +403,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
       }
 
       std::string error;
-      GetGraphics().SetHostRendering(false);
+      if (GetGraphics().HasDriver()) {
+        GetGraphics().SetHostRendering(false);
+      }
       uint32_t cur_w = 0, cur_h = 0, cur_log_w = 0, cur_log_h = 0;
       cosmic::launcher::GetWindowSizes(ns_window, cur_w, cur_h, cur_log_w, cur_log_h);
 
@@ -459,6 +494,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
               {&metal_guest_,
                [](void* user, const native_x_renderer::Command& c, std::string& e) {
                  return static_cast<cosmic::metal::GuestExecutor*>(user)->Execute(c, e);
+               },
+               [](void* user) {
+                 static_cast<cosmic::metal::GuestExecutor*>(user)->FlushPendingRetirementsIfIdle();
                }})) {
         REXLOG_ERROR("[METAL_GUEST] initialization failed: {}", error);
         std::abort();
@@ -491,6 +529,174 @@ class CosmicDestructApp : public rex::app::TitleApp {
             .store(word, std::memory_order_release);
         return true;
       });
+
+      if (cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
+        if (GetGraphics().HasDriver()) {
+          REXLOG_ERROR(
+              "[METAL_STANDALONE] Standalone mode requested, but a graphics driver is loaded "
+              "(HasDriver=true); refusing fallback");
+          std::abort();
+        }
+        auto* interrupts = dynamic_cast<rex::IGuestInterrupts*>(title.GetPhysicalMemory());
+        if (!interrupts) {
+          REXLOG_ERROR("[METAL_STANDALONE] Guest interrupt interface unavailable");
+          std::abort();
+        }
+        metal_guest_.SetVblankCounterSource(&metal_vblank_counter_);
+        metal_guest_.SetGpuInterruptDispatcher(
+            [this, phys_base](std::vector<cosmic::metal::GuestExecutor::SyncAction> actions) {
+              if (actions.empty()) return;
+              using Kind = cosmic::metal::GuestExecutor::SyncAction::Kind;
+              bool writes_only = true;
+              for (const auto& a : actions) {
+                if (a.kind != Kind::kWrite32) {
+                  writes_only = false;
+                  break;
+                }
+              }
+              {
+                std::lock_guard<std::mutex> lock(metal_irq_mutex_);
+                if (writes_only && metal_pending_sync_actions_.empty() &&
+                    !metal_sync_worker_busy_.load(std::memory_order_acquire)) {
+                  if (phys_base) {
+                    for (const auto& act : actions) {
+                      if ((act.a & 3u) == 0 && act.a <= 0x20000000u - 4) {
+                        std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + act.a))
+                            .store(act.b, std::memory_order_release);
+                      }
+                    }
+                  }
+                  return;
+                }
+                for (const auto& a : actions) metal_pending_sync_actions_.push_back(a);
+              }
+              metal_irq_cv_.notify_one();
+            });
+        metal_vsync_running_.store(true, std::memory_order_release);
+        const double refresh_hz =
+            std::max(1.0, ReadDoubleSetting("ui.video_mode_refresh_rate", 60.0));
+        const bool vsync_enabled = ReadBoolSetting("gpu.vsync", true);
+        const auto vsync_period = vsync_enabled
+            ? std::chrono::nanoseconds(static_cast<int64_t>(1e9 / refresh_hz))
+            : std::chrono::nanoseconds(1'000'000);  // 1 ms (1000 Hz) when gpu.vsync=false, matching Xenos
+        auto thread = interrupts->StartHostThread(
+            "Metal VSync", [this, interrupts, phys_base, vsync_period](std::stop_token stop) {
+              auto next_vblank = std::chrono::steady_clock::now() + vsync_period;
+              while (metal_vsync_running_.load(std::memory_order_acquire) &&
+                     !stop.stop_requested()) {
+                std::vector<cosmic::metal::GuestExecutor::SyncAction> actions;
+                {
+                  std::unique_lock<std::mutex> lock(metal_irq_mutex_);
+                  if (metal_pending_sync_actions_.empty()) {
+                    metal_irq_cv_.wait_until(lock, next_vblank, [this, &stop] {
+                      return !metal_pending_sync_actions_.empty() ||
+                             !metal_vsync_running_.load(std::memory_order_acquire) ||
+                             stop.stop_requested();
+                    });
+                  }
+                  actions.swap(metal_pending_sync_actions_);
+                  if (!actions.empty()) {
+                    metal_sync_worker_busy_.store(true, std::memory_order_release);
+                  }
+                }
+                struct BusyReset {
+                  std::atomic<bool>& flag;
+                  bool active;
+                  ~BusyReset() {
+                    if (active) flag.store(false, std::memory_order_release);
+                  }
+                } busy_reset{metal_sync_worker_busy_, !actions.empty()};
+                auto maybe_tick_vblank = [&]() {
+                  const auto now = std::chrono::steady_clock::now();
+                  if (now >= next_vblank) {
+                    metal_vblank_counter_.fetch_add(1, std::memory_order_release);
+                    (void)interrupts->RaiseGraphicsInterrupt(0, 2);
+                    next_vblank += vsync_period;
+                    if (next_vblank < now) {
+                      next_vblank = now + vsync_period;
+                    }
+                  }
+                };
+                for (const auto& act : actions) {
+                  using Kind = cosmic::metal::GuestExecutor::SyncAction::Kind;
+                  if (act.kind == Kind::kWrite32) {
+                    if (phys_base && (act.a & 3u) == 0 && act.a <= 0x20000000u - 4) {
+                      std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + act.a))
+                          .store(act.b, std::memory_order_release);
+                    }
+                  } else if (act.kind == Kind::kInterrupt) {
+                    for (uint32_t cpu = 0; cpu < 6; ++cpu) {
+                      if (act.a & (1u << cpu)) {
+                        (void)interrupts->RaiseGraphicsInterrupt(1, cpu);
+                      }
+                    }
+                  } else if (act.kind == Kind::kWaitMem) {
+                    const uint32_t poll_addr = act.a & ~3u;
+                    const uint32_t endian = act.a & 3u;
+                    const uint32_t ref = act.b;
+                    const uint32_t mask = act.c;
+                    const uint32_t func = act.d & 7u;
+                    if (phys_base && poll_addr <= 0x20000000u - 4) {
+                      uint32_t attempts = 0;
+                      while (metal_vsync_running_.load(std::memory_order_acquire) &&
+                             !stop.stop_requested()) {
+                        uint32_t val =
+                            std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + poll_addr))
+                                .load(std::memory_order_acquire);
+                        if (endian == 2u) {
+                          val = __builtin_bswap32(val);
+                        } else if (endian == 1u) {
+                          val = ((val & 0x00FF00FFu) << 8) | ((val & 0xFF00FF00u) >> 8);
+                        }
+                        const uint32_t lhs = val & mask;
+                        bool matched = false;
+                        switch (func) {
+                          case 0u: matched = false; break;
+                          case 1u: matched = lhs < ref; break;
+                          case 2u: matched = lhs <= ref; break;
+                          case 3u: matched = lhs == ref; break;
+                          case 4u: matched = lhs != ref; break;
+                          case 5u: matched = lhs >= ref; break;
+                          case 6u: matched = lhs > ref; break;
+                          case 7u: matched = true; break;
+                        }
+                        if (matched) break;
+                        if (attempts == 50000u) {
+                          REXLOG_WARN(
+                              "[METAL_STANDALONE] kWaitMem long wait: poll={:08X} endian={} func={} "
+                              "val={:08X} mask={:08X} ref={:08X}",
+                              poll_addr, endian, func, val, mask, ref);
+                        }
+                        maybe_tick_vblank();
+                        if (attempts < 64u) {
+                          std::this_thread::yield();
+                        } else {
+                          const auto now = std::chrono::steady_clock::now();
+                          const auto wake =
+                              std::min(now + std::chrono::microseconds(50), next_vblank);
+                          if (wake > now) {
+                            std::this_thread::sleep_until(wake);
+                          }
+                        }
+                        ++attempts;
+                      }
+                    }
+                  }
+                }
+                maybe_tick_vblank();
+              }
+            });
+        if (!thread) {
+          REXLOG_ERROR("[METAL_STANDALONE] Failed to start Metal VSync thread: {}",
+                       thread.error().message);
+          std::abort();
+        }
+        metal_vsync_thread_ = std::move(*thread);
+        REXLOG_INFO(
+            "[METAL_STANDALONE] Standalone Native Metal active: HasDriver=false HasXenos=false "
+            "refresh_hz={:.1f}",
+            refresh_hz);
+      }
 
       metal_guest_.SetPresenter(
           [&title](uint32_t address) { return title.GetPhysicalAddress(address); },
@@ -525,6 +731,11 @@ class CosmicDestructApp : public rex::app::TitleApp {
               std::array<uint32_t, 256> gamma{};
               if (GetGraphics().GetGammaRamp(ramp)) {
                 std::copy(std::begin(ramp.table), std::end(ramp.table), gamma.begin());
+              } else {
+                for (uint32_t v = 0; v < 256; ++v) {
+                  const uint32_t ten = (v * 1023u + 127u) / 255u;
+                  gamma[v] = (ten << 20) | (ten << 10) | ten;
+                }
               }
               float scale = std::min(float(w) / front.width, float(h) / front.height);
               uint32_t rect_w = uint32_t(float(front.width) * scale);
@@ -538,9 +749,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
                     fallback_rgba, error);
               }
               std::vector<uint8_t> bgra;
+              cosmic::metal::TemporalInputs temporal_inputs{};
+              const bool has_temporal = metal_guest_.GetTemporalInputs(temporal_inputs);
               auto result = metal_backend_.PresentQuad(
                   fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox, bgra,
-                  std::filesystem::path(), error, &front, front_texture, guest_frame);
+                  std::filesystem::path(), error, &front, front_texture, guest_frame,
+                  has_temporal ? &temporal_inputs : nullptr);
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();
@@ -589,6 +803,11 @@ class CosmicDestructApp : public rex::app::TitleApp {
             std::array<uint32_t, 256> gamma{};
             if (GetGraphics().GetGammaRamp(ramp)) {
               std::copy(std::begin(ramp.table), std::end(ramp.table), gamma.begin());
+            } else {
+              for (uint32_t v = 0; v < 256; ++v) {
+                const uint32_t ten = (v * 1023u + 127u) / 255u;
+                gamma[v] = (ten << 20) | (ten << 10) | ten;
+              }
             }
             const bool retain_gamma = !fast_present;
             if (retain_gamma) {
@@ -945,6 +1164,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
   }
 
   void OnShutdown() override {
+    StopStandaloneMetalVsync();
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
     metal_guest_.SetCpuWriteWatch({});
@@ -1108,11 +1328,31 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("native_metal.msaa", "1");
           else
             cosmic::settings::ApplySavedLaunchFlag("native_metal.msaa", "0");
+        } else if (line.find("metal_shadow_scale") != std::string::npos) {
+          if (line.find("3") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "3");
+          else if (line.find("2") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "2");
+          else if (line.find("1") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "1");
+          else
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "0");
+        } else if (line.find("metal_fx_temporal") != std::string::npos) {
+          if (line.find("true") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx_temporal", "true");
+          else if (line.find("false") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx_temporal", "false");
         } else if (line.find("metal_fx") != std::string::npos) {
           if (line.find("true") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx", "true");
           else if (line.find("false") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx", "false");
+        } else if (line.find("metal_standalone") != std::string::npos) {
+          if (line.find("true") != std::string::npos) {
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "true");
+          } else if (line.find("false") != std::string::npos) {
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "false");
+          }
         } else if (line.find("audio_mute") != std::string::npos) {
           if (line.find("true") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("apu.mute", "true");
@@ -1369,7 +1609,21 @@ class CosmicDestructApp : public rex::app::TitleApp {
     }
   }
 
+  void StopStandaloneMetalVsync() {
+    metal_vsync_running_.store(false, std::memory_order_release);
+    metal_irq_cv_.notify_all();
+    metal_vsync_thread_.Reset();
+    metal_guest_.SetVblankCounterSource(nullptr);
+  }
+
   cosmic::CosmicSettings cosmic_settings_;
+  std::atomic<bool> metal_vsync_running_{false};
+  std::atomic<uint32_t> metal_vblank_counter_{0};
+  std::mutex metal_irq_mutex_;
+  std::condition_variable metal_irq_cv_;
+  std::atomic<bool> metal_sync_worker_busy_{false};
+  std::vector<cosmic::metal::GuestExecutor::SyncAction> metal_pending_sync_actions_;
+  rex::ScopeGuard metal_vsync_thread_;
   UIListener ui_listener_{*this};
   rex::ScopeGuard ui_event_guard_;
   bool waiting_for_launcher_ = false;

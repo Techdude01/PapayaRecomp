@@ -70,7 +70,14 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     baseline.graphics_backend = (backend_val == "vulkan" || backend_val == "diligent") ? GraphicsBackend::Diligent : GraphicsBackend::Metal;
     const int msaa_val = Integer("native_metal.msaa", 0);
     baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x : msaa_val == 2 ? MetalMsaa::Msaa2x : MetalMsaa::Auto;
+    const int shadow_val = Integer("native_metal.shadow_scale", 0);
+    baseline.metal_shadow_scale = shadow_val == 1 ? MetalShadowScale::Scale1x
+                                : shadow_val == 2 ? MetalShadowScale::Scale2x
+                                : shadow_val == 3 ? MetalShadowScale::Scale3x
+                                                  : MetalShadowScale::Auto;
     baseline.metal_fx = Boolean("native_metal.metalfx", false);
+    baseline.metal_fx_temporal = Boolean("native_metal.metalfx_temporal", false);
+    baseline.metal_standalone = Boolean("native_metal.standalone", false);
     baseline.audio_mute = Boolean("apu.mute", false);
     const auto pack_val = BaselineValue("native_metal.texture_pack_dir");
     if (!pack_val.empty()) {
@@ -93,7 +100,9 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::Fullscreen, "ui.fullscreen"}, {Field::Antialiasing, "nxr.antialiasing"},
       {Field::FrameRateMode, "ui.video_mode_refresh_rate"}, {Field::Vsync, "nxr.present_mode"},
       {Field::GameDataRoot, "title.game_root"}, {Field::GraphicsBackend, "cosmic.backend"},
-      {Field::MetalMsaa, "native_metal.msaa"}, {Field::MetalFx, "native_metal.metalfx"},
+      {Field::MetalMsaa, "native_metal.msaa"}, {Field::MetalShadowScale, "native_metal.shadow_scale"},
+      {Field::MetalFx, "native_metal.metalfx"}, {Field::MetalFxTemporal, "native_metal.metalfx_temporal"},
+      {Field::MetalStandalone, "native_metal.standalone"},
       {Field::AudioMute, "apu.mute"}, {Field::HdTextures, "native_metal.texture_pack_dir"},
       {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
       {Field::HdTextureDump, "native_metal.texture_dump_dir"}};
@@ -201,6 +210,16 @@ bool Host::Prepare(const LaunchPlan& plan, const std::filesystem::path& root, st
     REXLOG_INFO("[cosmic_launcher] Refresh rate changed to {} Hz (kRestart). Relaunching in-place...",
                 (*rate_setting)->GetText());
     needs_relaunch = true;
+  }
+  {
+    const bool cur_no_xenos = (GetSettingText("gpu.driver") == "none");
+    const bool want_no_xenos =
+        (model_->Draft().graphics_backend == GraphicsBackend::Metal && model_->Draft().metal_standalone);
+    if (cur_no_xenos != want_no_xenos) {
+      REXLOG_INFO("[cosmic_launcher] Direct Metal (No Xenos) changed ({} -> {}). Relaunching in-place...",
+                  cur_no_xenos, want_no_xenos);
+      needs_relaunch = true;
+    }
   }
   if (needs_relaunch) {
     if (settings_) settings_->Save();

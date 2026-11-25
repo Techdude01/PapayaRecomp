@@ -156,6 +156,13 @@ if [[ -f "$HD_SRC/generate-hd-pack.py" ]]; then
       chmod +x "$HD_DST/$bin_name"
     fi
   done
+  if [[ -x "$BUILD/extract_game_textures" ]]; then
+    cp "$BUILD/extract_game_textures" "$HD_DST/extract_game_textures"
+    chmod +x "$HD_DST/extract_game_textures"
+    mkdir -p "$HD_SRC/bin"
+    cp "$BUILD/extract_game_textures" "$HD_SRC/bin/extract_game_textures"
+    chmod +x "$HD_SRC/bin/extract_game_textures"
+  fi
   if [[ -d "$HD_SRC/bin/models" ]]; then
     rm -rf "$HD_DST/models"
     cp -R "$HD_SRC/bin/models" "$HD_DST/models"

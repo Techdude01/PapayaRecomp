@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <title>Screenshot pending</title>
+  <rect width="640" height="360" rx="12" fill="#161b22"/>
+  <rect x="1" y="1" width="638" height="358" rx="11" fill="none" stroke="#30363d" stroke-width="2"/>
+  <g fill="none" stroke="#8b949e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="293" y="136" width="54" height="40" rx="5"/>
+    <circle cx="307" cy="148" r="3"/>
+    <path d="m294 168 12-9 10 7 12-12 18 13"/>
+  </g>
+  <text x="320" y="215" text-anchor="middle" font-family="system-ui, sans-serif" font-size="20" fill="#b1bac4">Screenshot pending</text>
+</svg>

@@ -1,4 +1,5 @@
 #include "native_metal_guest.h"
+#include "native_metal_backend.h"
 #include "native_metal_scale.h"
 #include "native_metal_submission.h"
 #include "commands.h"
@@ -25,7 +26,10 @@
 #include <unordered_set>
 #include <tuple>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <thread>
+#include <rex/logging/log_category.h>
 #include <nlohmann/json.hpp>
 
 namespace cosmic::metal {
@@ -181,10 +185,36 @@ struct GuestExecutor::Impl {
     output << nlohmann::json({{"type","checkpoint"},
       {"dropped_records",census->DroppedSubmissionCount()}}).dump() << '\n';
   }
+  std::atomic<uint64_t> retirements_seen{0};
+  std::atomic<uint64_t> retirements_published{0};
+  std::atomic<uint64_t> retirements_failed{0};
+  std::atomic<uint64_t> standalone_irqs_raised{0};
+  std::atomic<uint64_t> standalone_counters_written{0};
+  std::atomic<uint64_t> standalone_extents_written{0};
+  std::atomic<uint64_t> last_published_submit_id{0};
+  std::atomic<uint32_t> last_published_seq{0};
+  std::atomic<uint32_t> pending_marker_cbs{0};
+  std::atomic<bool> retirement_aborted{false};
+  GpuInterruptDispatcher gpu_interrupt_dispatcher;
+  const std::atomic<uint32_t>* vblank_counter = nullptr;
   ~Impl(){
     std::string error=last_error;
     deferred_clears.MaterializeAll(ClearMaterializeReason::kShutdownOrReset, error);
     submission.Drain(error);
+    while (pending_marker_cbs.load(std::memory_order_acquire) != 0) {
+      std::this_thread::yield();
+    }
+    if (retirements_seen.load(std::memory_order_relaxed) > 0) {
+      REXLOG_INFO("[METAL_RETIREMENT] Summary: seen={} published={} failed={} irqs={} counters={} extents={} last_submit_id={} last_seq={:08X}",
+                  retirements_seen.load(std::memory_order_relaxed),
+                  retirements_published.load(std::memory_order_relaxed),
+                  retirements_failed.load(std::memory_order_relaxed),
+                  standalone_irqs_raised.load(std::memory_order_relaxed),
+                  standalone_counters_written.load(std::memory_order_relaxed),
+                  standalone_extents_written.load(std::memory_order_relaxed),
+                  last_published_submit_id.load(std::memory_order_relaxed),
+                  last_published_seq.load(std::memory_order_relaxed));
+    }
     WriteResult(!failed&&error.empty(),error);
     FlushTiming();
   }
@@ -429,6 +459,57 @@ struct GuestExecutor::Impl {
   bool mid_frame_kicked = false;
   bool mid_frame_kickoff_enabled = false;
   uint32_t msaa_override = 0;
+  uint32_t temporal_frame_idx = 0;
+  bool has_prev_vp = false;
+  float prev_vp[16] = {};
+  TemporalInputs latest_temporal{};
+  bool latest_temporal_valid = false;
+
+  static float Halton(uint32_t index, uint32_t base) {
+    float f = 1.0f, r = 0.0f;
+    while (index > 0) {
+      f /= float(base);
+      r += f * float(index % base);
+      index /= base;
+    }
+    return r;
+  }
+
+  static bool Invert4x4(const float m[16], float invOut[16]) {
+    double inv[16];
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    det = 1.0 / det;
+    for (int i = 0; i < 16; ++i) invOut[i] = float(inv[i] * det);
+    return true;
+  }
+
+  static void Mul4x4ColMajor(const float a[16], const float b[16], float out[16]) {
+    for (int col = 0; col < 4; ++col) {
+      for (int row = 0; row < 4; ++row) {
+        double sum = 0.0;
+        for (int k = 0; k < 4; ++k) sum += double(a[k * 4 + row]) * double(b[col * 4 + k]);
+        out[col * 4 + row] = float(sum);
+      }
+    }
+  }
+
   void RefreshFrameSettings() {
     const uint32_t next_msaa = GetNativeMetalSettings().msaa.Get();
     if (fast_path && !retain_all && next_msaa != msaa_override) cleared_edram.Reset();
@@ -437,6 +518,14 @@ struct GuestExecutor::Impl {
     mid_frame_kickoff_enabled = GetNativeMetalSettings().mid_frame_kickoff.Get();
     submission.allow_invalid_texture_fetches =
         GetXenosBoolSetting("gpu.xenos.allow_invalid_fetch_constants", true);
+    const bool use_temporal = GetNativeMetalSettings().metalfx.Get() &&
+                              GetNativeMetalSettings().metalfx_temporal.Get();
+    const uint32_t tw = RenderScale{render_scale}.HostCoord(1280);
+    const uint32_t th = RenderScale{render_scale}.HostCoord(720);
+    const uint32_t phase = (temporal_frame_idx % 16u) + 1u;
+    const float jx = use_temporal ? (Halton(phase, 2) - 0.5f) : 0.0f;
+    const float jy = use_temporal ? (Halton(phase, 3) - 0.5f) : 0.0f;
+    submission.ResetTemporalFrame(use_temporal, latest_temporal_valid, tw, th, jx, jy);
   }
   uint32_t presents=0;
   uint32_t present_commands=0;
@@ -1024,7 +1113,7 @@ struct GuestExecutor::Impl {
               if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
             }
             if(!ScatterResolvedColorToGuestGpu((__bridge void*)device,(__bridge void*)queue,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale))return false;
+                rect,dx,dy,target->swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale))return false;
             target->ram_scatter_pending = false;
           } else {
             target->ram_scatter_pending = true;
@@ -1534,9 +1623,13 @@ struct GuestExecutor::Impl {
           clear_depth_val = float(std::min(16777215u, uint32_t(std::clamp(clear_depth_val, 0.0f, 1.0f) * 16777215.0f + 0.5f))) / 16777215.0f;
         }
         clear_val.Stop();
-        if (fast_path && !retain_all && GetNativeMetalSettings().discard_before_full_clear.Get() &&
-            textures[4] && submission.current_depth_target == textures[4]) {
-          submission.EndRender((c.r[1] & 0x10) != 0, (c.r[1] & 0x20) != 0);
+        if (fast_path && !retain_all && GetNativeMetalSettings().discard_before_full_clear.Get()) {
+          const bool disc_d = textures[4] && submission.current_depth_target == textures[4] && ((c.r[1] & 0x10) != 0);
+          const bool disc_s = textures[4] && submission.current_depth_target == textures[4] && ((c.r[1] & 0x20) != 0);
+          const bool disc_c = textures[0] && submission.current_render_target == textures[0] && ((c.r[1] & 0x1) != 0);
+          if (disc_d || disc_s || disc_c) {
+            submission.EndRender(disc_d, disc_s, disc_c);
+          }
         }
         std::array<id<MTLBuffer>,4> captures{};
         std::array<size_t,4> rows{};
@@ -1758,6 +1851,34 @@ struct GuestExecutor::Impl {
           std::ofstream contract(dir/"contract.json");contract<<nlohmann::json({{"virtual_address",f.virtual_address},{"physical_address",f.physical_address},{"width",f.width},{"height",f.height},{"pitch",f.pitch},{"tiled",f.tiled},{"endian",f.endian},{"swizzle",f.swizzle},{"all_texels_written",true},{"source",front_tex?"gpu resolved texture":"guest physical memory"}}).dump(2);contract.close();
           if(!raw||!contract){error="front buffer evidence write failed";return false;}
         }
+        latest_temporal = TemporalInputs{};
+        latest_temporal_valid = false;
+        if (submission.temporal_enabled && submission.temporal_depth) {
+          latest_temporal.depth_texture = (__bridge void*)submission.temporal_depth;
+          latest_temporal.jitter_x = submission.temporal_jitter_x;
+          latest_temporal.jitter_y = submission.temporal_jitter_y;
+          latest_temporal.depth_reversed = submission.temporal_depth_reversed;
+          float cur_vp[16];
+          if (submission.BestTemporalVp(cur_vp)) {
+            float inv_cur[16];
+            if (has_prev_vp && Invert4x4(cur_vp, inv_cur)) {
+              Mul4x4ColMajor(prev_vp, inv_cur, latest_temporal.cur_to_prev_clip);
+              latest_temporal.has_motion_matrix = true;
+              latest_temporal.reset = false;
+            } else {
+              latest_temporal.reset = true;
+            }
+            std::memcpy(prev_vp, cur_vp, 64);
+            has_prev_vp = true;
+          } else {
+            has_prev_vp = false;
+            latest_temporal.reset = true;
+          }
+          latest_temporal_valid = true;
+          ++temporal_frame_idx;
+        } else {
+          has_prev_vp = false;
+        }
         bool displayed=false;
         if(!presenter(f,rgba,front_tex,dir,displayed,error))return false;
         ++present_commands;if(displayed)++presents;
@@ -1768,6 +1889,176 @@ struct GuestExecutor::Impl {
       case Command::Type::kFrameEnd:
         mid_frame_kicked = false;
         return true;
+      case Command::Type::kSubmitRetirement: {
+        const auto r = c.retirement;
+        if (r.sync_gpu) {
+          return submission.Drain(error);
+        }
+        retirements_seen.fetch_add(1, std::memory_order_relaxed);
+        if (failed || retirement_aborted.load(std::memory_order_acquire)) {
+          retirements_failed.fetch_add(1, std::memory_order_relaxed);
+          error = "Metal retirement aborted after prior GPU/executor failure";
+          return false;
+        }
+        const bool observe = GetNativeMetalSettings().observe_submissions.Get();
+        const uint32_t delay_us = GetNativeMetalSettings().retirement_delay_us.Get();
+        auto swap_for_endian = [](uint32_t value, uint32_t endian_bits) -> uint32_t {
+          switch (endian_bits & 3u) {
+            case 2u: return __builtin_bswap32(value);  // k8in32
+            case 1u: return ((value & 0x00FF00FFu) << 8) | ((value & 0xFF00FF00u) >> 8);  // k8in16
+            default: return value;
+          }
+        };
+        auto on_gpu_complete = [this, r, observe, delay_us, swap_for_endian](bool gpu_ok, uint32_t status) {
+          if (!gpu_ok || failed || retirement_aborted.load(std::memory_order_acquire)) {
+            retirement_aborted.store(true, std::memory_order_release);
+            retirements_failed.fetch_add(1, std::memory_order_relaxed);
+            REXLOG_ERROR("[METAL_RETIREMENT] GPU completion failed (status={}) submit_id={} seq={:08X}; NOT advancing sequence",
+                         status, r.submit_id, r.seq_val);
+            return;
+          }
+          if (r.native_publish) {
+            if (delay_us > 0 && r.has_retirement) {
+              std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            }
+            auto write_u32 = [this](uint32_t phys_addr, uint32_t word) -> bool {
+              if (direct_writer) return direct_writer(phys_addr, word);
+              if (guest_memory && phys_addr <= 0x20000000u - 4 && (phys_addr & 3u) == 0) {
+                std::atomic_ref(*reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(guest_memory) + phys_addr))
+                    .store(word, std::memory_order_release);
+                return true;
+              }
+              return false;
+            };
+            // 1. Render-extent writes (EVENT_WRITE_EXT: 6 u16s in k8in16 big-endian).
+            if (!r.extent_dests.empty() && guest_memory) {
+              static constexpr uint16_t kExtents[6] = {
+                  0, static_cast<uint16_t>(rex::xenos::kTexture2DCubeMaxWidthHeight >> 3),
+                  0, static_cast<uint16_t>(rex::xenos::kTexture2DCubeMaxWidthHeight >> 3),
+                  0, 1};
+              uint16_t be_extents[6];
+              for (int k = 0; k < 6; ++k) be_extents[k] = __builtin_bswap16(kExtents[k]);
+              for (uint32_t ext_raw : r.extent_dests) {
+                const uint32_t ext_addr = ext_raw & ~3u;
+                if (ext_addr <= 0x20000000u - sizeof(be_extents)) {
+                  std::memcpy(const_cast<uint8_t*>(guest_memory) + ext_addr, be_extents, sizeof(be_extents));
+                  standalone_extents_written.fetch_add(1, std::memory_order_relaxed);
+                }
+              }
+            }
+            if (gpu_interrupt_dispatcher) {
+              // Standalone mode: serialize counters, SCRATCH_REG, PM4_INTERRUPT, and retirement
+              // pair in strict FIFO order on the single guest-interrupt host thread so no trailing
+              // retirement or scratch write can overtake an interrupt callback.
+              std::vector<GuestExecutor::SyncAction> actions;
+              actions.reserve(r.counter_dests.size() + r.sync_actions.size() +
+                              (r.has_retirement ? 2u : 0u));
+              for (uint32_t ctr_raw : r.counter_dests) {
+                const uint32_t ctr_addr = ctr_raw & ~3u;
+                const uint32_t ctr_val =
+                    vblank_counter ? vblank_counter->load(std::memory_order_acquire) : 0u;
+                actions.push_back({GuestExecutor::SyncAction::Kind::kWrite32, ctr_addr,
+                                   swap_for_endian(ctr_val, ctr_raw & 3u), 0u, 0u});
+                standalone_counters_written.fetch_add(1, std::memory_order_relaxed);
+              }
+              for (const auto& act : r.sync_actions) {
+                using SrcKind = Command::RetirementSubmission::SyncAction::Kind;
+                using DstKind = GuestExecutor::SyncAction::Kind;
+                DstKind dst_kind = DstKind::kWrite32;
+                if (act.kind == SrcKind::kInterrupt) {
+                  dst_kind = DstKind::kInterrupt;
+                  standalone_irqs_raised.fetch_add(1, std::memory_order_relaxed);
+                } else if (act.kind == SrcKind::kWaitMem) {
+                  dst_kind = DstKind::kWaitMem;
+                }
+                actions.push_back({dst_kind, act.a, act.b, act.c, act.d});
+              }
+              if (r.has_retirement) {
+                // Note: in standalone mode the PM4 scanner already placed every EVENT_WRITE_SHD
+                // (including the retirement pair) in r.sync_actions in exact packet order.
+                retirements_published.fetch_add(1, std::memory_order_relaxed);
+                last_published_submit_id.store(r.submit_id, std::memory_order_release);
+                last_published_seq.store(r.seq_val, std::memory_order_release);
+              }
+              if (!actions.empty()) {
+                if (auto disp = gpu_interrupt_dispatcher) {
+                  disp(std::move(actions));
+                }
+              }
+            } else if (r.has_retirement) {
+              // Hybrid mode (Step 2): write retirement pair directly from Metal completion.
+              const uint32_t prog_addr = r.progress_dest_raw & ~3u;
+              const uint32_t seq_addr = r.seq_dest_raw & ~3u;
+              const uint32_t prog_word = swap_for_endian(r.progress_val, r.progress_dest_raw & 3u);
+              const uint32_t seq_word = swap_for_endian(r.seq_val, r.seq_dest_raw & 3u);
+              if (!write_u32(prog_addr, prog_word) || !write_u32(seq_addr, seq_word)) {
+                retirement_aborted.store(true, std::memory_order_release);
+                retirements_failed.fetch_add(1, std::memory_order_relaxed);
+                REXLOG_ERROR("[METAL_RETIREMENT] Guest writeback failed submit_id={} prog_addr={:08X} seq_addr={:08X}",
+                             r.submit_id, prog_addr, seq_addr);
+                return;
+              }
+              retirements_published.fetch_add(1, std::memory_order_relaxed);
+              last_published_submit_id.store(r.submit_id, std::memory_order_release);
+              last_published_seq.store(r.seq_val, std::memory_order_release);
+            }
+          }
+          if (observe && (r.submit_id <= 25 || (r.submit_id % 500 == 0))) {
+            uint32_t guest_wb_seq = 0;
+            const uint32_t seq_addr = r.seq_dest_raw & ~3u;
+            if (guest_memory && seq_addr <= 0x20000000u - 4) {
+              guest_wb_seq = __builtin_bswap32(
+                  std::atomic_ref(*reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(guest_memory) + seq_addr))
+                      .load(std::memory_order_acquire));
+            }
+            REXLOG_INFO("[METAL_RETIREMENT] completed submit_id={} seq={:08X} prog={:08X} native_publish={} guest_wb_seq={:08X}",
+                        r.submit_id, r.seq_val, r.progress_val, r.native_publish, guest_wb_seq);
+          }
+        };
+        if (gpu_interrupt_dispatcher && delay_us == 0) {
+          // Standalone mode: all preceding draws/clears/resolves in the FIFO CommandQueue
+          // have already been encoded (and dynamic guest buffers copied into Metal staging).
+          // Publishing sync + retirement here avoids splitting the active MTLCommandBuffer
+          // (preserving 1.00 CB/frame and full CPU/GPU overlap, matching Xenos-backed
+          // production while backpressure is enforced by SubmissionBatch + AcquirePacing).
+          if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
+          on_gpu_complete(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
+          return true;
+        }
+        if (submission.command) {
+          if (present_commands >= 16) {
+            // Coalesce all draws + retirements into the frame's single MTLCommandBuffer.
+            // kPresent commits it at frame end, and WakeExecutor() -> FlushPendingRetirementsIfIdle()
+            // commits immediately if the guest enters a mid-frame fence wait (sub_82481B50).
+            submission.AttachCompletion(std::move(on_gpu_complete), r.seq_val);
+          } else if (!submission.Flush(error, /*async=*/true, std::move(on_gpu_complete), r.seq_val)) {
+            return false;
+          }
+        } else if (submission.async_in_flight.load(std::memory_order_acquire) == 0 &&
+                   pending_marker_cbs.load(std::memory_order_acquire) == 0) {
+          // No Metal work is in flight on `queue`; complete immediately without allocating a marker CB.
+          if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
+          on_gpu_complete(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
+        } else {
+          // No open command buffer, but earlier async Metal buffers are still in flight on `queue`.
+          // A lightweight marker command buffer on the same FIFO MTLCommandQueue guarantees strict ordering.
+          id<MTLCommandBuffer> marker = [queue commandBuffer];
+          if (!marker) {
+            error = "Failed to allocate Metal retirement marker command buffer";
+            return false;
+          }
+          pending_marker_cbs.fetch_add(1, std::memory_order_relaxed);
+          auto cb_fn = std::move(on_gpu_complete);
+          [marker addCompletedHandler:^(id<MTLCommandBuffer> completed_cb) {
+            const bool ok = (completed_cb.status == MTLCommandBufferStatusCompleted);
+            cb_fn(ok, static_cast<uint32_t>(completed_cb.status));
+            pending_marker_cbs.fetch_sub(1, std::memory_order_release);
+          }];
+          [marker commit];
+          if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
+        }
+        return true;
+      }
       case Command::Type::kQuery: {
         const uint32_t flags = c.r[1];
         if (!(flags & 3)) {
@@ -1902,6 +2193,8 @@ void GuestExecutor::NotifyCpuWrite(uint32_t address,uint32_t size){
 }
 void GuestExecutor::SetGuestWriter(GuestWriter writer) { impl_->writer=std::move(writer); }
 void GuestExecutor::SetGuestDirectWriter(DirectWriter writer) { impl_->direct_writer=std::move(writer); }
+void GuestExecutor::SetGpuInterruptDispatcher(GpuInterruptDispatcher dispatcher) { impl_->gpu_interrupt_dispatcher=std::move(dispatcher); }
+void GuestExecutor::SetVblankCounterSource(const std::atomic<uint32_t>* counter) { impl_->vblank_counter=counter; }
 void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;}
 void GuestExecutor::SetPresenter(AddressTranslator translator,Presenter presenter){impl_->translator=std::move(translator);impl_->presenter=std::move(presenter);}
 void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;impl_->RefreshFrameSettings();}
@@ -1928,6 +2221,19 @@ uint64_t GuestExecutor::GetQueryResult(uint32_t address) const {
   auto it = impl_->query_results.find(address);
   return it != impl_->query_results.end() ? it->second : 0;
 }
+void GuestExecutor::FlushPendingRetirementsIfIdle() {
+  if (!impl_ || impl_->failed) return;
+  if (impl_->submission.command && impl_->submission.HasPendingCompletions()) {
+    @autoreleasepool {
+      std::string err;
+      if (!impl_->submission.Flush(err, /*async=*/true)) {
+        impl_->failed = true;
+        impl_->last_error = err;
+      }
+    }
+  }
+}
+
 bool GuestExecutor::Execute(const Command& c,std::string& error) {
   struct ScopeGuard {
     timing::ExecutorGapTracker& tracker;
@@ -2061,6 +2367,11 @@ bool GuestExecutor::Synchronize(std::string& error){
 }
 void* GuestExecutor::GetExistingTexture(const native_x_renderer::GuestSurface& s) const {
   return (__bridge void*)impl_->Existing(s);
+}
+bool GuestExecutor::GetTemporalInputs(TemporalInputs& out) const {
+  if (!impl_ || !impl_->latest_temporal_valid) return false;
+  out = impl_->latest_temporal;
+  return true;
 }
 GuestFrameStats GuestExecutor::GetFrameStats() const {
   if(!impl_) return {};

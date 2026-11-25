@@ -18,7 +18,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 15> kDefinitions{{
+constexpr std::array<Definition, 18> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -29,7 +29,10 @@ constexpr std::array<Definition, 15> kDefinitions{{
     {Field::GameDataRoot, "game_data_root", "Game files", ApplyPolicy::RestartApplication},
     {Field::GraphicsBackend, "graphics_backend", "Graphics backend", ApplyPolicy::RestartGame},
     {Field::MetalMsaa, "metal_msaa", "Native Metal MSAA", ApplyPolicy::RestartGame},
+    {Field::MetalShadowScale, "metal_shadow_scale", "Shadow Scale", ApplyPolicy::RestartGame},
     {Field::MetalFx, "metal_fx", "Apple MetalFX Spatial", ApplyPolicy::RestartGame},
+    {Field::MetalFxTemporal, "metal_fx_temporal", "MetalFX Temporal", ApplyPolicy::RestartGame},
+    {Field::MetalStandalone, "metal_standalone", "Direct Metal (No Xenos)", ApplyPolicy::RestartApplication},
     {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
     {Field::HdTextures, "hd_textures", "HD Texture Pack", ApplyPolicy::RestartGame},
     {Field::HdTextureDump, "hd_texture_dump", "Dump new textures", ApplyPolicy::RestartGame},
@@ -48,7 +51,10 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::GameDataRoot: return a.game_data_root == b.game_data_root;
     case Field::GraphicsBackend: return a.graphics_backend == b.graphics_backend;
     case Field::MetalMsaa: return a.metal_msaa == b.metal_msaa;
+    case Field::MetalShadowScale: return a.metal_shadow_scale == b.metal_shadow_scale;
     case Field::MetalFx: return a.metal_fx == b.metal_fx;
+    case Field::MetalFxTemporal: return a.metal_fx_temporal == b.metal_fx_temporal;
+    case Field::MetalStandalone: return a.metal_standalone == b.metal_standalone;
     case Field::AudioMute: return a.audio_mute == b.audio_mute;
     case Field::HdTextures: return a.hd_textures == b.hd_textures;
     case Field::HdTextureDump: return a.hd_texture_dump == b.hd_texture_dump;
@@ -173,7 +179,10 @@ std::string Serialize(const Values& v) {
                    {"metal_hud", v.metal_hud},
                    {"graphics_backend", BackendName(v.graphics_backend)},
                    {"metal_msaa", int(v.metal_msaa)},
+                   {"metal_shadow_scale", int(v.metal_shadow_scale)},
                    {"metal_fx", v.metal_fx},
+                   {"metal_fx_temporal", v.metal_fx_temporal},
+                   {"metal_standalone", v.metal_standalone},
                    {"audio_mute", v.audio_mute},
                    {"hd_textures", v.hd_textures},
                    {"hd_texture_dump", v.hd_texture_dump},
@@ -251,7 +260,16 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else if (msaa_val == 1) candidate.metal_msaa = MetalMsaa::Msaa1x;
   else if (msaa_val == 2) candidate.metal_msaa = MetalMsaa::Msaa2x;
   else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1 or 2"});
+  int shadow_val = int(candidate.metal_shadow_scale);
+  get(video, "metal_shadow_scale", shadow_val, Field::MetalShadowScale);
+  if (shadow_val == 0) candidate.metal_shadow_scale = MetalShadowScale::Auto;
+  else if (shadow_val == 1) candidate.metal_shadow_scale = MetalShadowScale::Scale1x;
+  else if (shadow_val == 2) candidate.metal_shadow_scale = MetalShadowScale::Scale2x;
+  else if (shadow_val == 3) candidate.metal_shadow_scale = MetalShadowScale::Scale3x;
+  else result.errors.push_back({Field::MetalShadowScale, "metal_shadow_scale must be 0 (auto), 1, 2 or 3"});
   get(video, "metal_fx", candidate.metal_fx, Field::MetalFx);
+  get(video, "metal_fx_temporal", candidate.metal_fx_temporal, Field::MetalFxTemporal);
+  get(video, "metal_standalone", candidate.metal_standalone, Field::MetalStandalone);
   get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
   get(video, "hd_textures", candidate.hd_textures, Field::HdTextures);
   get(video, "hd_texture_dump", candidate.hd_texture_dump, Field::HdTextureDump);
@@ -267,7 +285,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
       "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
-      "metal_msaa", "metal_fx", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
+      "metal_msaa", "metal_shadow_scale", "metal_fx", "metal_fx_temporal", "metal_standalone", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -278,7 +296,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 15>& Definitions() { return kDefinitions; }
+const std::array<Definition, 18>& Definitions() { return kDefinitions; }
 
 std::filesystem::path DefaultHdTexturePackDir() {
   const char* home = std::getenv("HOME");
@@ -308,6 +326,9 @@ Result Validate(const Values& v) {
     invalid(Field::GraphicsBackend, "unsupported graphics backend");
   if (v.metal_msaa != MetalMsaa::Auto && v.metal_msaa != MetalMsaa::Msaa1x && v.metal_msaa != MetalMsaa::Msaa2x)
     invalid(Field::MetalMsaa, "unsupported Native Metal MSAA mode");
+  if (v.metal_shadow_scale != MetalShadowScale::Auto && v.metal_shadow_scale != MetalShadowScale::Scale1x &&
+      v.metal_shadow_scale != MetalShadowScale::Scale2x && v.metal_shadow_scale != MetalShadowScale::Scale3x)
+    invalid(Field::MetalShadowScale, "unsupported Shadow Scale mode");
   if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
       v.game_data_root.string().find('\0') != std::string::npos)
     invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
@@ -407,6 +428,7 @@ LaunchPlan Store::BuildLaunchPlan() const {
   add(Field::Antialiasing, "nxr.antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
   add(Field::FrameRateMode, "ui.video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
   add(Field::Vsync, "nxr.present_mode", v.vsync ? "vsync" : "mailbox");
+  add(Field::Vsync, "gpu.vsync", v.vsync ? "true" : "false");
   if (v.graphics_backend == GraphicsBackend::Metal) {
     add(Field::GraphicsBackend, "nxr.enabled", "true");
     add(Field::GraphicsBackend, "cosmic.backend", "metal");
@@ -415,8 +437,11 @@ LaunchPlan Store::BuildLaunchPlan() const {
     const bool enable_mfx =
         v.metal_fx && v.render_resolution != RenderResolution::Native720;
     add(Field::MetalFx, "native_metal.metalfx", enable_mfx ? "true" : "false");
+    add(Field::MetalFxTemporal, "native_metal.metalfx_temporal", "false");
+    add(Field::MetalStandalone, "native_metal.standalone", v.metal_standalone ? "true" : "false");
     add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));
+    add(Field::MetalShadowScale, "native_metal.shadow_scale", std::to_string(int(v.metal_shadow_scale)));
     if (v.hd_textures) {
       const std::filesystem::path dir = v.hd_texture_pack_dir.empty()
                                             ? DefaultHdTexturePackDir()
@@ -430,12 +455,7 @@ LaunchPlan Store::BuildLaunchPlan() const {
     } else {
       add(Field::HdTextures, "native_metal.texture_pack_dir", "");
     }
-    if (v.hd_texture_dump) {
-      const auto dump_dir = DefaultHdTextureDumpDir();
-      add(Field::HdTextureDump, "native_metal.texture_dump_dir", dump_dir.string());
-    } else {
-      add(Field::HdTextureDump, "native_metal.texture_dump_dir", "");
-    }
+    add(Field::HdTextureDump, "native_metal.texture_dump_dir", "");
   } else {
     add(Field::GraphicsBackend, "nxr.enabled", "true");
     add(Field::GraphicsBackend, "cosmic.backend", "vulkan");

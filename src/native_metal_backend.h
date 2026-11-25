@@ -11,6 +11,16 @@
 
 namespace cosmic::metal {
 
+struct TemporalInputs {
+  void* depth_texture = nullptr;
+  float jitter_x = 0.0f;
+  float jitter_y = 0.0f;
+  float cur_to_prev_clip[16] = {};
+  bool has_motion_matrix = false;
+  bool depth_reversed = false;
+  bool reset = false;
+};
+
 struct Completion {
   uint64_t frame;
   uint32_t width, height;
@@ -82,7 +92,8 @@ class Backend {
                            const std::filesystem::path& capture, std::string& error,
                            const FrontBuffer* raw_front=nullptr,
                            void* front_texture=nullptr,
-                           uint64_t guest_frame_id=UINT64_MAX);
+                           uint64_t guest_frame_id=UINT64_MAX,
+                           const TemporalInputs* temporal=nullptr);
   bool WaitForPresentation(uint64_t before_callbacks, std::chrono::milliseconds timeout);
   std::vector<Completion> Poll();
   Stats statistics() const;
