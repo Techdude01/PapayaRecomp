@@ -17,7 +17,7 @@ USER_ROOT = Path.home() / ".local" / "share" / "cosmic_destruct"
 LIVE_SAVE = USER_ROOT / PROFILE_ID
 HISTORY_ROOT = USER_ROOT / "save-history"
 MANIFEST_PATH = HISTORY_ROOT / "manifest.json"
-DEFAULT_BIN = Path("./out/build/mac-arm64-release/cosmic_destruct")
+DEFAULT_BIN = Path(__file__).resolve().parent.parent / "out/build/mac-arm64-release/cosmic_destruct"
 
 
 def dir_digest(path: Path) -> str:
