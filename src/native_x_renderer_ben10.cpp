@@ -552,12 +552,15 @@ REX_HOOK_RAW(sub_82481550) {
           const uint32_t base_reg = pkt & 0x7FFFu;
           const bool one_reg = (pkt & 0x8000u) != 0;
           if (pos + 1u + count > count_dw) break;
-          for (uint32_t j = 0; j < count; ++j) {
-            const uint32_t reg = one_reg ? base_reg : (base_reg + j);
-            if (reg == 0x575u) {
-              g_standalone_scratch_umsk = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
-            } else if (reg == 0x576u) {
-              g_standalone_scratch_addr = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
+          const uint32_t max_reg = one_reg ? base_reg : (base_reg + count - 1u);
+          if (base_reg <= 0x576u && max_reg >= 0x575u) {
+            for (uint32_t j = 0; j < count; ++j) {
+              const uint32_t reg = one_reg ? base_reg : (base_reg + j);
+              if (reg == 0x575u) {
+                g_standalone_scratch_umsk = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
+              } else if (reg == 0x576u) {
+                g_standalone_scratch_addr = ReadGuestU32(base, dwords_va + (pos + 1u + j) * 4u);
+              }
             }
           }
           pos += 1u + count;
@@ -685,21 +688,24 @@ REX_HOOK_RAW(sub_82482010) {
               const uint32_t base_reg = pkt & 0x7FFFu;
               const bool one_reg = (pkt & 0x8000u) != 0;
               if (pos + 1u + count > cur_dwords) break;
-              for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t reg = one_reg ? base_reg : (base_reg + j);
-                if (reg == 0x575u) {  // SCRATCH_UMSK
-                  g_standalone_scratch_umsk = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
-                } else if (reg == 0x576u) {  // SCRATCH_ADDR
-                  g_standalone_scratch_addr = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
-                } else if (reg >= 0x578u && reg <= 0x57Fu) {  // SCRATCH_REG0..7
-                  const uint32_t sidx = reg - 0x578u;
-                  uint32_t saddr =
-                      g_standalone_scratch_addr ? g_standalone_scratch_addr : fallback_scratch_phys;
-                  if (saddr && ((g_standalone_scratch_umsk & (1u << sidx)) != 0)) {
-                    const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
-                    sync_actions.push_back({SyncAction::Kind::kWrite32,
-                                            (saddr & 0x1FFFFFFFu) + sidx * 4u,
-                                            __builtin_bswap32(val), 0u, 0u});
+              const uint32_t max_reg = one_reg ? base_reg : (base_reg + count - 1u);
+              if (base_reg <= 0x57Fu && max_reg >= 0x575u) {
+                for (uint32_t j = 0; j < count; ++j) {
+                  const uint32_t reg = one_reg ? base_reg : (base_reg + j);
+                  if (reg == 0x575u) {  // SCRATCH_UMSK
+                    g_standalone_scratch_umsk = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                  } else if (reg == 0x576u) {  // SCRATCH_ADDR
+                    g_standalone_scratch_addr = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                  } else if (reg >= 0x578u && reg <= 0x57Fu) {  // SCRATCH_REG0..7
+                    const uint32_t sidx = reg - 0x578u;
+                    uint32_t saddr =
+                        g_standalone_scratch_addr ? g_standalone_scratch_addr : fallback_scratch_phys;
+                    if (saddr && ((g_standalone_scratch_umsk & (1u << sidx)) != 0)) {
+                      const uint32_t val = ReadGuestU32(base, cur_va + (pos + 1u + j) * 4u);
+                      sync_actions.push_back({SyncAction::Kind::kWrite32,
+                                              (saddr & 0x1FFFFFFFu) + sidx * 4u,
+                                              __builtin_bswap32(val), 0u, 0u});
+                    }
                   }
                 }
               }
