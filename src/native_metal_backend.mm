@@ -365,9 +365,13 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.allowsNextDrawableTimeout = NO;  // Disable 1-second timeout (blocks if drawable pool is full; uncapped_present guards against blocking).
     layer.presentsWithTransaction = NO;
     auto present_mode = REX_SETTINGS().Find("nxr.present_mode");
-    layer.displaySyncEnabled =
-        (present_mode.has_value() && present_mode.value() &&
-         present_mode.value()->GetText() == "vsync") ? YES : NO;
+    // Keep displaySyncEnabled = YES for both "vsync" and "mailbox" (tear-free scanout;
+    // uncapped_present skips nextDrawable when all kSlotCount drawables are in flight).
+    // Only disable displaySyncEnabled when explicitly requested via "immediate".
+    const bool immediate_present =
+        present_mode.has_value() && present_mode.value() &&
+        present_mode.value()->GetText() == "immediate";
+    layer.displaySyncEnabled = immediate_present ? NO : YES;
     auto gpu_vsync = REX_SETTINGS().Find("gpu.vsync");
     impl_->uncapped_present =
         (gpu_vsync.has_value() && gpu_vsync.value() &&
