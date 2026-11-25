@@ -12,7 +12,7 @@ struct TranslatedPair {
  rex::gpu::Shader::ConstantRegisterMap vertex_constants{}, pixel_constants{};
  std::vector<rex::gpu::DXBCShader::TextureBinding> vertex_textures, pixel_textures;
  std::vector<rex::gpu::DXBCShader::SamplerBinding> vertex_samplers, pixel_samplers;
- uint32_t interpolators=0; bool pixel_present=false; bool pixel_writes_depth=false; uint64_t vertex_modification=0,pixel_modification=0;
+ uint32_t interpolators=0; bool pixel_present=false; bool pixel_writes_depth=false; bool pixel_early_z_safe=false; uint64_t vertex_modification=0,pixel_modification=0;
 };
 // Returns a borrowed pointer to an immutable TranslatedPair whose address and contents
 // remain stable across cache growth for the lifetime of the application. Returns nullptr on error.

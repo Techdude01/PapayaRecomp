@@ -499,12 +499,12 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     // submits are not paced; they must never block AppKit.
     const bool paced_present = front_texture != nullptr;
     if (paced_present && capture.empty() && impl_->uncapped_present) {
-      // Uncapped mode (gpu.vsync=false): when WindowServer already holds kSlotCount-1
+      // Uncapped mode (gpu.vsync=false): when WindowServer already holds all kSlotCount
       // drawables awaiting scanout, skip nextDrawable instead of blocking the executor
       // thread on the display's refresh cadence.
       std::lock_guard<std::mutex> lock(impl_->book->mutex);
       const auto now = std::chrono::steady_clock::now();
-      if (impl_->book->drawables_in_flight >= (kSlotCount - 1) &&
+      if (impl_->book->drawables_in_flight >= kSlotCount &&
           (now - impl_->book->last_drawable_submit) < std::chrono::milliseconds(20)) {
         ++impl_->book->stats.coalesced_presents;
         return SubmitResult::busy;

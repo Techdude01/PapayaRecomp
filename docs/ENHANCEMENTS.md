@@ -12,6 +12,7 @@ All settings below are enabled by default and can be overridden via CLI flags or
 | :--- | :--- | :--- |
 | `--native_metal.anisotropy` | `16` | Forces anisotropic filtering (`0` = guest default, `1..16`) on linear mipmapped 3D textures while leaving UI, point-sampled, depth, and single-mip render targets untouched. |
 | `--native_metal.native_small_targets` | `false` | When `false`, scales `320×180` offscreen bloom/glow targets with `nxr.resolution_scale` instead of pinning them to `1×`. |
+| `--native_metal.half_res_lights` | `true` | Renders the deferred point-light volume accumulation pass (`enc[07]`, 46 spheres) at native `1280×720` (`1×`) when upscaling (`>= 2×`), then hardware-bilinearly upsamples lighting onto full-resolution geometry (`+35–38%` FPS in heavy scenes). Set `false` for full-resolution accuracy/correctness mode. |
 | `--native_metal.shadow_scale` | `0` | Scales the `1024×1024` depth shadow map (`0` = auto up to `2×` / `2048×2048` at 1440p/4K; `1`, `15` [1.5×], `2`, `3` for explicit overrides). |
 | `--native_metal.cas_sharpness` | `50` | Single-pass 5-tap AMD FidelityFX Contrast Adaptive Sharpening in `PresentQuad` (`0` = off, `1..100`). |
 | `--nxr.resolution_scale` | `0` (`auto`) | `"auto"` resolves from the display/window's physical pixel height (`720p` / `1080p` / `1440p` / `4K`) instead of falling back to `720p`. |

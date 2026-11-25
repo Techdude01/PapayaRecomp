@@ -233,7 +233,7 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
  auto& out = *pair;
 
  auto* vt=vs.GetOrCreateTranslation(vm.value);if(!translator.TranslateAnalyzedShader(*vt)||!vt->IsValid()){e="vertex Xenos->DXBC compiler error";return nullptr;}
- out.pixel_present=bool(ps);out.pixel_writes_depth=ps&&ps->IsDepthWritten();out.interpolators=interpolators;
+ out.pixel_present=bool(ps);out.pixel_writes_depth=ps&&ps->IsDepthWritten();out.pixel_early_z_safe=ps&&ps->IsImplicitEarlyZWriteAllowed();out.interpolators=interpolators;
  out.vertex_modification=vm.value;out.vertex_constants=vs.GetConstantRegisterMap();out.vertex_textures=vs.GetTextureBindingsAfterTranslation();out.vertex_samplers=vs.GetSamplerBindingsAfterTranslation();
  if((evidence&&!Save(dir/"vertex.dxbc",vt->GetTranslatedBinary().data(),vt->GetTranslatedBinary().size()))||!Convert(false,vt->GetTranslatedBinary(),dir,out.vertex_metallib,e,evidence))return nullptr;
 

@@ -253,13 +253,17 @@ struct SubmissionBatch {
   }
 
   static constexpr size_t kFrames=4;
-  static constexpr size_t kIndexRingBytes = 4u << 20;
+  static constexpr size_t kIndexRingBytes = 16u << 20;
   static constexpr size_t kConstantRingBytes = 32u << 20;
   size_t constant_ring_bytes = kConstantRingBytes;
   std::array<id<MTLCommandBuffer>,kFrames> pending{};
   std::array<id<MTLBuffer>,kFrames> vertices{};
   size_t vertex_offset=0;
-  std::unordered_map<uint64_t, size_t> vertex_upload_offsets;
+  struct VertexUploadEntry {
+    size_t offset = 0;
+    uint64_t hash = 0;
+  };
+  std::unordered_map<uint64_t, VertexUploadEntry> vertex_upload_offsets;
   std::array<id<MTLBuffer>,kFrames> indices{};
   size_t index_offset=0;
   std::array<id<MTLBuffer>,kFrames> constants{};

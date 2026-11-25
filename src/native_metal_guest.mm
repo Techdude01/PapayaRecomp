@@ -143,6 +143,92 @@ struct GuestExecutor::Impl {
     return host; // Invalid/overflowing rectangles stay empty and fail Bounds.
   }
   MetalDeferredClearTracker deferred_clears;
+  id<MTLTexture> half_res_light_color = nil;
+  id<MTLTexture> half_res_light_depth = nil;
+  id<MTLRenderPipelineState> half_res_depth_copy_pso = nil;
+  id<MTLDepthStencilState> half_res_depth_copy_dss = nil;
+  id<MTLTexture> half_res_light_source_color = nil;
+  bool PrepareHalfResLightPass(id<MTLTexture> src_color, id<MTLTexture> src_depth,
+                               uint32_t guest_w, uint32_t guest_h, std::string& error) {
+    if (!half_res_light_color || half_res_light_color.width != guest_w || half_res_light_color.height != guest_h) {
+      auto cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:guest_w height:guest_h mipmapped:NO];
+      cd.storageMode = MTLStorageModePrivate;
+      cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      half_res_light_color = [device newTextureWithDescriptor:cd];
+      auto dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_depth.pixelFormat
+                                                                   width:guest_w height:guest_h mipmapped:NO];
+      dd.storageMode = MTLStorageModePrivate;
+      dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+      half_res_light_depth = [device newTextureWithDescriptor:dd];
+      if (!half_res_light_color || !half_res_light_depth) {
+        error = "half-res light target allocation failed";
+        return false;
+      }
+    }
+    if (!half_res_depth_copy_pso) {
+      static NSString* const kSrc =
+          @"#include <metal_stdlib>\n"
+           "using namespace metal;\n"
+           "struct VOut { float4 pos [[position]]; float2 uv; };\n"
+           "vertex VOut vs_copy(uint vid [[vertex_id]]) {\n"
+           "  VOut o;\n"
+           "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+           "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+           "  o.uv = float2(p.x, 1.0 - p.y);\n"
+           "  return o;\n"
+           "}\n"
+           "struct FOut { float depth [[depth(any)]]; };\n"
+           "fragment FOut fs_copy(VOut in [[stage_in]], depth2d<float> src [[texture(0)]]) {\n"
+           "  constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+           "  FOut o; o.depth = src.sample(s, in.uv); return o;\n"
+           "}\n";
+      NSError* err = nil;
+      id<MTLLibrary> lib = [device newLibraryWithSource:kSrc options:nil error:&err];
+      if (!lib) { error = "half-res depth copy shader compile failed"; return false; }
+      auto pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [lib newFunctionWithName:@"vs_copy"];
+      pd.fragmentFunction = [lib newFunctionWithName:@"fs_copy"];
+      pd.depthAttachmentPixelFormat = src_depth.pixelFormat;
+      pd.stencilAttachmentPixelFormat = src_depth.pixelFormat;
+      half_res_depth_copy_pso = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+      if (!half_res_depth_copy_pso) { error = "half-res depth copy PSO failed"; return false; }
+      auto dsd = [MTLDepthStencilDescriptor new];
+      dsd.depthCompareFunction = MTLCompareFunctionAlways;
+      dsd.depthWriteEnabled = YES;
+      half_res_depth_copy_dss = [device newDepthStencilStateWithDescriptor:dsd];
+    }
+    auto cmd = BatchCommand(queue);
+    if (!cmd) { error = "half-res depth copy command buffer failed"; return false; }
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = half_res_light_depth;
+    pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.stencilAttachment.texture = half_res_light_depth;
+    pass.stencilAttachment.loadAction = MTLLoadActionClear;
+    pass.stencilAttachment.clearStencil = 0;
+    pass.stencilAttachment.storeAction = MTLStoreActionStore;
+    auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) { error = "half-res depth copy encoder failed"; return false; }
+    [enc setRenderPipelineState:half_res_depth_copy_pso];
+    [enc setDepthStencilState:half_res_depth_copy_dss];
+    [enc setFragmentTexture:src_depth atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    // Transfer any pending deferred color clear from src_color to half_res_light_color.
+    ConsumedLoadClear cc{}, dsc{};
+    std::array<float, 4> clear_rgba{0.0f, 0.0f, 0.0f, 0.0f};
+    if (deferred_clears.ConsumeForDrawPass(src_color, nil, cc, dsc) && cc.use_clear_color) {
+      clear_rgba = cc.color_rgba;
+    }
+    bool coalesced = false;
+    if (!deferred_clears.RecordDeferredClearColor(half_res_light_color, clear_rgba, 0, 0, coalesced)) {
+      if (!FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)half_res_light_color,
+                    {0, 0, guest_w, guest_h}, clear_rgba, false, 0, false, 0, error)) return false;
+    }
+    half_res_light_source_color = src_color;
+    return true;
+  }
   uint64_t census_started_frame = UINT64_MAX;
   uint64_t census_exported_frame = UINT64_MAX;
   void ExportCensus() {
@@ -884,9 +970,28 @@ struct GuestExecutor::Impl {
     auto dir=fast_path&&!retain_all&&!capture?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
     if(!fast_path||retain_all||capture)std::filesystem::create_directories(dir);
     const bool need_measure = undefined || !fast_path || retain_all || query_active;
+    id<MTLTexture> exec_target = target;
+    id<MTLTexture> exec_depth = depth_tex;
+    uint32_t exec_scale = draw_scale;
+    const uint64_t ps_hash = c.programs[1]->hash;
+    const bool is_deferred_point_light =
+        fast_path && !retain_all && draw_scale > 1 && depth_tex &&
+        GetNativeMetalSettings().half_res_lights.Get() &&
+        (ps_hash == 0xcb6752c391db721fULL || ps_hash == 0x3cc2a52f0a5cb063ULL) &&
+        s0.width >= 640 && s0.height >= 360 && target.sampleCount == 1;
+    if (is_deferred_point_light) {
+      if (half_res_light_source_color != target) {
+        if (!PrepareHalfResLightPass(target, depth_tex, s0.width, s0.height, error)) return false;
+      }
+      exec_target = half_res_light_color;
+      exec_depth = half_res_light_depth;
+      exec_scale = 1;
+    } else if (half_res_light_source_color != nil) {
+      half_res_light_source_color = nil;
+    }
     setup.Stop();
-    if(!ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)target,guest_memory,registers,
-        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)depth_tex,probe,draw_scale))return false;
+    if(!ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)exec_target,guest_memory,registers,
+        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)exec_depth,probe,exec_scale))return false;
     timing::Scope attachment_tracking(timing::DrawAttachmentTracking);
     if(probe){
       std::vector<uint32_t> pixels;
@@ -971,9 +1076,18 @@ struct GuestExecutor::Impl {
     timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
     const uint32_t flags=c.r[1],endian=c.dest_info&7;
     GuestSurface full=TiledSurface(c.surfaces[0]);
-    const uint32_t color_scale = SurfaceScale(full);
+    const uint32_t orig_color_scale = SurfaceScale(full);
+    uint32_t color_scale = orig_color_scale;
     const uint32_t depth_scale = SurfaceScale(TiledSurface(c.surfaces[4]));
-    auto source=Existing(c.surfaces[0]);
+    auto orig_source = Existing(c.surfaces[0]);
+    auto source = orig_source;
+    const bool from_half_res_light =
+        half_res_light_source_color && orig_source == half_res_light_source_color && half_res_light_color;
+    if (from_half_res_light) {
+      source = half_res_light_color;
+      color_scale = 1;
+      half_res_light_source_color = nil;
+    }
     id<MTLTexture> depth=(flags&0x200)?Existing(c.surfaces[4]):nil;
     uint32_t pitch=c.dest_pitch&0x3fff, dh=(c.dest_pitch>>16)&0x3fff;
     uint32_t host_w=0,host_h=0;
@@ -1000,6 +1114,9 @@ struct GuestExecutor::Impl {
       error="color resolve rectangle outside source/destination";return false;
     }
     Rect rect{uint32_t(x),uint32_t(y),uint32_t(w),uint32_t(h)};
+    if (from_half_res_light && submission.current_depth_target == half_res_light_depth) {
+      submission.EndRender(true, true);
+    }
     if (depth && fast_path && !retain_all && GetNativeMetalSettings().discard_before_full_clear.Get() &&
         submission.current_depth_target == depth && x == 0 && y == 0 &&
         depth_rs.HostCoord(uint32_t(w)) == depth.width && depth_rs.HostCoord(uint32_t(h)) == depth.height) {
@@ -1039,8 +1156,25 @@ struct GuestExecutor::Impl {
     if(fast_path&&!retain_all){
       ResolvedTexture* target=nullptr;
       for(auto& r:resolved)if(r.address==base&&r.format==6)target=&r;
-      if(target&&(target->width!=pitch||target->height!=dh||target->endian!=endian||target->render_scale!=color_scale)){error="resolved texture size/endian/scale changed";return false;}
-      if(!target){
+      if(target&&(target->width!=pitch||target->height!=dh||target->endian!=endian)){error="resolved texture size/endian changed";return false;}
+      if(target && target->render_scale!=color_scale){
+        const uint32_t backing_height = InitialResolveBackingHeight(pitch, dh, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:color_rs.HostCoord(backing_height) mipmapped:NO];
+        td.storageMode=MTLStorageModePrivate;
+        td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
+        if (!GetNativeMetalSettings().compressed_resolves.Get() || source.sampleCount > 1 || sample > 0) {
+          td.usage |= MTLTextureUsageShaderWrite;
+        }
+        auto texture=[device newTextureWithDescriptor:td];if(!texture){error="GPU resolved texture reallocation failed";return false;}
+        resolved_owners.push_back(texture);
+        target->texture = (__bridge void*)texture;
+        target->render_scale = color_scale;
+        target->backing_height = backing_height == dh ? 0 : backing_height;
+        target->covered_min_x = uint32_t(dx); target->covered_min_y = uint32_t(dy);
+        target->covered_max_x = uint32_t(dx + w); target->covered_max_y = uint32_t(dy + h);
+        target->last_resolve_sequence = sequence;
+        target->dirty_by_cpu = false;
+      } else if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dh, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
         auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:color_rs.HostCoord(backing_height) mipmapped:NO];
         td.storageMode=MTLStorageModePrivate;
@@ -1180,20 +1314,20 @@ struct GuestExecutor::Impl {
         if(!depth){error="depth clear flag set without depth attachment";return false;}
         qz = float(std::min(16777215u,uint32_t(std::clamp(float(c.f1),0.0f,1.0f)*16777215.0f+0.5f)))/16777215.0f;
       }
-      Rect host_r = HostRect(rect, color_scale);
+      Rect host_r = HostRect(rect, orig_color_scale);
       const Rect depth_rect = HostRect(rect, depth_scale);
-      const bool is_full_color = !do_color_clear || (!source || (host_r.x == 0 && host_r.y == 0 && host_r.width == source.width && host_r.height == source.height));
+      const bool is_full_color = !do_color_clear || (!orig_source || (host_r.x == 0 && host_r.y == 0 && host_r.width == orig_source.width && host_r.height == orig_source.height));
       const bool is_full_depth = !do_depth_clear || (!depth || (depth_rect.x == 0 && depth_rect.y == 0 && depth_rect.width == depth.width && depth_rect.height == depth.height));
       bool deferred = false;
       if (defer_full_clears && fast_path && !retain_all && is_full_color && is_full_depth) {
         bool ok = true;
-        if (do_color_clear && source) {
+        if (do_color_clear && orig_source) {
           bool coalesced = false;
-          const uint32_t s_scale = color_scale;
+          const uint32_t s_scale = orig_color_scale;
           const uint32_t pitch_tiles = ((uint32_t(c.surfaces[0].pitch()) << (c.surfaces[0].msaa() >= 2)) + 79) / 80;
-          const uint32_t height_tiles = ((RenderScale{s_scale}.GuestCoord(uint32_t(source.height)) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
+          const uint32_t height_tiles = ((RenderScale{s_scale}.GuestCoord(uint32_t(orig_source.height)) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
           const uint32_t tile_count = pitch_tiles * height_tiles;
-          if (!deferred_clears.RecordDeferredClearColor(source, c.color, c.surfaces[0].edram_base(), tile_count, coalesced)) {
+          if (!deferred_clears.RecordDeferredClearColor(orig_source, c.color, c.surfaces[0].edram_base(), tile_count, coalesced)) {
             ok = false;
           } else if (census && census->IsEnabled()) {
             census->NoteDeferredClearRecorded(timing_frame);
@@ -1215,20 +1349,20 @@ struct GuestExecutor::Impl {
         }
         if (ok) deferred = true;
       }
-      if (!deferred && do_depth_clear && depth_scale != color_scale) {
+      if (!deferred && do_depth_clear && depth_scale != orig_color_scale) {
         if (!FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)depth,
                       depth_rect, {}, true, qz, true, c.clear_stencil, error)) return false;
-        if (do_color_clear && !FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)source,
+        if (do_color_clear && !FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)orig_source,
                                         host_r, c.color, false, 0, false, 0, error)) return false;
       } else if (!deferred) {
         if(!FillRectAttachments((__bridge void*)device,(__bridge void*)queue,
-                                do_color_clear ? (__bridge void*)source : nullptr,
+                                do_color_clear ? (__bridge void*)orig_source : nullptr,
                                 do_depth_clear ? (__bridge void*)depth : nullptr,
                                 host_r,c.color,do_color_clear,
                                 do_depth_clear,qz,do_depth_clear,c.clear_stencil,error))return false;
       }
     }
-    if((flags&0x100)&&!RecordColorClear(c.surfaces[0],source,rect,c.color,error))return false;
+    if((flags&0x100)&&!RecordColorClear(c.surfaces[0],orig_source,rect,c.color,error))return false;
     if((flags&0x200) && (!fast_path || retain_all || track_msaa_clear_aliases)){
       timing::Scope edram_scope(timing::EdramUpdates);
       cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[4])),
@@ -1806,6 +1940,7 @@ struct GuestExecutor::Impl {
         return ok;
       }
       case Command::Type::kPresent: {
+        half_res_light_source_color = nil;
         if (!deferred_clears.MaterializeAll(ClearMaterializeReason::kPresentation, error)) return false;
         if(!c.has_texture||!guest_memory||!translator||!presenter){error="Present lacks fetch/memory/translator/drawable owner";return false;}
         FrontBuffer f;

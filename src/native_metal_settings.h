@@ -51,6 +51,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "Discard render target contents before full clears");
   REX_SETTING(bool, native_small_targets, false,
               "Keep small offscreen render targets at native 1x resolution");
+  REX_SETTING(bool, half_res_lights, true,
+              "Render deferred point-light accumulation pass at native 1x resolution when upscaling");
   REX_SETTING(rex::u32, shadow_scale, 0,
               "Shadow map (1024x1024 depth) scale override (0=auto up to 2x, 1=1x, 2=2x, 3=3x)");
   REX_SETTING(bool, compressed_resolves, true,

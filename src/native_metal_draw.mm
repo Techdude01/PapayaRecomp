@@ -285,20 +285,57 @@ void ClearGuestMemoryOwnership() {
 }
 
 static std::atomic<uint64_t> s_tex_cache_epoch{1};
+// 64 KiB page bitmap covering the 512 MiB guest physical address space (8192 pages = 1 KiB).
+// Lets InvalidateTextureCacheRange reject non-overlapping EDRAM resolves in O(1) without
+// locking s_tex_cache_mutex, scanning s_tex_cache, or bumping s_tex_cache_epoch.
+static std::array<std::atomic<uint64_t>, 128> s_tex_page_bitmap{};
+
+static void MarkTexCachePages(uint32_t addr, uint32_t extent) {
+  if (extent == 0 || addr >= (512u << 20)) return;
+  uint64_t end = std::min<uint64_t>(uint64_t(addr) + extent, 512ull << 20);
+  uint32_t first_page = addr >> 16;
+  uint32_t last_page = uint32_t((end - 1) >> 16);
+  for (uint32_t p = first_page; p <= last_page; ++p) {
+    s_tex_page_bitmap[p >> 6].fetch_or(1ull << (p & 63), std::memory_order_release);
+  }
+}
+
+static bool AnyTexCachePageSet(uint32_t addr, uint32_t size) {
+  if (size == 0 || addr >= (512u << 20)) return false;
+  uint64_t end = std::min<uint64_t>(uint64_t(addr) + size, 512ull << 20);
+  uint32_t first_page = addr >> 16;
+  uint32_t last_page = uint32_t((end - 1) >> 16);
+  uint32_t w0 = first_page >> 6;
+  uint32_t w1 = last_page >> 6;
+  for (uint32_t w = w0; w <= w1; ++w) {
+    uint64_t mask = ~0ull;
+    if (w == w0) mask &= (~0ull << (first_page & 63));
+    if (w == w1 && (last_page & 63) < 63) mask &= ((1ull << ((last_page & 63) + 1)) - 1ull);
+    if (s_tex_page_bitmap[w].load(std::memory_order_acquire) & mask) return true;
+  }
+  return false;
+}
 
 void InvalidateTextureCacheRange(uint32_t address, uint32_t size) {
   if (size == 0) return;
-  s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
-  uint64_t write_start = address;
-  uint64_t write_end = uint64_t(address) + size;
-  for (auto& [key, entry] : s_tex_cache) {
-    bool overlaps_base = (write_start < uint64_t(entry.base_address) + entry.base_extent && write_end > entry.base_address);
-    bool overlaps_mip = (entry.mip_address != 0 && write_start < uint64_t(entry.mip_address) + entry.mip_extent && write_end > entry.mip_address);
-    if (overlaps_base || overlaps_mip) {
-      entry.last_verified_batch = UINT64_MAX;
-      entry.watch_covers_writes = false;
+  if (!AnyTexCachePageSet(address, size)) return;
+  bool any_overlapped = false;
+  {
+    std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
+    uint64_t write_start = address;
+    uint64_t write_end = uint64_t(address) + size;
+    for (auto& [key, entry] : s_tex_cache) {
+      bool overlaps_base = (write_start < uint64_t(entry.base_address) + entry.base_extent && write_end > entry.base_address);
+      bool overlaps_mip = (entry.mip_address != 0 && write_start < uint64_t(entry.mip_address) + entry.mip_extent && write_end > entry.mip_address);
+      if (overlaps_base || overlaps_mip) {
+        entry.last_verified_batch = UINT64_MAX;
+        entry.watch_covers_writes = false;
+        any_overlapped = true;
+      }
     }
+  }
+  if (any_overlapped) {
+    s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -307,6 +344,7 @@ void ClearTextureCache() {
   std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
   s_tex_cache.clear();
   s_texture_views.fill({});
+  for (auto& w : s_tex_page_bitmap) w.store(0, std::memory_order_relaxed);
 }
 
 namespace {
@@ -1052,16 +1090,20 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  }
   if (it != s_tex_cache.end()) {
     RemoveTextureViews(it->second.texture);
-  } else if (s_tex_cache.size() >= 2048) {
+    s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  } else if (s_tex_cache.size() >= 4096) {
     const auto oldest = std::min_element(s_tex_cache.begin(), s_tex_cache.end(),
         [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
     RemoveTextureViews(oldest->second.texture);
     s_tex_cache.erase(oldest);
+    s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   }
   s_tex_cache.insert_or_assign(tkey, CachedGuestTex{
       out, levels, mem_hash, current_batch, session, ++s_texture_access,
       uint32_t(base_origin), base_extent, uint32_t(mip_origin), mip_extent,
       watch_covers_writes, hd_content_hash, hd_replaced});
+  MarkTexCachePages(uint32_t(base_origin), base_extent);
+  if (mip_extent) MarkTexCachePages(uint32_t(mip_origin), mip_extent);
  timing::RecordTextureResourceEvent(conversion);
  return true;
 }
@@ -1739,8 +1781,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      uint64_t session = 0;
      void* dev = nullptr;
      std::array<uint32_t, 6> raw{};
-     void* base = nullptr;
-     void* view = nullptr;
+     id<MTLTexture> base = nil;
+     id<MTLTexture> view = nil;
    };
    static std::array<DxtFastSlot, 512> s_dxt_fast{};
    const bool can_dxt_fast = !debug_evidence && !planar && active_submission &&
@@ -1757,12 +1799,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      dxt_slot_idx = size_t((fh ^ (fh >> 16)) & 511u);
      cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
      const auto& ds = s_dxt_fast[dxt_slot_idx];
-     if (ds.base && ds.epoch == cur_epoch && ds.session == active_submission->texture_cache_session &&
+     if (ds.base && ds.view && ds.epoch == cur_epoch && ds.session == active_submission->texture_cache_session &&
          ds.dev == (__bridge void*)d && ds.raw == raw_fetch) {
        timing::CountTextureVerificationHit();
        timing::CountTextureHit();
-       out_base = (__bridge id<MTLTexture>)ds.base;
-       out_view = (__bridge id<MTLTexture>)ds.view;
+       out_base = ds.base;
+       out_view = ds.view;
        return true;
      }
    }
@@ -1865,7 +1907,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    if (can_dxt_fast) {
      s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
                                  (__bridge void*)d, raw_fetch,
-                                 (__bridge void*)base, (__bridge void*)cached.view};
+                                 base, cached.view};
    }
    return true;
  };
@@ -2166,14 +2208,15 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        return start < address + bytes && address < start + copy.size;
      });
      if (!has_inline_overlay) {
+       const uint64_t vhash = XXH3_64bits(source + address, bytes);
        const auto prior = uploads.find(key);
-       // Guest writes can occur between draws in one batch. Compare the bytes
-       // before pointing another draw at the earlier immutable ring slice.
-       if (prior != uploads.end() && std::memcmp(source + address, destination + prior->second, bytes) == 0) {
-         vertex_ring_offsets[slot] = prior->second;
+       // Guest writes can occur between draws in one batch. Compare a fast SIMD
+       // XXH3 hash of guest source memory instead of reading back the GPU ring.
+       if (prior != uploads.end() && prior->second.hash == vhash) {
+         vertex_ring_offsets[slot] = prior->second.offset;
          continue;
        }
-       uploads.insert_or_assign(key, active_submission->vertex_offset);
+       uploads.insert_or_assign(key, SubmissionBatch::VertexUploadEntry{active_submission->vertex_offset, vhash});
      }
      const size_t offset = active_submission->vertex_offset;
      vertex_ring_offsets[slot] = offset;
@@ -2405,19 +2448,25 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  static std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> s_pipeline_cache;
  static std::mutex s_pso_mutex;
 
+ const bool drop_fragment = (write_mask == MTLColorWriteMaskNone) && !coverage_only &&
+     shaders.pixel_present && shaders.pixel_early_z_safe &&
+     !shaders.pixel_writes_depth &&
+     !color_control.alpha_test_enable && !color_control.alpha_to_mask_enable;
+ const bool effective_pixel = shaders.pixel_present && !drop_fragment;
+
  PipelineKey pso_key{};
  pso_key.device = (__bridge void*)d;
  pso_key.vh = vh;
  pso_key.vmod = shaders.vertex_modification;
- pso_key.ph = shaders.pixel_present ? ph : 0;
- pso_key.pmod = shaders.pixel_present ? shaders.pixel_modification : 0;
+ pso_key.ph = effective_pixel ? ph : 0;
+ pso_key.pmod = effective_pixel ? shaders.pixel_modification : 0;
  pso_key.color_fmt = color_fmt;
  pso_key.write_mask = uint32_t(write_mask);
  pso_key.blend_val = blend_on ? blend.value : 0;
  pso_key.depth_fmt = depth_fmt;
  pso_key.sample_count = sample_count;
  pso_key.render_scale = render_scale;
- pso_key.flags = (shaders.pixel_present ? 1u : 0u) | (blend_on ? 2u : 0u) |
+ pso_key.flags = (effective_pixel ? 1u : 0u) | (blend_on ? 2u : 0u) |
                  (color_control.alpha_to_mask_enable ? 4u : 0u) | (coverage_only ? 8u : 0u);
  const size_t pso_hash = PipelineKeyHash{}(pso_key);
 
@@ -2438,7 +2487,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  if (!pipeline) {
    auto vf=Function(d,shaders.vertex_metallib,MTLFunctionTypeVertex,e);if(!vf)return false;
    id<MTLFunction> pf=nil;
-   if(shaders.pixel_present){
+   if(effective_pixel){
      pf=Function(d,shaders.pixel_metallib,MTLFunctionTypeFragment,e);if(!pf)return false;
    }
     if(coverage_only){

@@ -1053,6 +1053,16 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                     if (profile.get("metal_replay_tail_presents") and
                             (not profile.get("metal_combined_capture") or manifest.get("diagnostic_recording_complete")) and
                             metal_replay_tail_ready(records, manifest.get("replay_completed_at_present"), profile["metal_replay_tail_presents"])):
+                        if profile.get("metal_phase_captures"):
+                            ready = directory / "diagnostics/metal-present-ready.json"
+                            if ready.exists():
+                                present = read_json(ready)
+                                target = directory / "diagnostics/gameplay-final.png"
+                                for _ in range(5):
+                                    capture = subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(present["window_number"]), str(target)], capture_output=True, text=True, timeout=5)
+                                    if capture.returncode == 0 and target.exists():
+                                        break
+                                    time.sleep(0.1)
                         manifest["status"] = "captured"
                         manifest["replay_tail_complete"] = True
                         break
