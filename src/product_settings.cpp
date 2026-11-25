@@ -437,7 +437,8 @@ LaunchPlan Store::BuildLaunchPlan() const {
     const bool enable_mfx =
         v.metal_fx && v.render_resolution != RenderResolution::Native720;
     add(Field::MetalFx, "native_metal.metalfx", enable_mfx ? "true" : "false");
-    add(Field::MetalFxTemporal, "native_metal.metalfx_temporal", "false");
+    add(Field::MetalFxTemporal, "native_metal.metalfx_temporal",
+        (enable_mfx && v.metal_fx_temporal) ? "true" : "false");
     add(Field::MetalStandalone, "native_metal.standalone", v.metal_standalone ? "true" : "false");
     add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));
@@ -455,7 +456,12 @@ LaunchPlan Store::BuildLaunchPlan() const {
     } else {
       add(Field::HdTextures, "native_metal.texture_pack_dir", "");
     }
-    add(Field::HdTextureDump, "native_metal.texture_dump_dir", "");
+    if (v.hd_texture_dump) {
+      const auto dump_dir = DefaultHdTextureDumpDir();
+      add(Field::HdTextureDump, "native_metal.texture_dump_dir", dump_dir.string());
+    } else {
+      add(Field::HdTextureDump, "native_metal.texture_dump_dir", "");
+    }
   } else {
     add(Field::GraphicsBackend, "nxr.enabled", "true");
     add(Field::GraphicsBackend, "cosmic.backend", "vulkan");

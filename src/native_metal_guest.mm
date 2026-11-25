@@ -699,6 +699,7 @@ struct GuestExecutor::Impl {
       const uint64_t extent = std::max(uint64_t(r.width) * r.height * 4, uint64_t(r.watched_ram_bytes));
       if(uint64_t(address) < uint64_t(r.address) + extent && uint64_t(address) + size > r.address) {
         r.dirty_by_cpu = true;
+        r.coverage_rects.clear();
         r.watched_ram_bytes = 0;
       }
     }
@@ -1170,10 +1171,8 @@ struct GuestExecutor::Impl {
         target->texture = (__bridge void*)texture;
         target->render_scale = color_scale;
         target->backing_height = backing_height == dh ? 0 : backing_height;
-        target->covered_min_x = uint32_t(dx); target->covered_min_y = uint32_t(dy);
-        target->covered_max_x = uint32_t(dx + w); target->covered_max_y = uint32_t(dy + h);
+        target->ResetCoverage(uint32_t(dx), uint32_t(dy), uint32_t(dx + w), uint32_t(dy + h));
         target->last_resolve_sequence = sequence;
-        target->dirty_by_cpu = false;
       } else if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dh, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
         auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:host_w height:color_rs.HostCoord(backing_height) mipmapped:NO];
@@ -1209,9 +1208,10 @@ struct GuestExecutor::Impl {
           target_tex && (source.width == target_tex.width) && (source.height == target_tex.height);
       encode_timing.Stop();
       const bool is_full_width_tile = (dx == 0) && (uint32_t(w) == pitch) && (uint32_t(dy + h) <= dh);
+      const bool can_defer_scatter = is_full_width_tile || target->HasCompleteCoverage(pitch, dh);
       const bool needs_immediate_ram = !fast_path || retain_all ||
           (GetNativeMetalSettings().defer_tiled_ram_scatter.Get()
-               ? !is_full_width_tile
+               ? !can_defer_scatter
                : (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh));
       if (can_hw_resolve) {
         if (!HardwareResolveColorPrivate((__bridge void*)device, (__bridge void*)queue,

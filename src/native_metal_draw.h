@@ -19,7 +19,7 @@ struct ResolvedTexture {
   uint32_t address=0,format=0,width=0,height=0;
   void* texture=nullptr;
   uint32_t endian=0;
-  uint32_t covered_min_x=0,covered_min_y=0,covered_max_x=0,covered_max_y=0;
+  mutable uint32_t covered_min_x=0,covered_min_y=0,covered_max_x=0,covered_max_y=0;
   uint64_t last_resolve_sequence=0;
   bool dirty_by_cpu=false;
   // Shared ownership keeps cropped views alive across copies and queued draws.
@@ -37,22 +37,108 @@ struct ResolvedTexture {
   uint32_t watched_ram_bytes=0;
   // Zero means the backing uses the entire guest destination height.
   uint32_t backing_height=0;
-    bool HasCompleteCoverage(uint32_t w,uint32_t h) const {
-    return !dirty_by_cpu && covered_min_x==0 && covered_min_y==0 &&
-           covered_max_x>=w && covered_max_y>=h;
+  struct CoverageRect { uint32_t min_x=0, min_y=0, max_x=0, max_y=0; };
+  mutable std::vector<CoverageRect> coverage_rects{};
+
+  void MarkSeededCoverage(uint32_t w, uint32_t h) const {
+    covered_min_x = 0;
+    covered_min_y = 0;
+    covered_max_x = std::max(covered_max_x, w);
+    covered_max_y = std::max(covered_max_y, h);
+    coverage_rects.clear();
+    logical_sequence = UINT64_MAX;
+  }
+
+  static bool RectsCoverRegion(const std::vector<CoverageRect>& rects,
+                               uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1) {
+    if (rx1 <= rx0 || ry1 <= ry0 || rects.empty()) return false;
+    std::vector<uint32_t> ys;
+    ys.reserve(rects.size() * 2 + 2);
+    ys.push_back(ry0);
+    ys.push_back(ry1);
+    for (const auto& r : rects) {
+      if (r.max_x <= rx0 || r.min_x >= rx1 || r.max_y <= ry0 || r.min_y >= ry1) continue;
+      ys.push_back(std::clamp(r.min_y, ry0, ry1));
+      ys.push_back(std::clamp(r.max_y, ry0, ry1));
+    }
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    if (ys.size() < 2) return false;
+    std::vector<std::pair<uint32_t, uint32_t>> xs;
+    xs.reserve(rects.size());
+    for (size_t i = 0; i + 1 < ys.size(); ++i) {
+      const uint32_t y0 = ys[i], y1 = ys[i + 1];
+      if (y1 <= y0) continue;
+      xs.clear();
+      for (const auto& r : rects) {
+        if (r.min_y <= y0 && r.max_y >= y1 && r.max_x > rx0 && r.min_x < rx1) {
+          xs.emplace_back(std::max(r.min_x, rx0), std::min(r.max_x, rx1));
+        }
+      }
+      if (xs.empty()) return false;
+      std::sort(xs.begin(), xs.end());
+      uint32_t cur = rx0;
+      for (const auto& [a, b] : xs) {
+        if (a > cur) return false;
+        if (b > cur) cur = b;
+        if (cur >= rx1) break;
+      }
+      if (cur < rx1) return false;
+    }
+    return true;
+  }
+
+  void ResetCoverage(uint32_t x, uint32_t y, uint32_t right, uint32_t bottom) {
+    covered_min_x = x;
+    covered_min_y = y;
+    covered_max_x = right;
+    covered_max_y = bottom;
+    coverage_rects.clear();
+    dirty_by_cpu = false;
+  }
+
+  bool HasCompleteCoverage(uint32_t w,uint32_t h) const {
+    if (dirty_by_cpu) return false;
+    if (covered_min_x==0 && covered_min_y==0 && covered_max_x>=w && covered_max_y>=h) return true;
+    return !coverage_rects.empty() && RectsCoverRegion(coverage_rects, 0, 0, w, h);
   }
   void IncludeCoverage(uint32_t x,uint32_t y,uint32_t right,uint32_t bottom) {
-    if(dirty_by_cpu){covered_min_x=x;covered_min_y=y;covered_max_x=right;covered_max_y=bottom;dirty_by_cpu=false;return;}
-    const auto left=std::min(x,covered_min_x),top=std::min(y,covered_min_y);
-    const auto r=std::max(right,covered_max_x),b=std::max(bottom,covered_max_y);
-    const auto ix=std::max(x,covered_min_x),iy=std::max(y,covered_min_y);
-    const auto ir=std::min(right,covered_max_x),ib=std::min(bottom,covered_max_y);
-    const uint64_t overlap=ir>ix&&ib>iy?uint64_t(ir-ix)*(ib-iy):0;
-    const uint64_t area=uint64_t(covered_max_x-covered_min_x)*(covered_max_y-covered_min_y)+uint64_t(right-x)*(bottom-y)-overlap;
-    // A bounding box with holes is not evidence of initialized texels. Keep a
-    // conservative rectangle unless the union itself is rectangular.
-    if(area==uint64_t(r-left)*(b-top)){
-      covered_min_x=left;covered_min_y=top;covered_max_x=r;covered_max_y=b;
+    if(dirty_by_cpu){ResetCoverage(x,y,right,bottom);return;}
+    if (right <= x || bottom <= y) return;
+    if (coverage_rects.empty()) {
+      const auto left=std::min(x,covered_min_x),top=std::min(y,covered_min_y);
+      const auto r=std::max(right,covered_max_x),b=std::max(bottom,covered_max_y);
+      const auto ix=std::max(x,covered_min_x),iy=std::max(y,covered_min_y);
+      const auto ir=std::min(right,covered_max_x),ib=std::min(bottom,covered_max_y);
+      const uint64_t overlap=ir>ix&&ib>iy?uint64_t(ir-ix)*(ib-iy):0;
+      const uint64_t area=uint64_t(covered_max_x-covered_min_x)*(covered_max_y-covered_min_y)+uint64_t(right-x)*(bottom-y)-overlap;
+      if(area==uint64_t(r-left)*(b-top)){
+        covered_min_x=left;covered_min_y=top;covered_max_x=r;covered_max_y=b;
+        return;
+      }
+      if (covered_max_x > covered_min_x && covered_max_y > covered_min_y) {
+        coverage_rects.push_back({covered_min_x, covered_min_y, covered_max_x, covered_max_y});
+      }
+    }
+    bool covered_already = false;
+    for (const auto& cr : coverage_rects) {
+      if (cr.min_x <= x && cr.min_y <= y && cr.max_x >= right && cr.max_y >= bottom) {
+        covered_already = true;
+        break;
+      }
+    }
+    if (!covered_already && coverage_rects.size() < 64) {
+      coverage_rects.push_back({x, y, right, bottom});
+    }
+    // Collapse back to a single rectangle if the union now forms its full bounding box.
+    uint32_t bx0 = UINT32_MAX, by0 = UINT32_MAX, bx1 = 0, by1 = 0;
+    for (const auto& cr : coverage_rects) {
+      bx0 = std::min(bx0, cr.min_x); by0 = std::min(by0, cr.min_y);
+      bx1 = std::max(bx1, cr.max_x); by1 = std::max(by1, cr.max_y);
+    }
+    if (bx0 < bx1 && by0 < by1 && RectsCoverRegion(coverage_rects, bx0, by0, bx1, by1)) {
+      covered_min_x = bx0; covered_min_y = by0; covered_max_x = bx1; covered_max_y = by1;
+      coverage_rects.clear();
     }
   }
 };

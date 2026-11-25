@@ -57,56 +57,66 @@ class CosmicSettings final : public rex::SettingOwner {
  public:
   CosmicSettings() : rex::SettingOwner("cosmic") {}
 
-  REX_SETTING(bool, launcher, true, "Open the pre-launch settings screen before starting the game");
-  REX_SETTING(std::string, initial_game_data_root, "",
-              "Developer launcher folder hint; does not lock the user's Game Files selector");
-  REX_SETTING(bool, test_draw_observer, false, "Test draw observer seam on startup");
-  REX_SETTING(bool, test_native_handoff_failure, false,
-              "Test native presenter handoff and Xenos restoration on startup");
-  REX_SETTING(bool, test_ben10_d3d_hooks, false,
-              "Enable Ben 10 D3D entry point hooks and telemetry validation");
+  // --- [Game Behavior] (modifies guest simulation / CPU logic) ---
+  REX_SETTING(bool, high_fps_fixes, true,
+              "[Game] Enable high-FPS (>60 Hz) Havok physics and camera timing fixes");
+  REX_SETTING(double, draw_distance_scale, 1.0,
+              "[Game] CPU frustum far-plane draw distance multiplier (1.0=stock Xbox 360, up to 10.0)");
 
+  // --- [App-Override: Visual] (changes app/renderer output on top of the game) ---
+  REX_SETTING(rex::u32, metal_metalfx_base_scale, 0,
+              "[App-Override] Internal render scale (1=720p, 15=1080p, 2=1440p) when MetalFX is enabled at 4K; "
+              "0 = auto (1080p at 4K, 720p otherwise)");
+
+  // --- [App / Host] (launcher, backend selection, lifecycle) ---
+  REX_SETTING(bool, launcher, true,
+              "[App] Open the pre-launch settings screen before starting the game");
+  REX_SETTING(std::string, initial_game_data_root, "",
+              "[App] Developer launcher folder hint; does not lock the user's Game Files selector");
   REX_SETTING(std::string, backend, "vulkan",
-              "Native renderer backend: vulkan, or explicitly opted-in experimental Metal",
+              "[App] Native renderer backend: vulkan, or explicitly opted-in experimental Metal",
               rex::Allowed("vulkan", "metal"));
-  REX_SETTING(bool, metal_lifecycle_probe, false,
-              "Synthetic native Metal lifecycle only; no guest execution");
-  REX_SETTING(std::string, metal_probe_dir, "", "Metal probe artifact directory");
-  REX_SETTING(rex::u32, metal_probe_frames, 24,
-              "Hidden probe frames; zero means unlimited visible operation");
-  REX_SETTING(bool, metal_probe_device_failure, false, "Inject Metal device initialization failure");
   REX_SETTING(bool, metal_guest, false,
-              "Experimental authentic guest Metal executor; fails on unsupported contracts");
-  REX_SETTING(std::string, metal_guest_dir, "", "Run-owned authentic Metal evidence");
-  REX_SETTING(bool, metal_guest_retain_all, false,
-              "Keep every bulky per-command Metal dump (multi-GB); default keeps first 4 per kind, "
-              "captured Presents and the failure");
+              "[App] Experimental authentic guest Metal executor; fails on unsupported contracts");
+
+  // --- [App / Perf Plumbing] (Metal submission/resolve optimizations; visually neutral) ---
+  REX_SETTING(std::string, metal_perf_profile, "full",
+              "[Perf] Native Metal optimization preset block: full (all accepted wins), safe (core fast "
+              "path only), or off (reference)");
   REX_SETTING(bool, metal_fast_path, true,
-              "Fast real-time playback: bypass CPU readbacks, per-draw target blits, and routine "
+              "[Perf] Fast real-time playback: bypass CPU readbacks, per-draw target blits, and routine "
               "file writes");
   REX_SETTING(bool, metal_defer_color_resolve, true,
-              "Defer fast-mode GPU color resolve completion wait until submission boundaries");
-  REX_SETTING(bool, metal_gpu_census, false,
-              "Enable fine-grained Metal GPU census and submission telemetry");
+              "[Perf] Defer fast-mode GPU color resolve completion wait until submission boundaries");
   REX_SETTING(bool, metal_defer_full_clears, true,
-              "Defer proven full-attachment clears into subsequent draw render passes");
+              "[Perf] Defer proven full-attachment clears into subsequent draw render passes");
   REX_SETTING(bool, metal_direct_single_color_resolve, true,
-              "Copy single-sample RGBA8 directly into retained resolve textures");
+              "[Perf] Copy single-sample RGBA8 directly into retained resolve textures");
   REX_SETTING(bool, metal_dedup_residency, true,
-              "Deduplicate useResource declarations within encoder lifetime");
-  REX_SETTING(std::string, metal_perf_profile, "full",
-              "Native Metal optimization preset block: full (all accepted wins), safe (core fast "
-              "path only), or off (reference)");
-  REX_SETTING(bool, metal_pipelined_signal_gate, true,
-              "Allow 1-frame producer/consumer pipelining at the GPU signal gate while keeping "
-              "queries synchronous");
-  REX_SETTING(rex::u32, metal_metalfx_base_scale, 0,
-              "Internal render scale (1=720p, 15=1080p, 2=1440p) when MetalFX is enabled at 4K; "
-              "0 = auto (1080p at 4K, 720p otherwise)");
-  REX_SETTING(bool, high_fps_fixes, true,
-              "Enable high-FPS (>60 Hz) Havok physics and camera timing fixes");
-  REX_SETTING(double, draw_distance_scale, 2.5,
-              "CPU frustum far-plane draw distance multiplier (1.0=stock Xbox 360, up to 10.0)");
+              "[Perf] Deduplicate useResource declarations within encoder lifetime");
+
+  // --- [Diagnostic / Probe / Test] (telemetry, evidence dumps, startup fault injection) ---
+  REX_SETTING(bool, metal_gpu_census, false,
+              "[Diag] Enable fine-grained Metal GPU census and submission telemetry");
+  REX_SETTING(std::string, metal_guest_dir, "",
+              "[Diag] Run-owned authentic Metal evidence directory");
+  REX_SETTING(bool, metal_guest_retain_all, false,
+              "[Diag] Keep every bulky per-command Metal dump (multi-GB); default keeps first 4 per kind, "
+              "captured Presents and the failure");
+  REX_SETTING(bool, metal_lifecycle_probe, false,
+              "[Diag] Synthetic native Metal lifecycle only; no guest execution");
+  REX_SETTING(std::string, metal_probe_dir, "",
+              "[Diag] Metal probe artifact directory");
+  REX_SETTING(rex::u32, metal_probe_frames, 24,
+              "[Diag] Hidden probe frames; zero means unlimited visible operation");
+  REX_SETTING(bool, metal_probe_device_failure, false,
+              "[Diag] Inject Metal device initialization failure");
+  REX_SETTING(bool, test_draw_observer, false,
+              "[Diag] Test draw observer seam on startup");
+  REX_SETTING(bool, test_native_handoff_failure, false,
+              "[Diag] Test native presenter handoff and Xenos restoration on startup");
+  REX_SETTING(bool, test_ben10_d3d_hooks, false,
+              "[Diag] Enable Ben 10 D3D entry point hooks and telemetry validation");
 };
 
 }  // namespace cosmic
@@ -144,10 +154,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
   std::filesystem::path GuestEvidenceDir() const {
     const auto dir_str = cosmic_settings_.metal_guest_dir.Get();
     if (!dir_str.empty()) return std::filesystem::path(dir_str);
-    auto p = std::filesystem::temp_directory_path() / "cosmicR-metal";
-    std::error_code ec;
-    std::filesystem::create_directories(p, ec);
-    return p;
+    static const std::filesystem::path kDefaultDir = [] {
+      auto p = std::filesystem::temp_directory_path() / "cosmicR-metal";
+      std::error_code ec;
+      std::filesystem::create_directories(p, ec);
+      return p;
+    }();
+    return kDefaultDir;
   }
 
  protected:
@@ -178,13 +191,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
         {"native_metal_direct_single_color_resolve", "cosmic.metal_direct_single_color_resolve"},
         {"native_metal_dedup_residency", "cosmic.metal_dedup_residency"},
         {"native_metal_perf_profile", "cosmic.metal_perf_profile"},
-        {"native_metal_pipelined_signal_gate", "cosmic.metal_pipelined_signal_gate"},
         {"native_metal_metalfx_base_scale", "cosmic.metal_metalfx_base_scale"},
         {"cosmic_high_fps_fixes", "cosmic.high_fps_fixes"},
         {"hidden_window", "ui.sdl.hidden_window"},
         {"input_record_path", "hid.input_record_path"},
         {"input_replay_path", "hid.input_replay_path"},
         {"input_replay_clock", "hid.input_replay_clock"},
+        // Legacy v0.10.0 no-op swallow aliases (still passed by tools/run-game, launch-app, package-app).
         {"gpu_plugin", ""},
         {"show_fps", ""},
         {"vulkan_driver", ""},
@@ -381,13 +394,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
                  "native_metal.compact_resolves",
                  "native_metal.discard_before_full_clear",
                  "native_metal.native_small_targets",
+                 "native_metal.half_res_lights",
                  "native_metal.private_guest_textures",
                  "native_metal.compressed_resolves",
                  "native_metal.defer_tiled_ram_scatter",
                  "native_metal.swizzle_rb_resolves",
                  "native_metal.blit_depth_resolves",
-                 "native_metal.trust_dxt_write_watch",
-                 "cosmic.metal_pipelined_signal_gate"}) {
+                 "native_metal.trust_dxt_write_watch"}) {
           (void)REX_SETTINGS().SetText(name, "false");
         }
         if (!safe_only) {
@@ -716,16 +729,18 @@ class CosmicDestructApp : public rex::app::TitleApp {
             double dispatch_ms = 0, poll_ms = 0, compose_ms = 0, submit_ms = 0, capture_wait_ms = 0;
             bool nonblack = false;
             uint32_t nonblack_count = 0;
-            const auto capture_root = GuestEvidenceDir();
             std::vector<uint8_t> oracle_rgba;
             const bool fast_present = cosmic_settings_.metal_fast_path.Get() &&
                                       !cosmic_settings_.metal_guest_retain_all.Get();
-            const bool decode_oracle =
-                metal_backend_.statistics().submitted <= 2 ||
-                (!fast_present &&
-                 (!std::filesystem::exists(capture_root / "metal-video-window-capture.json") ||
+            std::filesystem::path capture_root;
+            bool decode_oracle = metal_backend_.statistics().submitted <= 2;
+            if (!decode_oracle && !fast_present) {
+              capture_root = GuestEvidenceDir();
+              decode_oracle =
+                  !std::filesystem::exists(capture_root / "metal-video-window-capture.json") ||
                   (metal_backend_.statistics().presentation_callbacks > 500 &&
-                   !std::filesystem::exists(capture_root / "metal-title-window-capture.json"))));
+                   !std::filesystem::exists(capture_root / "metal-title-window-capture.json"));
+            }
             if (fast_present && !decode_oracle) {
               uint32_t w = metal_backend_.width();
               uint32_t h = metal_backend_.height();
@@ -779,6 +794,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
               error.clear();
               return true;
             }
+            if (capture_root.empty()) capture_root = GuestEvidenceDir();
             auto oracle_front = front;
             if (front_texture && decode_oracle && metal_guest_.GetRenderScale() > 1) {
               const cosmic::metal::RenderScale rs{metal_guest_.GetRenderScale()};

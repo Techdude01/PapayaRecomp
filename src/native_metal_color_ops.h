@@ -28,6 +28,10 @@ bool BlitResolveColorPrivate(void* device,void* queue,void* source,void* destina
 bool RenderResolveColorPrivate(void* device,void* queue,void* source,void* destination,
                               Rect host_rect,uint32_t host_dx,uint32_t host_dy,bool swap_rb,
                               std::string& error,bool defer=false);
+// Seeds a GPU-resident RGBA8 resolved texture from a decoded 1x guest texture (scaling to host extent).
+bool SeedResolvedColorFromGuest(void* device,void* queue,void* source,void* destination,
+                                uint32_t dst_w,uint32_t dst_h,bool swap_rb,
+                                std::string& error,bool defer=true);
 // Scatters 1x representative texels from an already-resolved RGBA8Unorm texture
 // into tiled guest RAM at guest resolution (1/4th threads at 2x render scale).
 bool ScatterResolvedColorToGuestGpu(void* device,void* queue,void* resolved_texture,

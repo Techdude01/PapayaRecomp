@@ -1819,6 +1819,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
    addr=fetch.base_address<<12;w=fetch.size_2d.width+1;h=fetch.size_2d.height+1;
    const ResolvedTexture* source=nullptr;
+   const ResolvedTexture* partial_source=nullptr;
    timing::ProducerRejection rejection=timing::ProducerRejection::NoProducer;
    uint64_t producer_sequence=0;
    const uint32_t expected_format=fetch.format==x::TextureFormat::k_8_8_8_8?6:uint32_t(fetch.format);
@@ -1830,7 +1831,11 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      if(r.dirty_by_cpu){rejection=timing::ProducerRejection::CpuDirty;continue;}
      if(r.width<w || r.height<h || (uint32_t(fetch.pitch)<<5)!=r.width || !fetch.tiled ||
         (fetch.mip_address && fetch.mip_max_level)){rejection=timing::ProducerRejection::Layout;continue;}
-     if(!r.HasCompleteCoverage(w,h)){rejection=timing::ProducerRejection::Coverage;continue;}
+     if(!r.HasCompleteCoverage(w,h)){
+       rejection=timing::ProducerRejection::Coverage;
+       partial_source=&r;
+       continue;
+     }
      source=&r;rejection=timing::ProducerRejection::None;break;
    }
    if (source || planar) samples_resolved_rt = true;
@@ -1873,6 +1878,21 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      if(!source){
        if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
        view_format=guest_texture.pixelFormat;
+       // One-time lazy seed: if a GPU-resident partial RGBA8 resolve was rejected only
+       // for incomplete coverage, seed its backing from the already-decoded guest texture
+       // so all subsequent draws/frames stay 100% GPU-resident without sync drains or CPU decodes.
+       if(!debug_evidence && partial_source && partial_source->texture &&
+          !partial_source->dirty_by_cpu && !partial_source->backing_height &&
+          guest_texture && guest_texture.pixelFormat==MTLPixelFormatRGBA8Unorm) {
+         id<MTLTexture> dst_tex = (__bridge id<MTLTexture>)partial_source->texture;
+         const uint32_t host_w = std::min<uint32_t>(RenderScale{partial_source->render_scale}.HostCoord(w), uint32_t(dst_tex.width));
+         const uint32_t host_h = std::min<uint32_t>(RenderScale{partial_source->render_scale}.HostCoord(h), uint32_t(dst_tex.height));
+         std::string seed_err;
+         if(SeedResolvedColorFromGuest(dp, qp, (__bridge void*)guest_texture, partial_source->texture,
+                                       host_w, host_h, partial_source->swap_rb, seed_err, true)) {
+           partial_source->MarkSeededCoverage(w, h);
+         }
+       }
      }
    } else if(fetch.format==x::TextureFormat::k_24_8||fetch.format==x::TextureFormat::k_24_8_FLOAT){
      if(source){
@@ -2492,13 +2512,16 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  pso_key.render_scale = render_scale;
  pso_key.flags = (effective_pixel ? 1u : 0u) | (blend_on ? 2u : 0u) |
                  (color_control.alpha_to_mask_enable ? 4u : 0u) | (coverage_only ? 8u : 0u);
- const size_t pso_hash = PipelineKeyHash{}(pso_key);
-
  struct LocalPsoSlot { size_t hash = 0; PipelineKey key{}; void* ptr = nullptr; };
  static thread_local std::array<LocalPsoSlot, 64> s_tls_pso{};
- auto& tls_slot = s_tls_pso[pso_hash & 63];
+ static thread_local size_t last_slot = 0;
+ const auto& previous = s_tls_pso[last_slot];
+ const bool previous_hit = previous.ptr && previous.key == pso_key;
+ const size_t pso_hash = previous_hit ? previous.hash : PipelineKeyHash{}(pso_key);
+ last_slot = pso_hash & 63;
+ auto& tls_slot = s_tls_pso[last_slot];
  id<MTLRenderPipelineState> pipeline = nil;
- if (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key) {
+ if (previous_hit || (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key)) {
    pipeline = (__bridge id<MTLRenderPipelineState>)tls_slot.ptr;
  } else {
    std::lock_guard<std::mutex> lock(s_pso_mutex);

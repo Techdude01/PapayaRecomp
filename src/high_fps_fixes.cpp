@@ -32,7 +32,7 @@ constexpr float kSixtieth = 1.0f / 60.0f;
 constexpr float kMinSafeDt = 1e-4f;
 
 std::atomic<bool> g_enabled{true};
-std::atomic<float> g_draw_distance_scale{2.5f};
+std::atomic<float> g_draw_distance_scale{1.0f};
 std::atomic<float> g_max_scaled_far{0.0f};
 std::atomic<uint64_t> g_frustum_scaled_calls{0};
 std::atomic<uint64_t> g_proj_zfar_raised_calls{0};

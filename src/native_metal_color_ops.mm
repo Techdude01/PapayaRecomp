@@ -460,6 +460,71 @@ fragment half4 resolve_fs(VertexOut in [[stage_in]],
  }
 }
 
+bool SeedResolvedColorFromGuest(void* dp,void* qp,void* sp,void* tp,
+                                uint32_t dst_w,uint32_t dst_h,bool swap_rb,
+                                std::string& e,bool defer){
+ @autoreleasepool {
+  auto d=(__bridge id<MTLDevice>)dp;
+  auto q=(__bridge id<MTLCommandQueue>)qp;
+  auto source=(__bridge id<MTLTexture>)sp;
+  auto target=(__bridge id<MTLTexture>)tp;
+  if(!d||!q||!source||!target||!dst_w||!dst_h||dst_w>target.width||dst_h>target.height||
+     source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
+    return false;
+  }
+  static id<MTLRenderPipelineState> s_seed_pso = nil;
+  if(!s_seed_pso){
+    NSString* text=@R"(#include <metal_stdlib>
+using namespace metal;
+struct SeedOut {
+  float4 position [[position]];
+  float2 uv;
+};
+vertex SeedOut seed_vs(uint vid [[vertex_id]]) {
+  float2 p = (vid == 0) ? float2(-1.0f, -1.0f) : (vid == 1 ? float2(3.0f, -1.0f) : float2(-1.0f, 3.0f));
+  SeedOut out;
+  out.position = float4(p, 0.0f, 1.0f);
+  out.uv = float2((p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f);
+  return out;
+}
+fragment half4 seed_fs(SeedOut in [[stage_in]],
+                       texture2d<half> src [[texture(0)]],
+                       constant uint& swap_rb [[buffer(0)]]) {
+  constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);
+  half4 c = src.sample(s, in.uv);
+  return swap_rb ? half4(c.b, c.g, c.r, c.a) : c;
+}
+)";
+    NSError* err=nil;
+    auto lib=[d newLibraryWithSource:text options:nil error:&err];
+    if(!lib){e=err?err.localizedDescription.UTF8String:"seed shader compile failed";return false;}
+    auto desc=[MTLRenderPipelineDescriptor new];
+    desc.vertexFunction=[lib newFunctionWithName:@"seed_vs"];
+    desc.fragmentFunction=[lib newFunctionWithName:@"seed_fs"];
+    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    s_seed_pso=[d newRenderPipelineStateWithDescriptor:desc error:&err];
+    if(!s_seed_pso){e=err?err.localizedDescription.UTF8String:"seed pso failed";return false;}
+  }
+  auto command=BatchCommand(q);
+  if(!command){e="seed command buffer unavailable";return false;}
+  auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture=target;
+  rp.colorAttachments[0].loadAction=(dst_w==target.width&&dst_h==target.height)?MTLLoadActionDontCare:MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+  auto enc=[command renderCommandEncoderWithDescriptor:rp];
+  if(!enc){e="seed render encoder unavailable";return false;}
+  [enc setViewport:MTLViewport{0.0,0.0,double(dst_w),double(dst_h),0.0,1.0}];
+  [enc setScissorRect:MTLScissorRect{0,0,dst_w,dst_h}];
+  [enc setRenderPipelineState:s_seed_pso];
+  [enc setFragmentTexture:source atIndex:0];
+  uint32_t swap_flag=swap_rb?1u:0u;
+  [enc setFragmentBytes:&swap_flag length:sizeof(swap_flag) atIndex:0];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [enc endEncoding];
+  return FinishBatchCommand(command,e,defer);
+ }
+}
+
 bool ScatterResolvedColorToGuestGpu(void* dp,void* qp,void* sp,void* bp,Rect r,uint32_t dx,uint32_t dy,
                                     bool swap,uint32_t base,uint32_t endian,
                                     const std::vector<uint32_t>& offsets,std::string& e,

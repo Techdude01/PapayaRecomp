@@ -19,68 +19,75 @@ class NativeMetalSettings final : public rex::SettingOwner {
  public:
   NativeMetalSettings() : rex::SettingOwner("native_metal") {}
 
-  REX_SETTING(rex::u32, pacing_depth, 2,
-              "Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
-  REX_SETTING(bool, metalfx, false,
-              "Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
-  REX_SETTING(bool, metalfx_temporal, false,
-              "Use Apple MetalFX Temporal Scaler (MTLFXTemporalScaler) with depth, Halton jitter, and camera motion vectors when MetalFX is enabled");
-  REX_SETTING(rex::u32, cas_sharpness, 50,
-              "Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
-  REX_SETTING(bool, capture_gameplay_frame, false,
-              "Capture a GPU frame trace on the first gameplay frame");
-  REX_SETTING(bool, private_guest_textures, true,
-              "Upload static guest textures into MTLStorageModePrivate memory");
-  REX_SETTING(bool, trust_dxt_write_watch, true,
-              "Trust physical memory write-watch invalidation for DXT textures");
-  REX_SETTING(rex::u32, scene_probe_frame, UINT32_MAX,
-              "Frame index to start scene probe capture");
-  REX_SETTING(bool, scene_probe_require_depth, true,
-              "Require a depth surface before starting scene probe");
-  REX_SETTING(rex::u32, msaa, 0,
-              "Native Metal MSAA override (0=guest, 1=1x, 2=2x)");
-  REX_SETTING(rex::u32, anisotropy, 16,
-              "Forced anisotropic filtering level for linear mipmapped textures (0=guest, 1..16)");
-  REX_SETTING(bool, mid_frame_kickoff, false,
-              "Kick off mid-frame command buffers");
-  REX_SETTING(bool, timing_trace, false,
-              "Enable detailed Native Metal timing trace");
-  REX_SETTING(bool, compact_resolves, true,
-              "Use compact resolve regions when possible");
-  REX_SETTING(bool, discard_before_full_clear, true,
-              "Discard render target contents before full clears");
-  REX_SETTING(bool, native_small_targets, false,
-              "Keep small offscreen render targets at native 1x resolution");
-  REX_SETTING(bool, half_res_lights, true,
-              "Render deferred point-light accumulation pass at native 1x resolution when upscaling");
-  REX_SETTING(rex::u32, shadow_scale, 0,
-              "Shadow map (1024x1024 depth) scale override (0=auto up to 2x, 1=1x, 2=2x, 3=3x)");
-  REX_SETTING(bool, compressed_resolves, true,
-              "Keep resolved textures in GPU-compressed storage");
-  REX_SETTING(bool, defer_tiled_ram_scatter, true,
-              "Defer tiled resolve RAM scatter until needed");
-  REX_SETTING(bool, swizzle_rb_resolves, true,
-              "Swizzle R/B channels on GPU during color resolves");
-  REX_SETTING(bool, blit_depth_resolves, true,
-              "Use Metal blit encoder for compatible depth resolves");
-  REX_SETTING(bool, small_constant_ring, false,
-              "Use smaller constant ring buffer size");
-  REX_SETTING(bool, capture_device, false,
-              "Capture at MTLDevice scope instead of MTLCommandQueue scope");
-  REX_SETTING(std::string, shader_cache_dir, "out/cache/metal_shaders",
-              "Persistent disk cache for converted Metal shader libraries");
-  REX_SETTING(std::string, texture_dump_dir, "",
-              "Directory to dump unique decoded 2D guest textures as <hash16>.png");
+  // --- [App-Override: Visual / Asset] (changes app/renderer output on top of the game) ---
   REX_SETTING(std::string, texture_pack_dir, "",
-              "Directory containing HD replacement <hash16>.dds (DX10 BC7) textures");
+              "[App-Override] Directory containing HD replacement <hash16>.dds (DX10 BC7) textures");
+  REX_SETTING(std::string, texture_dump_dir, "",
+              "[App-Override] Directory to dump unique decoded 2D guest textures as <hash16>.png");
+  REX_SETTING(bool, half_res_lights, true,
+              "[App-Override] Render deferred point-light accumulation pass at native 1x resolution when upscaling");
+  REX_SETTING(bool, native_small_targets, false,
+              "[App-Override] Keep small offscreen render targets (320x180) at native 1x resolution");
+  REX_SETTING(rex::u32, shadow_scale, 0,
+              "[App-Override] Shadow map (1024x1024 depth) scale override (0=auto up to 2x, 1=1x, 2=2x, 3=3x)");
+  REX_SETTING(rex::u32, msaa, 0,
+              "[App-Override] Native Metal MSAA override (0=guest, 1=1x, 2=2x)");
+  REX_SETTING(rex::u32, anisotropy, 16,
+              "[App-Override] Forced anisotropic filtering level for linear mipmapped textures (0=guest, 1..16)");
+  REX_SETTING(bool, metalfx, false,
+              "[App-Override] Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
+  REX_SETTING(bool, metalfx_temporal, false,
+              "[App-Override] Use Apple MetalFX Temporal Scaler (MTLFXTemporalScaler) with depth, Halton jitter, and camera motion vectors when MetalFX is enabled");
+  REX_SETTING(rex::u32, cas_sharpness, 50,
+              "[App-Override] Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
+
+  // --- [App / Host] (architecture & disk cache) ---
   REX_SETTING(bool, standalone, false,
-              "Run Native Metal standalone without Xenos graphics driver");
+              "[App] Run Native Metal standalone without Xenos graphics driver");
+  REX_SETTING(std::string, shader_cache_dir, "out/cache/metal_shaders",
+              "[App] Persistent disk cache for converted Metal shader libraries");
+
+  // --- [App / Perf Plumbing] (internal Metal submission/memory/resolve optimizations) ---
+  REX_SETTING(rex::u32, pacing_depth, 2,
+              "[Perf] Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
+  REX_SETTING(bool, private_guest_textures, true,
+              "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
+  REX_SETTING(bool, trust_dxt_write_watch, true,
+              "[Perf] Trust physical memory write-watch invalidation for DXT textures");
+  REX_SETTING(bool, compact_resolves, true,
+              "[Perf] Use compact resolve regions when possible");
+  REX_SETTING(bool, discard_before_full_clear, true,
+              "[Perf] Discard render target contents before full clears");
+  REX_SETTING(bool, compressed_resolves, true,
+              "[Perf] Keep resolved textures in GPU-compressed storage");
+  REX_SETTING(bool, defer_tiled_ram_scatter, true,
+              "[Perf] Defer tiled resolve RAM scatter until needed");
+  REX_SETTING(bool, swizzle_rb_resolves, true,
+              "[Perf] Swizzle R/B channels on GPU during color resolves");
+  REX_SETTING(bool, blit_depth_resolves, true,
+              "[Perf] Use Metal blit encoder for compatible depth resolves");
+  REX_SETTING(bool, mid_frame_kickoff, false,
+              "[Perf] Kick off mid-frame command buffers");
+  REX_SETTING(bool, small_constant_ring, false,
+              "[Perf] Use smaller constant ring buffer size");
   REX_SETTING(bool, native_retirement, false,
-              "Retire guest GPU fences natively on the Metal executor");
-  REX_SETTING(bool, observe_submissions, false,
-              "Log Native Metal submission cadence diagnostics");
+              "[Perf] Retire guest GPU fences natively on the Metal executor");
   REX_SETTING(rex::u32, retirement_delay_us, 0,
-              "Optional coalescing delay in microseconds before flushing pure retirement packets");
+              "[Perf] Optional coalescing delay in microseconds before flushing pure retirement packets");
+
+  // --- [Diagnostic / Capture / Probe] (traces, probes, telemetry) ---
+  REX_SETTING(bool, capture_gameplay_frame, false,
+              "[Diag] Capture a GPU frame trace on the first gameplay frame");
+  REX_SETTING(bool, capture_device, false,
+              "[Diag] Capture at MTLDevice scope instead of MTLCommandQueue scope");
+  REX_SETTING(rex::u32, scene_probe_frame, UINT32_MAX,
+              "[Diag] Frame index to start scene probe capture");
+  REX_SETTING(bool, scene_probe_require_depth, true,
+              "[Diag] Require a depth surface before starting scene probe");
+  REX_SETTING(bool, timing_trace, false,
+              "[Diag] Enable detailed Native Metal timing trace");
+  REX_SETTING(bool, observe_submissions, false,
+              "[Diag] Log Native Metal submission cadence diagnostics");
 };
 
 inline std::atomic<uint32_t>& CommittedRetirementSeqAtomic() {
