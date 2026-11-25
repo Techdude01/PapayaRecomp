@@ -547,28 +547,31 @@ class CosmicDestructApp : public rex::app::TitleApp {
             [this, phys_base](std::vector<cosmic::metal::GuestExecutor::SyncAction> actions) {
               if (actions.empty()) return;
               using Kind = cosmic::metal::GuestExecutor::SyncAction::Kind;
-              bool writes_only = true;
-              for (const auto& a : actions) {
-                if (a.kind != Kind::kWrite32) {
-                  writes_only = false;
-                  break;
-                }
+              size_t first_non_write = 0;
+              while (first_non_write < actions.size() &&
+                     actions[first_non_write].kind == Kind::kWrite32) {
+                ++first_non_write;
               }
               {
                 std::lock_guard<std::mutex> lock(metal_irq_mutex_);
-                if (writes_only && metal_pending_sync_actions_.empty() &&
+                if (first_non_write > 0 && metal_pending_sync_actions_.empty() &&
                     !metal_sync_worker_busy_.load(std::memory_order_acquire)) {
                   if (phys_base) {
-                    for (const auto& act : actions) {
+                    for (size_t i = 0; i < first_non_write; ++i) {
+                      const auto& act = actions[i];
                       if ((act.a & 3u) == 0 && act.a <= 0x20000000u - 4) {
                         std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + act.a))
                             .store(act.b, std::memory_order_release);
                       }
                     }
                   }
-                  return;
+                  if (first_non_write == actions.size()) return;
+                  for (size_t i = first_non_write; i < actions.size(); ++i) {
+                    metal_pending_sync_actions_.push_back(actions[i]);
+                  }
+                } else {
+                  for (const auto& a : actions) metal_pending_sync_actions_.push_back(a);
                 }
-                for (const auto& a : actions) metal_pending_sync_actions_.push_back(a);
               }
               metal_irq_cv_.notify_one();
             });
