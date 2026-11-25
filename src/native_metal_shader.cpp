@@ -72,7 +72,7 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
    std::array<uint32_t, 10> regs_sig{};
    const TranslatedPair* ptr = nullptr;
  };
- static thread_local std::array<PreFastSlot, 64> s_pre_tls{};
+ static thread_local std::array<PreFastSlot, 256> s_pre_tls{};
  const std::array<uint32_t, 10> cur_sig = {
    regs[x::Register::SQ_PROGRAM_CNTL],
    regs[x::Register::PA_CL_CLIP_CNTL],
@@ -80,14 +80,14 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
    regs[x::Register::RB_COLORCONTROL],
    regs[x::Register::SQ_CONTEXT_MISC],
    regs[x::Register::SQ_INTERPOLATOR_CNTL],
-   regs[x::Register::VGT_DRAW_INITIATOR],
+   uint32_t(regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type == x::PrimitiveType::kPointList),
    regs[x::Register::RB_MODECONTROL],
    regs[x::Register::RB_COLOR_MASK],
    regs[x::Register::RB_BLENDCONTROL0],
  };
  const uint64_t pre_hash = vh ^ (pbe.empty() ? 0ull : (ph * 0x9e3779b97f4a7c15ull)) ^
      (uint64_t(cur_sig[0]) << 3) ^ (uint64_t(cur_sig[7]) << 11) ^ (uint64_t(render_scale) << 17);
- auto& pre_slot = s_pre_tls[pre_hash & 63];
+ auto& pre_slot = s_pre_tls[pre_hash & 255];
  if (!evidence && !vbe.empty() && pre_slot.ptr &&
      pre_slot.vh == vh && pre_slot.ph == (pbe.empty() ? 0ull : ph) &&
      pre_slot.pbe_empty == pbe.empty() && pre_slot.scale == render_scale &&
@@ -204,9 +204,9 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
    uint32_t scale = 0;
    const TranslatedPair* ptr = nullptr;
  };
- static thread_local std::array<LocalShaderSlot, 4> s_tls_shader{};
+ static thread_local std::array<LocalShaderSlot, 64> s_tls_shader{};
  const uint64_t sh_hash = vh ^ (ps ? ph : 0) ^ vm.value ^ (ps ? pm.value : 0) ^ (uint64_t(render_scale) << 32);
- auto& sslot = s_tls_shader[sh_hash & 3];
+ auto& sslot = s_tls_shader[sh_hash & 63];
  if (sslot.ptr && sslot.hash == sh_hash && sslot.vh == vh && sslot.ph == (ps ? ph : 0) &&
      sslot.vm == vm.value && sslot.pm == (ps ? pm.value : 0) && sslot.scale == render_scale) {
    if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, sslot.ptr};

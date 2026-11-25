@@ -1143,8 +1143,8 @@ id<MTLDepthStencilState> GetDepthStencilState(id<MTLDevice> d,const x::RegisterF
   Key key{(__bridge void*)d,c.value,masks.value,masks_bf.value,c.backface_enable!=0};
   const uint32_t dss_hash = c.value ^ masks.value ^ (masks_bf.value * 31u) ^ (c.backface_enable ? 0x9e3779b9u : 0);
   struct LocalDssSlot { uint32_t hash = 0; Key key{}; void* ptr = nullptr; };
-  static thread_local std::array<LocalDssSlot, 16> s_tls_dss{};
-  auto& dss_slot = s_tls_dss[dss_hash & 15];
+  static thread_local std::array<LocalDssSlot, 64> s_tls_dss{};
+  auto& dss_slot = s_tls_dss[dss_hash & 63];
   if (dss_slot.ptr && dss_slot.hash == dss_hash && dss_slot.key == key) {
     return (__bridge id<MTLDepthStencilState>)dss_slot.ptr;
   }
@@ -1200,11 +1200,13 @@ struct DrawResourceSlot {
   id<MTLBuffer> dma_indices = nil;
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, id<MTLTexture>> planar_textures;
 
-  std::vector<id<MTLTexture>> descriptor_views;
-  std::vector<std::pair<id<MTLSamplerState>,float>> descriptor_samplers;
-  std::vector<id<MTLResource>> bound_resources;
+  std::vector<__unsafe_unretained id<MTLTexture>> descriptor_views;
+  std::vector<std::pair<__unsafe_unretained id<MTLSamplerState>,float>> descriptor_samplers;
+  std::vector<__unsafe_unretained id<MTLResource>> bound_resources;
   std::vector<uint32_t> pind_values;
   std::vector<uint32_t> vind_values;
+  uint32_t prev_pind_used = 0;
+  uint32_t prev_vind_used = 0;
   std::array<std::pair<uint32_t, uint32_t>, 128> pixel_fetch_slots{};
   std::array<std::pair<uint32_t, uint32_t>, 128> vertex_fetch_slots{};
 };
@@ -1729,11 +1731,18 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  auto& descriptor_samplers = pool_slot.descriptor_samplers; descriptor_samplers.clear();
  auto& bound_resources = pool_slot.bound_resources; bound_resources.clear();
  auto& pind_values = pool_slot.pind_values;
- if (pind_values.size() < 256) pind_values.resize(256);
- std::fill(pind_values.begin(), pind_values.end(), 0);
+ if (pind_values.size() < 256) pind_values.resize(256, 0);
+ if (pool_slot.prev_pind_used > 0) {
+   std::memset(pind_values.data(), 0, std::min<size_t>(pool_slot.prev_pind_used, pind_values.size()) * sizeof(uint32_t));
+   pool_slot.prev_pind_used = 0;
+ }
  auto& vind_values = pool_slot.vind_values;
- if (vind_values.size() < 256) vind_values.resize(256);
- std::fill(vind_values.begin(), vind_values.end(), 0);
+ if (vind_values.size() < 256) vind_values.resize(256, 0);
+ if (pool_slot.prev_vind_used > 0) {
+   std::memset(vind_values.data(), 0, std::min<size_t>(pool_slot.prev_vind_used, vind_values.size()) * sizeof(uint32_t));
+   pool_slot.prev_vind_used = 0;
+ }
+ uint32_t max_pind_used = 0, max_vind_used = 0;
  uint32_t addr=0,w=0,h=0,sw=0;
  nlohmann::json guest_texture_json,plane_evidence;
 
@@ -1999,20 +2008,25 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  };
 
  // Populate pixel shader bindings
- auto& pixel_fetch_slots = pool_slot.pixel_fetch_slots;
- for (auto& s : pixel_fetch_slots) s.first = UINT32_MAX;
- for(const auto& tb:pixel_textures){
-   if(tb.fetch_constant >= pixel_fetch_slots.size() || pixel_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
-     id<MTLTexture> base=nil,view=nil;
-     if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
-     bound_resources.push_back(base);
-     uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
-     uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
-     if (tb.fetch_constant < pixel_fetch_slots.size()) pixel_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
+ if (!pixel_textures.empty()) {
+   auto& pixel_fetch_slots = pool_slot.pixel_fetch_slots;
+   for (const auto& tb : pixel_textures) {
+     if (tb.fetch_constant < pixel_fetch_slots.size()) pixel_fetch_slots[tb.fetch_constant].first = UINT32_MAX;
    }
-   auto slots = tb.fetch_constant < pixel_fetch_slots.size() ? pixel_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
-   if(tb.bindless_descriptor_index>=pind_values.size())pind_values.resize(tb.bindless_descriptor_index+1,0);
-   pind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
+   for(const auto& tb:pixel_textures){
+     if(tb.fetch_constant >= pixel_fetch_slots.size() || pixel_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
+       id<MTLTexture> base=nil,view=nil;
+       if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
+       bound_resources.push_back(base);
+       uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
+       uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
+       if (tb.fetch_constant < pixel_fetch_slots.size()) pixel_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
+     }
+     auto slots = tb.fetch_constant < pixel_fetch_slots.size() ? pixel_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
+     if(tb.bindless_descriptor_index>=pind_values.size())pind_values.resize(tb.bindless_descriptor_index+1,0);
+     pind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
+     max_pind_used = std::max(max_pind_used, tb.bindless_descriptor_index + 1u);
+   }
  }
  for(const auto& sb:pixel_samplers){
    auto samp=create_sampler(sb);
@@ -2022,23 +2036,30 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    descriptor_samplers.emplace_back(samp,bias);
    if(sb.bindless_descriptor_index>=pind_values.size())pind_values.resize(sb.bindless_descriptor_index+1,0);
    pind_values[sb.bindless_descriptor_index]=s_slot;
+   max_pind_used = std::max(max_pind_used, sb.bindless_descriptor_index + 1u);
  }
+ pool_slot.prev_pind_used = max_pind_used;
 
  // Populate vertex shader bindings
- auto& vertex_fetch_slots = pool_slot.vertex_fetch_slots;
- for (auto& s : vertex_fetch_slots) s.first = UINT32_MAX;
- for(const auto& tb:shaders.vertex_textures){
-   if(tb.fetch_constant >= vertex_fetch_slots.size() || vertex_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
-     id<MTLTexture> base=nil,view=nil;
-     if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
-     bound_resources.push_back(base);
-     uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
-     uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
-     if (tb.fetch_constant < vertex_fetch_slots.size()) vertex_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
+ if (!shaders.vertex_textures.empty()) {
+   auto& vertex_fetch_slots = pool_slot.vertex_fetch_slots;
+   for (const auto& tb : shaders.vertex_textures) {
+     if (tb.fetch_constant < vertex_fetch_slots.size()) vertex_fetch_slots[tb.fetch_constant].first = UINT32_MAX;
    }
-   auto slots = tb.fetch_constant < vertex_fetch_slots.size() ? vertex_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
-   if(tb.bindless_descriptor_index>=vind_values.size())vind_values.resize(tb.bindless_descriptor_index+1,0);
-   vind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
+   for(const auto& tb:shaders.vertex_textures){
+     if(tb.fetch_constant >= vertex_fetch_slots.size() || vertex_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
+       id<MTLTexture> base=nil,view=nil;
+       if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
+       bound_resources.push_back(base);
+       uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
+       uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
+       if (tb.fetch_constant < vertex_fetch_slots.size()) vertex_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
+     }
+     auto slots = tb.fetch_constant < vertex_fetch_slots.size() ? vertex_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
+     if(tb.bindless_descriptor_index>=vind_values.size())vind_values.resize(tb.bindless_descriptor_index+1,0);
+     vind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
+     max_vind_used = std::max(max_vind_used, tb.bindless_descriptor_index + 1u);
+   }
  }
  for(const auto& sb:shaders.vertex_samplers){
    auto samp=create_sampler(sb);
@@ -2048,7 +2069,9 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    descriptor_samplers.emplace_back(samp,bias);
    if(sb.bindless_descriptor_index>=vind_values.size())vind_values.resize(sb.bindless_descriptor_index+1,0);
    vind_values[sb.bindless_descriptor_index]=s_slot;
+   max_vind_used = std::max(max_vind_used, sb.bindless_descriptor_index + 1u);
  }
+ pool_slot.prev_vind_used = max_vind_used;
 
  if(planar&&debug_evidence){std::ofstream metadata(dir/"planes.json");metadata<<plane_evidence.dump(2);metadata.close();if(!metadata){e="plane metadata write failed";return false;}}
  timing::Scope sys_vp_timing(timing::DrawSystemViewportSetup);
@@ -2198,12 +2221,13 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    auto* destination = static_cast<uint8_t*>(ring.contents);
    const auto* source = static_cast<const uint8_t*>(shared.contents);
    auto& uploads = active_submission->vertex_upload_offsets;
+   if (uploads.bucket_count() < 512) uploads.reserve(512);
    for (uint32_t slot : active_vertex_slots) {
      const auto fetch = regs.GetVertexFetch(slot);
      const uint64_t address = uint64_t(fetch.address) * 4;
      const uint64_t bytes = uint64_t(fetch.size) * 4;
      const uint64_t key = (address << 32) | bytes;
-     const bool has_inline_overlay = std::any_of(copies.begin(), copies.end(), [&](const InlineCopy& copy) {
+     const bool has_inline_overlay = !copies.empty() && std::any_of(copies.begin(), copies.end(), [&](const InlineCopy& copy) {
        const uint64_t start = copy.address & 0x1fffffffu;
        return start < address + bytes && address < start + copy.size;
      });
@@ -2247,8 +2271,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
     const size_t pfb_sz = align256(pfloat_size);
     const size_t bool_loop_sz = align256(160);
     const size_t fetches_sz = align256(768);
-    const size_t pind_sz = align256(pind_values.size() * sizeof(uint32_t));
-    const size_t vind_sz = align256(vind_values.size() * sizeof(uint32_t));
+    const size_t pind_sz = max_pind_used ? align256(max_pind_used * sizeof(uint32_t)) : 0;
+    const size_t vind_sz = max_vind_used ? align256(max_vind_used * sizeof(uint32_t)) : 0;
     const size_t views_sz = align256(view_count * sizeof(IRDescriptorTableEntry));
     const size_t samplers_sz = align256(sampler_count * sizeof(IRDescriptorTableEntry));
     const size_t table_sz = align256(3 * sizeof(IRDescriptorTableEntry));
@@ -2294,8 +2318,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
     uint64_t gpu_pfb = cslice.gpu + off_pfb;
     uint64_t gpu_bool_loop = cslice.gpu + off_bool_loop;
     uint64_t gpu_fetches = cslice.gpu + off_fetches;
-    uint64_t gpu_pind = cslice.gpu + off_pind;
-    uint64_t gpu_vind = cslice.gpu + off_vind;
+    uint64_t gpu_pind = pind_sz ? (cslice.gpu + off_pind) : null_buffer.gpuAddress;
+    uint64_t gpu_vind = vind_sz ? (cslice.gpu + off_vind) : null_buffer.gpuAddress;
     uint64_t gpu_views = cslice.gpu + off_views;
     uint64_t gpu_samplers = cslice.gpu + off_samplers;
     uint64_t gpu_table = cslice.gpu + off_table;
@@ -2312,8 +2336,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
       f.address = vertex_ring_offsets[slot] / 4;
       std::memcpy(ptr_fetches + slot * sizeof(f), &f, sizeof(f));
     }
-    std::memcpy(ptr_pind, pind_values.data(), pind_values.size() * sizeof(uint32_t));
-    std::memcpy(ptr_vind, vind_values.data(), vind_values.size() * sizeof(uint32_t));
+    if (pind_sz) std::memcpy(ptr_pind, pind_values.data(), max_pind_used * sizeof(uint32_t));
+    if (vind_sz) std::memcpy(ptr_vind, vind_values.data(), max_vind_used * sizeof(uint32_t));
     const_timing.Stop();
 
     timing::Scope root_timing(timing::DescriptorRootAssembly);
@@ -2471,8 +2495,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  const size_t pso_hash = PipelineKeyHash{}(pso_key);
 
  struct LocalPsoSlot { size_t hash = 0; PipelineKey key{}; void* ptr = nullptr; };
- static thread_local std::array<LocalPsoSlot, 4> s_tls_pso{};
- auto& tls_slot = s_tls_pso[pso_hash & 3];
+ static thread_local std::array<LocalPsoSlot, 64> s_tls_pso{};
+ auto& tls_slot = s_tls_pso[pso_hash & 63];
  id<MTLRenderPipelineState> pipeline = nil;
  if (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key) {
    pipeline = (__bridge id<MTLRenderPipelineState>)tls_slot.ptr;
