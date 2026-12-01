@@ -767,6 +767,31 @@ class RunnerTests(unittest.TestCase):
                 if not trace_success:
                     self.assertIn("Instruments trace missing or failed; inspect metal-trace-command.log", runner.read_json(directory / "summary.json")["issues"])
 
+    def test_non_standalone_metal_plan_disables_standalone_and_supports_no_window_capture(self):
+        output = io.StringIO()
+        with patch.object(sys, "argv", [str(TOOL), "plan", "metal-native-1440p-bandwidth"]), contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(), 0)
+        plan = json.loads(output.getvalue())
+        self.assertIs(plan["settings"]["cvars"]["native_metal.standalone"], False)
+        self.assertNotIn("ui.sdl.hidden_window", plan["settings"]["cvars"])
+
+        output = io.StringIO()
+        with patch.object(sys, "argv", [str(TOOL), "plan", "metal-native-1440p-bandwidth", "--no-window-capture"]), contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(), 0)
+        agent_plan = json.loads(output.getvalue())
+        self.assertTrue(agent_plan["settings"]["no_window_capture"])
+        self.assertIs(agent_plan["settings"]["cvars"]["ui.sdl.hidden_window"], False)
+
+        output = io.StringIO()
+        with patch.object(sys, "argv", [str(TOOL), "plan", "metal-native-1440p-standalone"]), contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(), 0)
+        standalone_plan = json.loads(output.getvalue())
+        self.assertIs(standalone_plan["settings"]["cvars"]["native_metal.standalone"], True)
+
+    def test_no_window_capture_rejected_on_strict_startup_capture(self):
+        with patch.object(sys, "argv", [str(TOOL), "plan", "startup-pink-capture", "--no-window-capture"]), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.main(), 2)
+
 
 class MetalLifecycleTests(unittest.TestCase):
     LIFECYCLE_TOML = """

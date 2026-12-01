@@ -267,8 +267,16 @@ class CosmicDestructApp : public rex::app::TitleApp {
             }
           }
           if (saved_metal_standalone && !saved_vulkan) {
-            (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver", "none");
-            (void)settings.SetText(rex::SettingLayer::kTitle, "native_metal.standalone", "true");
+            bool driver_forced_by_caller = false;
+            if (auto drv = settings.Find("gpu.driver");
+                drv && (*drv)->GetLayer() >= rex::SettingLayer::kEnvironment &&
+                (*drv)->GetText() != "none") {
+              driver_forced_by_caller = true;
+            }
+            if (!driver_forced_by_caller) {
+              (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver", "none");
+              (void)settings.SetText(rex::SettingLayer::kTitle, "native_metal.standalone", "true");
+            }
           }
         } catch (...) {
         }

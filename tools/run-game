@@ -1028,7 +1028,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                     if target_presents and not tail_presents and len(records) >= target_presents and cpu_ready:
                         manifest["status"] = "captured"
                         break
-                    if profile.get("metal_phase_captures") and records:
+                    if profile.get("metal_phase_captures") and not profile.get("no_window_capture") and records:
                         count = len(records)
                         draws = records[-1].get("calls", {}).get("draw", 0)
                         if heavy_start is None and len(records) >= 10 and all(r.get("calls", {}).get("draw", 0) >= 230 for r in records[-10:]):
@@ -1075,7 +1075,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                             cpu_ready and
                             (not profile.get("metal_combined_capture") or manifest.get("diagnostic_recording_complete")) and
                             metal_replay_tail_ready(records, manifest.get("replay_completed_at_present"), profile["metal_replay_tail_presents"])):
-                        if profile.get("metal_phase_captures"):
+                        if profile.get("metal_phase_captures") and not profile.get("no_window_capture"):
                             ready = directory / "diagnostics/metal-present-ready.json"
                             if ready.exists():
                                 present = read_json(ready)
@@ -1088,20 +1088,21 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                         manifest["status"] = "captured"
                         manifest["replay_tail_complete"] = True
                         break
-                    for suffix in ("", "positive-", "content-", "video-", "title-"):
-                        ready = directory / f"diagnostics/metal-{suffix}present-ready.json"
-                        receipt_path = directory / f"diagnostics/metal-{suffix}window-capture.json"
-                        if ready.exists() and not receipt_path.exists():
-                            present = read_json(ready)
-                            target = Path(present["directory"]) / ("window-title.png" if suffix == "title-" else "window-video.png" if suffix == "video-" else "window-content.png" if suffix == "content-" else "window-positive.png" if suffix else "window.png")
-                            command = ["/usr/sbin/screencapture", "-x", "-o", "-l", str(present["window_number"]), str(target)]
-                            for _ in range(15):
-                                capture = subprocess.run(command, capture_output=True, text=True, timeout=5)
-                                if capture.returncode == 0 and target.exists():
-                                    break
-                                time.sleep(0.1)
-                            write_json(receipt_path, {"command": command, "returncode": capture.returncode,
-                                                    "stderr": capture.stderr, "exists": target.exists()})
+                    if not profile.get("no_window_capture"):
+                        for suffix in ("", "positive-", "content-", "video-", "title-"):
+                            ready = directory / f"diagnostics/metal-{suffix}present-ready.json"
+                            receipt_path = directory / f"diagnostics/metal-{suffix}window-capture.json"
+                            if ready.exists() and not receipt_path.exists():
+                                present = read_json(ready)
+                                target = Path(present["directory"]) / ("window-title.png" if suffix == "title-" else "window-video.png" if suffix == "video-" else "window-content.png" if suffix == "content-" else "window-positive.png" if suffix else "window.png")
+                                command = ["/usr/sbin/screencapture", "-x", "-o", "-l", str(present["window_number"]), str(target)]
+                                for _ in range(15):
+                                    capture = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                                    if capture.returncode == 0 and target.exists():
+                                        break
+                                    time.sleep(0.1)
+                                write_json(receipt_path, {"command": command, "returncode": capture.returncode,
+                                                        "stderr": capture.stderr, "exists": target.exists()})
                 process_log = directory / "process.log"
                 if process_log.exists():
                     log_text = process_log.read_text(errors="replace")
@@ -1261,11 +1262,12 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                                     manifest.get("metal_trace", {}).get("returncode") == 0 and
                                     manifest.get("cpu_sample", {}).get("returncode") == 0)
             if tail := profile.get("metal_replay_tail_presents"):
+                captures_ok = (profile.get("no_window_capture") or
+                               (all(v.get("exists") and v.get("returncode") == 0 for v in phase_captures.values()) and
+                                (not profile.get("metal_phase_captures") or len(phase_captures) == 3)))
                 valid_timing = bool(manifest.get("replay_tail_complete") and manifest["status"] == "captured" and
                                     marker.exists() and result.exists() and read_json(result).get("success") and
-                                    not read_json(result).get("first_unsupported") and
-                                    all(v.get("exists") and v.get("returncode") == 0 for v in phase_captures.values()) and
-                                    (not profile.get("metal_phase_captures") or len(phase_captures) == 3))
+                                    not read_json(result).get("first_unsupported") and captures_ok)
             no_xenos_verified = None
             if profile.get("metal_no_xenos"):
                 log_text = (directory / "process.log").read_text(errors="replace") if (directory / "process.log").exists() else ""
@@ -1278,6 +1280,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             summary = {"valid_capture": valid_timing, "diagnostic_only": True, "milestone_complete": False,
                        "authentic_guest": True, "synthetic": False,
                        "no_xenos_verified": no_xenos_verified,
+                       "window_capture_skipped": bool(profile.get("no_window_capture")),
                        "result": read_json(result) if result.exists() else None,
                        "timing": timing_summary,
                        "error": manifest.get("error")}
@@ -1488,6 +1491,8 @@ def main() -> int:
         p.add_argument("--build-dir", type=lambda s: Path(s).expanduser().resolve(), default=BUILD)
         p.add_argument("--cpu-sample-seconds", type=int, choices=range(1, 11), metavar="SECONDS",
                        help="collect a 1–10 second CPU stack sample in a hidden gameplay diagnostic")
+        p.add_argument("--no-window-capture", action="store_true",
+                       help="skip macOS screencapture window checks and disable hidden_window (for agent/headless shells without Screen Recording permission)")
     p = sub.add_parser("summary", help="summarize saved artifacts")
     p.add_argument("directory", nargs="?", default="latest")
     p = sub.add_parser("compare", help="check a control/candidate pair")
@@ -1521,6 +1526,15 @@ def main() -> int:
                 else:
                     profile["cvars"][k] = parsed
             metal_probe = profile.get("metal_lifecycle_probe", False)
+            if profile.get("metal_guest") and not profile.get("metal_no_xenos"):
+                if "native_metal.standalone" not in profile["cvars"] and "native_metal_standalone" not in profile["cvars"]:
+                    profile["cvars"]["native_metal.standalone"] = False
+            if args.no_window_capture:
+                if metal_probe or profile.get("startup_capture"):
+                    raise ValueError("--no-window-capture cannot be used with strict capture profiles")
+                profile["no_window_capture"] = True
+                if not profile["visible"]:
+                    profile["cvars"].setdefault("ui.sdl.hidden_window", False)
             if args.cpu_sample_seconds is not None:
                 if (metal_probe or profile["visible"] or profile["kind"] != "diagnostic" or
                         profile.get("startup_capture") or profile.get("single_draw_fixture") or
