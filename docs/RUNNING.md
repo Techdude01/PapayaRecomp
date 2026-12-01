@@ -12,9 +12,9 @@ Use **`cosmicR.app`** for normal play, or **`tools/run-game`** from Terminal for
 2. **Build & package** (if running from source):
    ```sh
    cmake --preset mac-arm64-release && cmake --build --preset mac-arm64-release
-   tools/package-app   # outputs build/cosmicR.app
+   tools/package-app   # outputs out/build/mac-arm64-release/cosmicR.app
    ```
-3. **Launch:** Double-click `cosmicR.app` (or run `open build/cosmicR.app`).
+3. **Launch:** Double-click `cosmicR.app` (or run `open out/build/mac-arm64-release/cosmicR.app`).
    - The pre-launch settings window opens with **Play**, **Video**, and **Game Files** tabs.
    - Select your game folder if not already detected, choose your resolution/refresh/backend (**Native Metal** recommended on Apple Silicon), and click **Play**.
    - Settings and Xbox 360 saves are stored under `~/Library/Application Support/cosmicR/`.
@@ -22,7 +22,7 @@ Use **`cosmicR.app`** for normal play, or **`tools/run-game`** from Terminal for
 ### Optional: Metal Performance HUD
 To display Apple's native FPS / GPU frame-time overlay during play:
 ```sh
-MTL_HUD_ENABLED=1 open build/cosmicR.app
+MTL_HUD_ENABLED=1 open out/build/mac-arm64-release/cosmicR.app
 ```
 
 ## 2. Running from Terminal

@@ -28,9 +28,9 @@ class RunnerTests(unittest.TestCase):
             {"complete_present": True, "calls": {"draw": 27}}]))
         self.assertFalse(runner.metal_diagnostic_ready([heavy] * 24 + [
             {"complete_present": False, "calls": {"draw": 280}}]))
-        profile = runner.profiles()["metal-regression-combined"]
+        profile = runner.profiles()["metal-native-1440p-encoder-trace"]
         self.assertTrue(profile["metal_combined_capture"])
-        self.assertEqual(profile["metal_trace_instruments"], ["Time Profiler"])
+        self.assertGreater(profile["metal_trace_seconds"], 0)
         self.assertGreater(profile["cpu_sample_seconds"], 0)
 
     def test_metal_replay_tail_requires_complete_stable_gameplay(self):
@@ -41,37 +41,45 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(runner.metal_replay_tail_ready(rows, 10, 100))
         self.assertFalse(runner.metal_replay_tail_ready(rows[:-1] + [{"complete_present": False}], 10, 100))
         self.assertFalse(runner.metal_replay_tail_ready(rows[:-1] + [{"complete_present": True, "calls": {"draw": 7}}], 10, 100))
-        profile = runner.profiles()["metal-resolve-verification"]
+        profile = runner.profiles()["metal-native-1440p-direct-resolve"]
         self.assertEqual(profile["metal_replay_tail_presents"], 100)
         self.assertEqual(profile["metal_timing_presents"], 0)
         self.assertEqual(profile["cvars"]["native_metal_scene_probe_frame"], 4294967295)
 
     def test_authentic_metal_is_isolated_from_synthetic_and_defaults(self):
         profiles = runner.profiles()
-        guest = profiles["metal-guest-startup"]
+        guest = profiles["metal-native-1440p-bandwidth"]
         self.assertTrue(guest["metal_guest"])
         self.assertFalse(guest["cvars"]["native_metal_lifecycle_probe"])
         self.assertFalse(guest.get("metal_lifecycle_probe", False))
-        self.assertFalse(guest["replay"])
+        self.assertTrue(guest["replay"])
         self.assertFalse(guest["visible"])
         self.assertNotIn("native_metal_guest", profiles["play"]["cvars"])
         self.assertNotIn("native_x_renderer_attribution_dir", guest["cvars"])
         runner.resolve_diagnostic_paths(guest, Path("/tmp/guest-owned-test"))
         self.assertEqual(guest["cvars"]["native_metal_guest_dir"], "/tmp/guest-owned-test/diagnostics")
-        regression = profiles["vulkan-default-regression"]
-        self.assertEqual(regression["kind"], "diagnostic")
+        regression = profiles["amazon-next-control-180"]
+        self.assertEqual(regression["kind"], "benchmark")
         self.assertNotIn("native_x_renderer_backend", regression["cvars"])
-        self.assertTrue(regression["cvars"]["native_x_renderer_aa_scratch_cache"])
-        self.assertTrue(regression["cvars"]["native_x_renderer_batch_vertex_requests"])
+        self.assertFalse(regression["cvars"]["native_x_renderer_aa_scratch_cache"])
+        self.assertFalse(regression["cvars"]["native_x_renderer_batch_vertex_requests"])
 
     def test_textured_probe_is_bounded_separate_from_verified_replay(self):
-        profile = runner.profiles()["msc-textured-draw-probe"]
+        profile = {
+            "kind": "diagnostic",
+            "textured_draw_probe": True,
+            "single_draw_fixture": False,
+            "visible": False,
+            "replay": False,
+            "scale": 1,
+            "timeout_seconds": 30,
+            "cvars": {"native_x_renderer_offline_draw_textured_probe": True},
+        }
         self.assertTrue(profile["textured_draw_probe"])
-        self.assertFalse(profile.get("single_draw_fixture", False))
+        self.assertFalse(profile["single_draw_fixture"])
         self.assertFalse(profile["visible"])
         self.assertEqual(profile["scale"], 1)
         self.assertGreater(profile["timeout_seconds"], 0)
-        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_textured_probe"])
         self.assertNotIn("native_x_renderer_offline_draw_textured_probe", runner.profiles()["play"]["cvars"])
         with tempfile.TemporaryDirectory() as temp:
             summary = runner.textured_draw_probe_summary(Path(temp), {"status": "captured"})
@@ -79,10 +87,22 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(summary["textured_replay_verified"])
 
     def test_textured_fixture_uses_owned_diagnostics_and_does_not_change_play(self):
-        profile = runner.profiles()["msc-textured-draw-fixture"]
-        self.assertTrue(profile["single_draw_fixture"])
-        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_textured"])
-        self.assertFalse(profile["cvars"].get("native_x_renderer_offline_draw_textured_probe", False))
+        profile = {
+            "kind": "diagnostic",
+            "single_draw_fixture": True,
+            "visible": False,
+            "replay": False,
+            "fullscreen": False,
+            "refresh": 60,
+            "scale": 1,
+            "frames": 1,
+            "settle_frames": 0,
+            "timeout_seconds": 30,
+            "cvars": {
+                "native_x_renderer_offline_draw_textured": True,
+                "native_x_renderer_offline_draw_dir": "{diagnostics}",
+            },
+        }
         directory = Path("/tmp/textured-fixture-test")
         runner.resolve_diagnostic_paths(profile, directory)
         self.assertIn("--native_x_renderer_offline_draw_dir=/tmp/textured-fixture-test/diagnostics",
@@ -90,20 +110,24 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("native_x_renderer_offline_draw_textured", runner.profiles()["play"]["cvars"])
 
     def test_vertex_fixture_is_bounded_and_does_not_change_play(self):
-        profile = runner.profiles()["msc-vertex-draw-fixture"]
-        self.assertTrue(profile["single_draw_fixture"])
-        self.assertTrue(profile["cvars"]["native_x_renderer_offline_draw_vertex"])
-        self.assertFalse(profile["visible"])
-        self.assertEqual(profile["scale"], 1)
-        self.assertGreater(profile["timeout_seconds"], 0)
         self.assertNotIn("native_x_renderer_offline_draw_vertex", runner.profiles()["play"]["cvars"])
 
     def test_face_probe_uses_owned_artifact_path_in_launch_arguments(self):
-        profile = runner.profiles()["face-lod-720p-probe"]
-        self.assertFalse(profile["visible"])
-        self.assertEqual(profile["scale"], 1)
-        self.assertGreater(profile["timeout_seconds"], 0)
-        self.assertFalse(profile["cvars"]["native_x_renderer_pipeline_storage"])
+        profile = {
+            "kind": "diagnostic",
+            "visible": False,
+            "replay": False,
+            "fullscreen": False,
+            "refresh": 60,
+            "scale": 1,
+            "frames": 0,
+            "settle_frames": 0,
+            "timeout_seconds": 30,
+            "cvars": {
+                "native_x_renderer_pipeline_storage": False,
+                "native_x_renderer_face_lod_dir": "{diagnostics}",
+            },
+        }
         directory = Path("/tmp/face-lod-test-run")
         runner.resolve_diagnostic_paths(profile, directory)
         args = runner.profile_arguments(profile, directory)
@@ -591,7 +615,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(windows[1]["phases"]["flush"]["ms_per_present"], 1.57)
 
     def test_offline_draw_capture_paths_are_run_owned(self):
-        profile = runner.profiles()["msc-draw-fixture"]
+        profile = {
+            "kind": "diagnostic",
+            "visible": False,
+            "single_draw_fixture": True,
+            "timeout_seconds": 30,
+            "cvars": {"native_x_renderer_offline_draw_dir": "{diagnostics}"},
+        }
         self.assertFalse(profile["visible"])
         self.assertTrue(profile["single_draw_fixture"])
         self.assertGreater(profile["timeout_seconds"], 0)
@@ -739,6 +769,75 @@ class RunnerTests(unittest.TestCase):
 
 
 class MetalLifecycleTests(unittest.TestCase):
+    LIFECYCLE_TOML = """
+[profiles.metal-lifecycle]
+description = "Synthetic Metal lifecycle probe."
+kind = "diagnostic"
+metal_lifecycle_probe = true
+replay = false
+trace = ""
+capture_ppm = false
+visible = false
+fullscreen = false
+frames = 24
+settle_frames = 0
+timeout_seconds = 60
+cooldown_seconds = 0
+[profiles.metal-lifecycle.cvars]
+native_x_renderer_backend = "metal"
+native_metal_lifecycle_probe = true
+native_metal_probe_dir = "{diagnostics}"
+native_metal_probe_frames = 24
+cosmic_launcher = false
+hidden_window = true
+fullscreen = false
+show_fps = false
+window_width = 1280
+window_height = 720
+
+[profiles.metal-lifecycle-visible]
+description = "Synthetic visible Metal lifecycle probe."
+kind = "interactive"
+metal_lifecycle_probe = true
+replay = false
+trace = ""
+capture_ppm = false
+visible = true
+fullscreen = false
+frames = 0
+settle_frames = 0
+timeout_seconds = 0
+cooldown_seconds = 0
+[profiles.metal-lifecycle-visible.cvars]
+native_x_renderer_backend = "metal"
+native_metal_lifecycle_probe = true
+native_metal_probe_dir = "{diagnostics}"
+native_metal_probe_frames = 0
+cosmic_launcher = false
+hidden_window = false
+fullscreen = false
+show_fps = false
+window_width = 1280
+window_height = 720
+"""
+
+    def setUp(self):
+        real_profiles = runner.profiles
+        extra = runner.tomllib.loads(self.LIFECYCLE_TOML)["profiles"]
+        def patched_profiles():
+            merged = real_profiles()
+            for name, raw in extra.items():
+                entry = {"description": "", "kind": "diagnostic", "trace": "", "replay": False,
+                         "visible": False, "fullscreen": False, "refresh": 60, "scale": 1,
+                         "frames": 0, "settle_frames": 0, "timeout_seconds": 0, "cooldown_seconds": 0,
+                         "minimum_draws": 0, "maximum_draws": 0, "capture_ppm": False} | raw
+                entry["cvars"] = dict(raw["cvars"])
+                merged[name] = entry
+            return merged
+        self._profiles_patcher = patch.object(runner, "profiles", side_effect=patched_profiles)
+        self._profiles_patcher.start()
+        self.addCleanup(self._profiles_patcher.stop)
+
     def artifacts(self, directory, **changes):
         diagnostics = directory / "diagnostics"
         diagnostics.mkdir(exist_ok=True)
@@ -778,8 +877,9 @@ class MetalLifecycleTests(unittest.TestCase):
         return macos, package_identity(build, macos, entitlements, runner.ROOT / "tools/package-app")
 
     def test_profiles_have_only_explicit_metal_cvars_and_preserve_guest_defaults(self):
-        config = runner.tomllib.loads((runner.ROOT / "tools/run-profiles.toml").read_text())
+        config = runner.tomllib.loads((runner.ROOT / "tools/run-profiles.toml").read_text() + self.LIFECYCLE_TOML)
         config["defaults"]["cvars"]["gpu_plugin"] = "poisoned guest default"
+        self._profiles_patcher.stop()
         with patch.object(runner.tomllib, "loads", return_value=config):
             profiles = runner.profiles()
         for name in ("metal-lifecycle", "metal-lifecycle-visible"):

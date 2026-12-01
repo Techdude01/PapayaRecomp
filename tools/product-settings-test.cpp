@@ -18,10 +18,10 @@ namespace fs = std::filesystem;
 namespace {
 class SettingsTestOwner final : public rex::SettingOwner {
  public:
-  SettingsTestOwner() : rex::SettingOwner("") {}
+  SettingsTestOwner() : rex::SettingOwner("nxr") {}
 
-  REX_SETTING(double, nxr_resolution_scale, 1.0, "test render scale");
-  REX_SETTING(std::string, nxr_present_mode, "vsync", "test present mode");
+  REX_SETTING(double, resolution_scale, 1.0, "test render scale");
+  REX_SETTING(std::string, present_mode, "vsync", "test present mode");
   REX_SETTING(double, saved_launch_default_test, 60.0, "saved preference test");
   REX_SETTING(double, saved_launch_cli_test, 60.0, "explicit launch test");
 };
@@ -51,16 +51,14 @@ int main() {
   try {
     SettingsTestOwner test_owner;
     Check(REX_SETTINGS().Register(test_owner).has_value(), "failed to register test settings");
-    REX_SETTINGS().AddAlias("native_x_renderer_resolution_scale", "nxr_resolution_scale");
-    REX_SETTINGS().AddAlias("native_x_renderer_present_mode", "nxr_present_mode");
-    REX_SETTINGS().AddAlias("nxr.resolution_scale", "nxr_resolution_scale");
-    REX_SETTINGS().AddAlias("nxr.present_mode", "nxr_present_mode");
+    REX_SETTINGS().AddAlias("native_x_renderer_resolution_scale", "nxr.resolution_scale");
+    REX_SETTINGS().AddAlias("native_x_renderer_present_mode", "nxr.present_mode");
 
-    Check(ApplySavedLaunchFlag("saved_launch_default_test", "120"), "saved preference rejected");
+    Check(ApplySavedLaunchFlag("nxr.saved_launch_default_test", "120"), "saved preference rejected");
     Check(test_owner.saved_launch_default_test.Get() == 120, "saved preference must apply to default");
-    Check(REX_SETTINGS().SetText(rex::SettingLayer::kCommandLine, "saved_launch_cli_test", "180").has_value(),
+    Check(REX_SETTINGS().SetText(rex::SettingLayer::kCommandLine, "nxr.saved_launch_cli_test", "180").has_value(),
           "CLI setup failed");
-    Check(ApplySavedLaunchFlag("saved_launch_cli_test", "120"), "locked preference should be harmless");
+    Check(ApplySavedLaunchFlag("nxr.saved_launch_cli_test", "120"), "locked preference should be harmless");
     Check(test_owner.saved_launch_cli_test.Get() == 180, "saved preferences must not overwrite CLI cap");
     Check(test_owner.saved_launch_cli_test.GetLayer() == rex::SettingLayer::kCommandLine,
           "CLI ownership must survive saved preference loading");
@@ -137,8 +135,8 @@ int main() {
     const auto safe_plan = next_start.BuildLaunchPlan();
     std::map<std::string, std::string> mapped;
     for (const auto& item : safe_plan.cvars) mapped[item.name] = item.value;
-    Check(mapped.at("native_x_renderer_resolution_scale") == "1.5" && mapped.at("window_width") == "2560" &&
-          mapped.at("video_mode_refresh_rate") == "120" && mapped.at("native_x_renderer_present_mode") == "mailbox",
+    Check(mapped.at("nxr.resolution_scale") == "1.5" && mapped.at("ui.window_width") == "2560" &&
+          mapped.at("ui.video_mode_refresh_rate") == "120" && mapped.at("nxr.present_mode") == "mailbox",
           "product-to-cvar mappings confused render/output/cadence/presentation");
     Check(!mapped.contains("vsync") && !mapped.contains("resolution"), "ambiguous legacy mappings used");
 
@@ -199,7 +197,7 @@ int main() {
     Check(!Validate(wrong_enum).ok(), "invalid typed enum accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 15, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 18, "product allowlist changed unexpectedly");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     metal_mode.render_resolution = RenderResolution::Native4K;
     metal_mode.metal_fx = true;
@@ -213,8 +211,8 @@ int main() {
     const auto metal_plan = metal_reload.BuildLaunchPlan();
     std::map<std::string, std::string> metal_map;
     for (const auto& item : metal_plan.cvars) metal_map[item.name] = item.value;
-    Check(metal_map.at("native_x_renderer_backend") == "metal" && metal_map.at("native_metal_guest") == "true" &&
-          metal_map.at("native_x_renderer_resolution_scale") == "3" && metal_map.at("native_metal_metalfx") == "true",
+    Check(metal_map.at("cosmic.backend") == "metal" && metal_map.at("cosmic.metal_guest") == "true" &&
+          metal_map.at("nxr.resolution_scale") == "3" && metal_map.at("native_metal.metalfx") == "true",
           "metal launch plan did not configure native Metal 4K + MetalFX");
     auto automatic = baseline; automatic.render_resolution = RenderResolution::Automatic;
     Store automatic_store(temp.path / "automatic.toml", baseline);

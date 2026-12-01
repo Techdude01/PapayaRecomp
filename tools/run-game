@@ -41,7 +41,7 @@ ARTIFACT_BUDGET = 20 * 1024**3
 STORAGE_RESERVE = 64 * 1024**2
 CAPTURE_STAGES = {"resolve_source", "resolve_destination", "front_guest", "present", "swapchain"}
 # Legacy launch controls must not silently override a named profile.
-LAUNCH_ENV = "PRESET BUILD_DIR OPEN_APP REFRESH GAME_DATA_ROOT FULLSCREEN RESOLUTION_SCALE DIAG_DIR EXTRA_ARGS INPUT_TRACE RECORD_INPUT REPLAY_INPUT VISIBLE BASELINE BASELINE_DIR BASELINE_INTERVAL_FRAMES BASELINE_INTERVAL_LEAD ALLOW_BATTERY LAUNCH_MODE MUTE_AUDIO MTL_HUD_ENABLED COSMICR_HUD_CONTROL VK_ICD_FILENAMES VK_DRIVER_FILES KOSMICKRISP_LIB NATIVE_X_SCALE LAUNCH_ARGS_FILE LAUNCH_RECEIPT LAUNCH_STDOUT LAUNCH_MANAGED PACKAGE_IDENTITY_PATH START_LAUNCHER PINK_CAPTURE".split()
+LAUNCH_ENV = "PRESET BUILD_DIR OPEN_APP REFRESH GAME_DATA_ROOT FULLSCREEN RESOLUTION_SCALE DIAG_DIR EXTRA_ARGS INPUT_TRACE RECORD_INPUT REPLAY_INPUT VISIBLE BASELINE BASELINE_DIR BASELINE_INTERVAL_FRAMES BASELINE_INTERVAL_LEAD ALLOW_BATTERY LAUNCH_MODE MUTE_AUDIO MTL_HUD_ENABLED COSMICR_HUD_CONTROL VK_ICD_FILENAMES VK_DRIVER_FILES KOSMICKRISP_LIB NATIVE_X_SCALE LAUNCH_ARGS_FILE LAUNCH_RECEIPT LAUNCH_STDOUT LAUNCH_MANAGED PACKAGE_IDENTITY_PATH START_LAUNCHER PINK_CAPTURE REQUIRE_METAL_CONVERTERS".split()
 CANDIDATES = {
     "native_x_renderer_aa_scratch_cache": [False, True],
     "native_x_renderer_batch_vertex_requests": [False, True],
@@ -212,6 +212,8 @@ def launch_environment(profile: dict, directory: Path, trace: Path, game: Path, 
                 "LAUNCH_RECEIPT": str(directory / "launch.json"), "LAUNCH_STDOUT": str(directory / "process.log"),
                 "LAUNCH_MANAGED": "1", "PACKAGE_IDENTITY_PATH": str(directory / "build-identity.json")})
     env["KOSMICKRISP_LIB"] = str(ROOT / current_driver_pin()["artifact"])
+    if profile.get("metal_guest") and profile.get("cpu_sample_seconds"):
+        env["REQUIRE_METAL_CONVERTERS"] = "1"
     env["START_LAUNCHER"] = str(int(profile.get("launcher_ui", False)))
     if profile.get("launcher_ui", False):
         # Enable Apple's HUD capability before Metal starts; the launcher owns
@@ -370,6 +372,12 @@ def start_cpu_sample(pid: int, seconds: int, directory: Path):
     with (directory / "cpu-sample-command.log").open("w") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
     return process, {"command": command, "started_at": time.time()}
+
+
+def cpu_sample_complete(directory: Path, manifest: dict) -> bool:
+    sample_file = directory / "cpu-sample.txt"
+    return (manifest.get("cpu_sample", {}).get("returncode") == 0 and
+            sample_file.is_file() and sample_file.stat().st_size > 0)
 
 
 def start_metal_trace(pid: int, seconds: int, directory: Path, instruments=(), template="Metal System Trace"):
@@ -570,8 +578,7 @@ def inspect_capture(directory: Path, manifest: dict) -> dict:
     if diagnostics and not any(window["fully_within_capture"] for window in windows):
         issues.append("no complete presentation phase window lies within the captured scene")
     if profile.get("cpu_sample_seconds", 0):
-        sample_file = directory / "cpu-sample.txt"
-        if manifest.get("cpu_sample", {}).get("returncode") != 0 or not sample_file.is_file() or not sample_file.stat().st_size:
+        if not cpu_sample_complete(directory, manifest):
             issues.append("CPU stack sample missing or failed; inspect cpu-sample-command.log")
     return metrics | {"valid_capture": not issues, "issues": issues, "fsr_history": fsr_history,
                       "actual_output": list(sizes[-1]) if sizes else None,
@@ -977,6 +984,9 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             records = []
             phase_captures = {}
             heavy_start = None
+            sample_seconds = profile.get("cpu_sample_seconds", 0)
+            metal_cpu_only = profile.get("metal_guest") and sample_seconds and not profile.get("metal_combined_capture")
+            cpu_ready = not metal_cpu_only
             while time.monotonic() < deadline:
                 if profile.get("metal_guest"):
                     if profile["cvars"].get("native_metal_capture_gameplay_frame"):
@@ -992,7 +1002,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                             break
                     target_presents = profile.get("metal_timing_presents", 0)
                     tail_presents = profile.get("metal_replay_tail_presents", 0)
-                    if target_presents or tail_presents or profile.get("metal_combined_capture"):
+                    if target_presents or tail_presents or profile.get("metal_combined_capture") or metal_cpu_only:
                         timing_path = directory / "diagnostics/frame-timing.jsonl"
                         if timing_path.exists():
                             lines = timing_path.read_text().splitlines()
@@ -1004,9 +1014,20 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                                     break  # Writer may be finishing the last line.
                             if any(not r.get("complete_present") for r in records):
                                 raise ValueError("Metal guest command failed; inspect frame-timing.jsonl")
-                            if target_presents and not tail_presents and len(records) >= target_presents:
-                                manifest["status"] = "captured"
-                                break
+                    if metal_cpu_only:
+                        if sampler is None and metal_diagnostic_ready(records):
+                            sampler, manifest["cpu_sample"] = start_cpu_sample(pid, sample_seconds, directory)
+                            manifest["cpu_sample"]["start_frame"] = records[-1]["frame"]
+                            write_json(directory / "manifest.json", manifest)
+                            print(f"Sampling the owned guest process for {sample_seconds} seconds in gameplay.", flush=True)
+                        if sampler is not None and not cpu_ready and sampler.poll() is not None:
+                            manifest["cpu_sample"]["returncode"] = sampler.returncode
+                            cpu_ready = cpu_sample_complete(directory, manifest)
+                            if not cpu_ready:
+                                raise ValueError("CPU sampling failed; see cpu-sample-command.log")
+                    if target_presents and not tail_presents and len(records) >= target_presents and cpu_ready:
+                        manifest["status"] = "captured"
+                        break
                     if profile.get("metal_phase_captures") and records:
                         count = len(records)
                         draws = records[-1].get("calls", {}).get("draw", 0)
@@ -1051,6 +1072,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                                     manifest["status"] = "captured"
                                     break
                     if (profile.get("metal_replay_tail_presents") and
+                            cpu_ready and
                             (not profile.get("metal_combined_capture") or manifest.get("diagnostic_recording_complete")) and
                             metal_replay_tail_ready(records, manifest.get("replay_completed_at_present"), profile["metal_replay_tail_presents"])):
                         if profile.get("metal_phase_captures"):
@@ -1118,6 +1140,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                 if error := input_trace_error(text):
                     raise ValueError(f"input trace failed: {error}")
                 if (profile.get("metal_guest") and marker.exists() and
+                        cpu_ready and
                         not profile.get("metal_replay_tail_presents") and not profile.get("metal_combined_capture") and
                         not profile["cvars"].get("native_metal_capture_gameplay_frame")):
                     manifest["status"] = "captured"
@@ -1130,7 +1153,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                         count = 0
                     if count >= 32 and profile.get("cpu_sample_seconds", 0) and sampler is None:
                         sampler, manifest["cpu_sample"] = start_cpu_sample(pid, profile["cpu_sample_seconds"], directory)
-                        print("Sampling the owned guest process for five seconds in the captured scene.", flush=True)
+                        print(f"Sampling the owned guest process for {sample_seconds} seconds in the captured scene.", flush=True)
                     if count >= 32 and profile.get("metal_trace_seconds", 0) and tracer is None:
                         extra_instruments = profile.get("metal_trace_instruments", [])
                         trace_template = profile.get("metal_trace_template", "Metal System Trace")
@@ -1250,6 +1273,8 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
                 standalone_active = "Standalone Native Metal active: HasDriver=false HasXenos=false" in log_text
                 no_xenos_verified = (not xenos_loaded) and standalone_active
                 valid_timing = bool(valid_timing and no_xenos_verified)
+            if profile.get("cpu_sample_seconds"):
+                valid_timing = bool(valid_timing and cpu_sample_complete(directory, manifest))
             summary = {"valid_capture": valid_timing, "diagnostic_only": True, "milestone_complete": False,
                        "authentic_guest": True, "synthetic": False,
                        "no_xenos_verified": no_xenos_verified,
@@ -1461,6 +1486,8 @@ def main() -> int:
         p.add_argument("--cvar", action="append", default=[], metavar="K=V", help="override a profile cvar in memory")
         p.add_argument("--game-data", type=lambda s: Path(s).expanduser().resolve(), default=ROOT / "game")
         p.add_argument("--build-dir", type=lambda s: Path(s).expanduser().resolve(), default=BUILD)
+        p.add_argument("--cpu-sample-seconds", type=int, choices=range(1, 11), metavar="SECONDS",
+                       help="collect a 1–10 second CPU stack sample in a hidden gameplay diagnostic")
     p = sub.add_parser("summary", help="summarize saved artifacts")
     p.add_argument("directory", nargs="?", default="latest")
     p = sub.add_parser("compare", help="check a control/candidate pair")
@@ -1494,6 +1521,17 @@ def main() -> int:
                 else:
                     profile["cvars"][k] = parsed
             metal_probe = profile.get("metal_lifecycle_probe", False)
+            if args.cpu_sample_seconds is not None:
+                if (metal_probe or profile["visible"] or profile["kind"] != "diagnostic" or
+                        profile.get("startup_capture") or profile.get("single_draw_fixture") or
+                        profile.get("textured_draw_probe") or
+                        profile["cvars"].get("native_metal_capture_gameplay_frame")):
+                    raise ValueError("--cpu-sample-seconds requires a hidden gameplay diagnostic")
+                if profile.get("metal_trace_seconds") and not profile.get("metal_combined_capture"):
+                    raise ValueError("--cpu-sample-seconds cannot be combined with this profile's Metal trace")
+                if profile.get("metal_guest") and not profile["cvars"].get("native_metal_timing_trace"):
+                    raise ValueError("--cpu-sample-seconds requires native_metal_timing_trace=true for Metal gameplay detection")
+                profile["cpu_sample_seconds"] = args.cpu_sample_seconds
             if args.trace is None and not metal_probe:
                 args.trace = (ROOT / profile["trace"]).resolve()
             plan = {"profile": args.profile, "settings": profile, "trace": str(args.trace) if profile["replay"] else None,

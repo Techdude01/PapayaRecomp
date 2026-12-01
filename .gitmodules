@@ -1,4 +1,4 @@
 [submodule "external/rexglue-sdk"]
 	path = external/rexglue-sdk
 	url = https://github.com/Techdude01/rexglue-sdk.git
-	branch = investigate/ben-head-defect
+	branch = v0.11.0-cosmicr

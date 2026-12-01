@@ -39,7 +39,7 @@ elif [[ -f "$ICD_DEFAULT" ]]; then
   ICD="$ICD_DEFAULT"
 else
   echo "warning: KosmicKrisp driver not found at $KK_LIB; app will use MoltenVK fallback" >&2
-  echo "  run tools/build-kosmickrisp or set KOSMICKRISP_LIB to select it" >&2
+  echo "  set KOSMICKRISP_LIB to select it" >&2
   ICD="$ICD_DEFAULT"
 fi
 
@@ -70,12 +70,31 @@ chmod +x "$MACOS/cosmicR"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
 cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
 cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
-# Experimental live Metal: retain the already-pinned milestone-1 converter
-# libraries required by the executable. No download or dependency update.
-if otool -L "$MACOS/cosmicR" | grep -q '@rpath/libdxilconv.dylib'; then
-  MSC_ROOT="$ROOT/out/research/macXenos/third_party"
-  cp "$MSC_ROOT/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib" "$MACOS/libdxilconv.dylib"
-  cp "$MSC_ROOT/metal-shader-converter/lib/libmetalirconverter.dylib" "$MACOS/libmetalirconverter.dylib"
+# Bundle the same shader converters selected by the build.
+linked_libraries="$(otool -L "$MACOS/cosmicR")"
+if [[ "${REQUIRE_METAL_CONVERTERS:-0}" == 1 || "$linked_libraries" == *libdxilconv.dylib* || "$linked_libraries" == *libmetalirconverter.dylib* ]]; then
+  cache_file="$BUILD/CMakeCache.txt"
+  if [[ -f "$cache_file" ]]; then
+    macxenos="$(sed -n 's/^COSMICR_MACXENOS:PATH=//p' "$cache_file")"
+    dxilconv="$(sed -n 's/^COSMICR_DXILCONV_LIB:FILEPATH=//p' "$cache_file")"
+    metalirconverter="$(sed -n 's/^COSMICR_METAL_IRCONVERTER_LIB:FILEPATH=//p' "$cache_file")"
+  fi
+  MSC_ROOT="${macxenos:-$ROOT/out/research/macXenos}/third_party"
+  dxilconv="${dxilconv:-$MSC_ROOT/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib}"
+  if [[ -z "${metalirconverter:-}" ]]; then
+    metalirconverter="$MSC_ROOT/metal-shader-converter/lib/libmetalirconverter.dylib"
+    if [[ -f /usr/local/lib/libmetalirconverter.dylib ]]; then
+      metalirconverter=/usr/local/lib/libmetalirconverter.dylib
+    fi
+  fi
+  if [[ ! -f "$dxilconv" || ! -r "$dxilconv" || ! -s "$dxilconv" ||
+        ! -f "$metalirconverter" || ! -r "$metalirconverter" || ! -s "$metalirconverter" ]]; then
+    printf 'package-app: both Metal shader converter libraries are required\n  libdxilconv.dylib: %s\n  libmetalirconverter.dylib: %s\n' \
+      "$dxilconv" "$metalirconverter" >&2
+    exit 1
+  fi
+  cp "$dxilconv" "$MACOS/libdxilconv.dylib"
+  cp "$metalirconverter" "$MACOS/libmetalirconverter.dylib"
 fi
 
 # Ship a self-contained ICD that points at Astris (absolute path already in trial-icd)

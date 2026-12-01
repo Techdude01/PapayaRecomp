@@ -2,16 +2,16 @@
 
 ## Current local pin — ReXGlue v0.11.0
 
-The parent repository pins `external/rexglue-sdk` to ReXGlue **`v0.11.0`** on branch **`v0.11.0-cosmicr`**, commit **`bc8bba88`** (`bc8bba885efc593d46057f7ca91822398157afe0`, `Port cosmicR runtime integration to ReXGlue v0.11.0`).
+The parent repository pins `external/rexglue-sdk` to ReXGlue **`v0.11.0`** on branch **`v0.11.0-cosmicr`**, commit **`8dcbbb38`** (`8dcbbb3871d199b4845ba3031ec13e80b598c027`, `apu/sdl3: match Xbox 360 256-sample hardware audio quantum`).
 
 | Field | Value |
 | --- | --- |
 | SDK version | `v0.11.0` |
 | Branch | `v0.11.0-cosmicr` |
-| Commit | `bc8bba885efc593d46057f7ca91822398157afe0` (`bc8bba88`) |
-| Commit subject | *Port cosmicR runtime integration to ReXGlue v0.11.0* |
+| Commit | `8dcbbb3871d199b4845ba3031ec13e80b598c027` (`8dcbbb38`) |
+| Commit subject | *apu/sdl3: match Xbox 360 256-sample hardware audio quantum* |
 
-> **Before publishing cosmicR publicly:** Ensure `v0.11.0-cosmicr` (`bc8bba88`) is pushed to the public ReXGlue fork referenced in `.gitmodules` so `git clone --recurse-submodules` works cleanly for external users.
+> **Before publishing cosmicR publicly:** Ensure `v0.11.0-cosmicr` (`8dcbbb38`) is pushed to the public ReXGlue fork referenced in `.gitmodules` so `git clone --recurse-submodules` works cleanly for external users.
 
 ## Previous local pin — 2026-11-20
 
@@ -184,7 +184,7 @@ Patch SHA-256: `0cee353f2c0c1eb3b07ad4e54cba52a981dda09453629cc25f5d733a9bcd03f0
 The SDK revision is unchanged. Candidate-only build/run identity and results are
 retained under `out/register-debug-gate-20261111/`; comparison uses the saved A
 per the user's November 11 instruction, not a new control run.
-The [candidate-only test](amazon-register-debug-20261111.md) showed no accepted
+The candidate-only test (archived) showed no accepted
 gain (12.5286 → 12.8206 ms mean); the flag remains off by default.
 
 Do not patch the SDK by hand-editing files under `external/` without recording

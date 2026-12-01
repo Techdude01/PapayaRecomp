@@ -21,6 +21,8 @@ Coalesced presents (`presentedTime == 0`) and dropped presents (`dropped_busy_sl
 
 ## Execution rules
 
+Use the target gameplay trace to identify what limits frame time. Prioritize changes by their expected impact on that bottleneck and confirm the gain with matched runs.
+
 - **Hidden vs visible timers:** Hidden benchmark runs must use finite timers; visible interactive runs must use unlimited duration (`--duration 0`).
 - **HUD:** Keep `show_fps = false` during performance runs so the guest debug overlay does not perturb results. Use `MTL_HUD_ENABLED=1` when an on-screen HUD is requested.
 - **Traced runs:** Metal System Traces and Instruments captures (`metal-native-1440p-encoder-trace`, `metal-native-1440p-gpu-frame*`) are diagnostic only, not clean A/B timing evidence.

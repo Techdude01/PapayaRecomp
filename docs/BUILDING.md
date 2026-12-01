@@ -36,8 +36,9 @@ Already cloned? `git submodule update --init --recursive`.
 1. **NativeXRenderer & DiligentCore:**
    ```sh
    git clone -b cosmicr-main https://github.com/Techdude01/NativeXRenderer.git external/nativex/NativeXRenderer
-   git clone --recursive https://github.com/DiligentGraphics/DiligentCore.git external/nativex/DiligentCore
+   git clone --recursive -b cosmicr https://github.com/Techdude01/DiligentCore.git external/nativex/DiligentCore
    ```
+   *(DiligentCore carries cosmicR's `AsyncSubmissionApple.mm` and Vulkan present-timing additions on branch `cosmicr`.)*
 2. **Apple Metal Shader Converter & `macXenos` (`dxilconv`):**
    - Install Apple's official [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) (installs to `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter*`, which CMake detects automatically).
    - Clone [`macXenos`](https://github.com/bourbonicfisky/macXenos) (and build `dxilconv`), then either place it at `out/research/macXenos` or pass `-DCOSMICR_MACXENOS=/path/to/macXenos` (and optionally `-DCOSMICR_DXILCONV_LIB=...` / `-DCOSMICR_METAL_IRCONVERTER_LIB=...`) to CMake.
@@ -147,8 +148,7 @@ MoltenVK, which is slower — see [dependencies.md](dependencies.md).
 
 The native renderer lives in `external/nativex/NativeXRenderer` (NativeX +
 Diligent). It is intentionally not vendored in this repository — supply it at
-`external/nativex/` with the revisions recorded in
-[`docs/dependencies.md`](dependencies.md) and `external/nativex/provenance.json`.
+`external/nativex/` with the revisions recorded in [`docs/dependencies.md`](dependencies.md).
 Without it, `add_subdirectory` in `CMakeLists.txt` fails at configure time.
 
 ## ReXGlue pin

@@ -3,7 +3,7 @@ name = "hd-textures"
 version = "0.1.0"
 description = "Add your description here"
 authors = [
-    { name = "Kushal Mamillapalli", email = "km6238@nyu.edu" }
+    { name = "cosmicR contributors" }
 ]
 requires-python = ">=3.12"
 dependencies = [

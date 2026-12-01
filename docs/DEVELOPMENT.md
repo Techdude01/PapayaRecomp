@@ -2,7 +2,7 @@
 
 ## Build the app
 
-Install CMake, Ninja, and the renderer dependencies in the [build guide](BUILDING.md). ReXGlue v0.11.0 requires Apple Clang 17 (Xcode 26) or LLVM Clang 20 or newer. The migration branch currently pins a local ReXGlue SDK commit. A fresh clone needs access to that commit before it can initialize the submodule.
+Install CMake, Ninja, and the renderer dependencies in the [build guide](BUILDING.md). ReXGlue v0.11.0 requires Apple Clang 17 (Xcode 26) or LLVM Clang 20 or newer. The `external/rexglue-sdk` submodule pins cosmicR's `v0.11.0-cosmicr` branch (`docs/rexglue-pin.md`).
 
 From the repository root, initialize the SDK and put your own extracted Xbox 360 copy in `game/`. [Game files and supported hash](GAME-FILES.md)
 

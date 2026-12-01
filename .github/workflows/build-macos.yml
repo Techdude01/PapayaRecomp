@@ -1,10 +1,6 @@
-# Builds a universal-ready macOS arm64 binary on every push and PR.
-#
-# BLOCKED: this cannot go green until the ReXGlue pin is published. The
-# submodule points at commit 28ca7d9 on branch investigate/ben-head-defect,
-# which is not reachable from rexglue/rexglue-sdk's origin/main. See
-# docs/rexglue-pin.md. Until that branch has a fetchable remote, the
-# submodule step below fails by design - it is not an unrelated flake.
+# Builds a macOS arm64 binary and verifies the CMake configure guard on push/PR.
+# Requires external/rexglue-sdk's pinned commit (v0.11.0-cosmicr) to be pushed
+# to the fork referenced in .gitmodules; see docs/rexglue-pin.md.
 name: build-macos
 
 on:

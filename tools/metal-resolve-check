@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+cmake --build --preset mac-arm64-release
+tools/metal-test native_metal_resolve_sampling_test native_metal_write_watch_test native_metal_guest_test --no-build
+tools/package-app

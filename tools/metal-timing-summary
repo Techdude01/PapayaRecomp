@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Summarize managed Metal diagnostic wall/GPU timings, never benchmark them."""
+from collections import deque
 import argparse
 import json
 import statistics
@@ -61,23 +62,32 @@ def gpu_streams(diagnostics, selected):
             "note": "Envelope union is not GPU busy time; completion spacing is not displayed FPS."}
 
 
-def summarize(run: Path, skip: int, tail: int = 0):
+def summarize(run: Path, skip: int, tail: int = 0, min_draws: int = 0):
     diagnostics = run / "diagnostics"
-    rows = [json.loads(line) for line in (diagnostics / "frame-timing.jsonl").read_text().splitlines()]
-    completed = [row for row in rows if row["complete_present"]]
-    selected = []
-    captures = 0
-    for row in completed[skip:]:
-        p = diagnostics / f"present-{row['last_sequence']}" / "present-timing.json"
-        present = json.loads(p.read_text()) if p.exists() else {}
-        if present.get("window_capture_wait_ms", 0) > 0:
-            captures += 1
-            continue
-        selected.append((row, present))
+    selected = deque(maxlen=tail or None)
+    completed = incomplete = captures = low_draws = 0
+    with (diagnostics / "frame-timing.jsonl").open() as frames:
+        for line in frames:
+            row = json.loads(line)
+            if not row["complete_present"]:
+                incomplete += 1
+                continue
+            completed += 1
+            if completed <= skip:
+                continue
+            p = diagnostics / f"present-{row['last_sequence']}" / "present-timing.json"
+            present = json.loads(p.read_text()) if p.exists() else {}
+            if present.get("window_capture_wait_ms", 0) > 0:
+                captures += 1
+                continue
+            if min_draws and row.get("calls", {}).get("draw", 0) < min_draws:
+                low_draws += 1
+                continue
+            selected.append((row, present))
     if not selected:
+        if min_draws:
+            raise ValueError(f"no eligible complete intervals with at least {min_draws} draws")
         raise ValueError("no complete intervals after skip/capture exclusions")
-    if tail:
-        selected = selected[-tail:]
 
     def stats(values):
         values = list(values)
@@ -89,9 +99,10 @@ def summarize(run: Path, skip: int, tail: int = 0):
     present_keys = {k for _, p in selected for k in p if k.endswith("_ms")}
     return {
         "run": str(run), "diagnostic_not_benchmark": True,
-        "completed_presents": len(completed), "selected_intervals": len(selected),
+        "completed_presents": completed, "selected_intervals": len(selected),
         "skipped_initial_presents": skip, "excluded_window_captures": captures,
-        "incomplete_records": len(rows) - len(completed),
+        "minimum_draws": min_draws, "excluded_low_draw_intervals": low_draws,
+        "incomplete_records": incomplete,
         "interval_ms": stats(intervals), "aggregate_guest_present_fps": 1000 / statistics.mean(intervals),
         "cpu_wall_ms_inclusive": wall,
         "outside_executor_ms": stats(r["outside_executor_ms"] for r, _ in selected),
@@ -115,7 +126,8 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("--skip", type=int, default=5, help="exclude initial complete Presents (default 5)")
     parser.add_argument("--tail", type=int, default=0, help="select final N eligible intervals (default all)")
+    parser.add_argument("--min-draws", type=int, default=0, help="require at least N draw calls per interval (default disabled)")
     args = parser.parse_args()
-    if args.skip < 0 or args.tail < 0:
-        parser.error("--skip and --tail must be nonnegative")
-    print(json.dumps(summarize(args.run, args.skip, args.tail), indent=2))
+    if args.skip < 0 or args.tail < 0 or args.min_draws < 0:
+        parser.error("--skip, --tail, and --min-draws must be nonnegative")
+    print(json.dumps(summarize(args.run, args.skip, args.tail, args.min_draws), indent=2))

@@ -14,11 +14,9 @@ Mesa upstream: <https://gitlab.freedesktop.org/mesa/mesa>. License authority: <h
 ## Optional spatial FSR presenter
 
 Local checkpoint limitation: the exact accepted KosmicKrisp artifact is still
-a separately supplied ignored build input. The current development helper
-`tools/build-kosmickrisp` is held out of the verified checkpoint workflow: its
-staging destination differs from the pin resolver's artifact path. Restore
+a separately supplied ignored build input. Restore
 the recorded artifact to the path in `tools/kosmickrisp-pin.json` and verify
-its hash; do not treat the helper or the driver pin as proof of a complete
+its hash; do not treat the driver pin as proof of a complete
 fresh-machine build recipe. No driver binary is committed here.
 
 `external/rexglue-sdk/cmake/rexglue_fidelityfx.cmake` owns the FidelityFX pin and official integration. The Vulkan spatial `present_effect=fsr` path selects EASU upsampling and RCAS sharpening; it is not temporal FSR2/FSR3. `present_effect=metalfx` is **only an alias for FSR** in `src/ui/presenter.cpp:119`, not Apple's native MetalFX. No MetalFX implementation or performance claim is implied. Runtime effect/pass-count and physical swapchain-size verification are required; build enablement alone is not execution evidence.
@@ -29,7 +27,7 @@ The first official macOS build with the option ON failed because the pinned temp
 
 - Default `vulkan_driver`: **`kosmickrisp`**. KosmicKrisp is the **only performance baseline** going forward; historical MoltenVK cross-checks are not comparative optimization evidence.
 - Manual compatibility override: **`--vulkan_driver=moltenvk`**. This never attempts KosmicKrisp first.
-- The default KosmicKrisp artifact is resolved by `tools/driver_pin.py` against `tools/kosmickrisp-pin.json`. Missing or changed pinned bytes stop packaging instead of silently selecting an older local/installed driver. An explicit `KOSMICKRISP_LIB` override remains available for manual work; managed runs replace it with the pin, record the pin and reject a different packaged hash/runtime revision. The ICD is regenerated from the selected artifact, so stale ICD environment settings cannot undo this selection. Runtime MoltenVK initialization fallback remains unchanged. `tools/build-kosmickrisp` requires source HEAD at the pinned revision; rebuilding different bytes requires explicit pin review rather than silently replacing the accepted artifact.
+- The default KosmicKrisp artifact is resolved by `tools/driver_pin.py` against `tools/kosmickrisp-pin.json`. Missing or changed pinned bytes stop packaging instead of silently selecting an older local/installed driver. An explicit `KOSMICKRISP_LIB` override remains available for manual work; managed runs replace it with the pin, record the pin and reject a different packaged hash/runtime revision. The ICD is regenerated from the selected artifact, so stale ICD environment settings cannot undo this selection. Runtime MoltenVK initialization fallback remains unchanged. Rebuilding different bytes requires explicit pin review rather than silently replacing the accepted artifact.
 - If the KosmicKrisp manifest is missing, or instance/device/provider initialization fails, destroy the failed runtime and retry MoltenVK once. Emit one clear fallback line: `KosmicKrisp unavailable (<reason>); falling back to MoltenVK`. If MoltenVK also fails, initialization remains a failure; do not fake success.
 - Both loader environment variables (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`) are replaced for a manual override/fallback, so stale KosmicKrisp selection cannot defeat recovery.
 - The existing MoltenVK-only async-submit setting stays unchanged. It is not a KosmicKrisp performance knob.
