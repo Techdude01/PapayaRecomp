@@ -49,6 +49,7 @@
 #include "native_metal_scale.h"
 #include "native_metal_settings.h"
 #include "native_x_renderer_ben10.h"
+#include "save_history.h"
 #include "settings_launch_overrides.h"
 
 namespace cosmic {
@@ -74,10 +75,12 @@ class CosmicSettings final : public rex::SettingOwner {
   REX_SETTING(std::string, initial_game_data_root, "",
               "[App] Developer launcher folder hint; does not lock the user's Game Files selector");
   REX_SETTING(std::string, backend, "vulkan",
-              "[App] Native renderer backend: vulkan, or explicitly opted-in experimental Metal",
+              "[App] Native renderer backend: metal or vulkan",
               rex::Allowed("vulkan", "metal"));
   REX_SETTING(bool, metal_guest, false,
-              "[App] Experimental authentic guest Metal executor; fails on unsupported contracts");
+              "[App] Native guest Metal executor; fails on unsupported contracts");
+  REX_SETTING(bool, save_auto_history, true,
+              "[App] Automatically archive checkpoint saves to <user_root>/save-history");
 
   // --- [App / Perf Plumbing] (Metal submission/resolve optimizations; visually neutral) ---
   REX_SETTING(std::string, metal_perf_profile, "full",
@@ -117,6 +120,12 @@ class CosmicSettings final : public rex::SettingOwner {
               "[Diag] Test native presenter handoff and Xenos restoration on startup");
   REX_SETTING(bool, test_ben10_d3d_hooks, false,
               "[Diag] Enable Ben 10 D3D entry point hooks and telemetry validation");
+  REX_SETTING(std::string, capture_frame_path, "",
+              "[Diag] Write lossless PPM of the presented Metal frame at capture_frame_index");
+  REX_SETTING(rex::u32, capture_frame_index, 0,
+              "[Diag] 1-based Metal present index to capture (0 = disabled)");
+  REX_SETTING(bool, capture_frame_exit, false,
+              "[Diag] Request clean shutdown after capture_frame_path is written");
 };
 
 }  // namespace cosmic
@@ -125,6 +134,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
  public:
   CosmicDestructApp() : rex::app::TitleApp("cosmic_destruct", kPPCImageConfig) {}
   ~CosmicDestructApp() override {
+    save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     StopMetalProducer();
     REX_SETTINGS().Unregister(cosmic_settings_);
@@ -227,6 +237,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
     // Pre-seed kRestart settings (refresh rate, standalone gpu.driver, vsync) from saved user
     // preferences at kTitle layer so CLI/env overrides still win, and saved values take effect on first launch.
+    bool saved_vulkan = false;
+    bool saved_metal_standalone = true;
     if (const char* home = std::getenv("HOME")) {
       const auto config_path =
           std::filesystem::path(home) / "Library/Application Support/cosmicR/config.toml";
@@ -234,8 +246,6 @@ class CosmicDestructApp : public rex::app::TitleApp {
         try {
           std::ifstream in(config_path);
           std::string line;
-          bool saved_vulkan = false;
-          bool saved_metal_standalone = false;
           while (std::getline(in, line)) {
             if (line.find("frame_rate_mode") != std::string::npos) {
               if (line.find("240") != std::string::npos) {
@@ -254,9 +264,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
                 saved_vulkan = true;
               }
             } else if (line.find("metal_standalone") != std::string::npos) {
-              if (line.find("true") != std::string::npos) {
-                saved_metal_standalone = true;
-              }
+              saved_metal_standalone = (line.find("false") == std::string::npos);
             } else if (line.find("vsync") != std::string::npos &&
                        line.find("gpu") == std::string::npos) {
               if (line.find("false") != std::string::npos) {
@@ -266,20 +274,30 @@ class CosmicDestructApp : public rex::app::TitleApp {
               }
             }
           }
-          if (saved_metal_standalone && !saved_vulkan) {
-            bool driver_forced_by_caller = false;
-            if (auto drv = settings.Find("gpu.driver");
-                drv && (*drv)->GetLayer() >= rex::SettingLayer::kEnvironment &&
-                (*drv)->GetText() != "none") {
-              driver_forced_by_caller = true;
-            }
-            if (!driver_forced_by_caller) {
-              (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver", "none");
-              (void)settings.SetText(rex::SettingLayer::kTitle, "native_metal.standalone", "true");
-            }
-          }
         } catch (...) {
         }
+      }
+    }
+    if (saved_metal_standalone && !saved_vulkan) {
+      bool opted_out_by_caller = false;
+      if (auto drv = settings.Find("gpu.driver");
+          drv && (*drv)->GetLayer() >= rex::SettingLayer::kEnvironment &&
+          (*drv)->GetText() != "none") {
+        opted_out_by_caller = true;
+      }
+      if (auto sa = settings.Find("native_metal.standalone");
+          sa && (*sa)->GetLayer() >= rex::SettingLayer::kEnvironment &&
+          ((*sa)->GetText() == "false" || (*sa)->GetText() == "0")) {
+        opted_out_by_caller = true;
+      }
+      if (auto bk = settings.Find("cosmic.backend");
+          bk && (*bk)->GetLayer() >= rex::SettingLayer::kEnvironment &&
+          (*bk)->GetText() == "vulkan") {
+        opted_out_by_caller = true;
+      }
+      if (!opted_out_by_caller) {
+        (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver", "none");
+        (void)settings.SetText(rex::SettingLayer::kTitle, "native_metal.standalone", "true");
       }
     }
     return rex::Ok();
@@ -429,6 +447,11 @@ class CosmicDestructApp : public rex::app::TitleApp {
       }
       uint32_t cur_w = 0, cur_h = 0, cur_log_w = 0, cur_log_h = 0;
       cosmic::launcher::GetWindowSizes(ns_window, cur_w, cur_h, cur_log_w, cur_log_h);
+      metal_expected_width_ = 0;
+      metal_expected_height_ = 0;
+      const bool lock_capture_drawable =
+          !cosmic_settings_.capture_frame_path.Get().empty() ||
+          cosmic_settings_.capture_frame_index.Get() > 0 || HiddenWindowEnabled();
 
       const double requested_scale = ReadDoubleSetting("nxr.resolution_scale", 0.0);
       double effective_scale = requested_scale;
@@ -476,8 +499,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
       }
 
       if (target_w && target_h) {
-        metal_expected_width_ = target_w;
-        metal_expected_height_ = target_h;
+        if (lock_capture_drawable) {
+          metal_expected_width_ = target_w;
+          metal_expected_height_ = target_h;
+        }
         if (cur_w && cur_h && cur_log_w && cur_log_h) {
           cosmic::launcher::SetWindowLogicalSize(
               ns_window,
@@ -489,8 +514,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
         cosmic::launcher::GetWindowSizes(ns_window, cur_w, cur_h, cur_log_w, cur_log_h);
       }
 
-      const uint32_t init_w = metal_expected_width_ ? metal_expected_width_ : cur_w;
-      const uint32_t init_h = metal_expected_height_ ? metal_expected_height_ : cur_h;
+      const uint32_t init_w = metal_expected_width_
+                                  ? metal_expected_width_
+                                  : (cur_w ? cur_w : (target_w ? target_w : 1280u));
+      const uint32_t init_h = metal_expected_height_
+                                  ? metal_expected_height_
+                                  : (cur_h ? cur_h : (target_h ? target_h : 720u));
       const auto scale_label = [](uint32_t s) -> const char* {
         if (s == 3u) return "3x (4K)";
         if (s == 2u) return "2x (1440p)";
@@ -777,13 +806,55 @@ class CosmicDestructApp : public rex::app::TitleApp {
               std::vector<uint8_t> bgra;
               cosmic::metal::TemporalInputs temporal_inputs{};
               const bool has_temporal = metal_guest_.GetTemporalInputs(temporal_inputs);
+              const uint32_t capture_idx = cosmic_settings_.capture_frame_index.Get();
+              const std::string capture_path_str = cosmic_settings_.capture_frame_path.Get();
+              const uint64_t next_present = metal_backend_.statistics().submitted + 1;
+              std::filesystem::path capture_file;
+              if (capture_idx > 0 && !capture_path_str.empty() && next_present == capture_idx &&
+                  !capture_armed_.load(std::memory_order_acquire)) {
+                capture_file = std::filesystem::path(capture_path_str);
+                if (!capture_file.parent_path().empty()) {
+                  std::error_code ec;
+                  std::filesystem::create_directories(capture_file.parent_path(), ec);
+                }
+              }
               auto result = metal_backend_.PresentQuad(
                   fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox, bgra,
-                  std::filesystem::path(), error, &front, front_texture, guest_frame,
+                  capture_file, error, &front, front_texture, guest_frame,
                   has_temporal ? &temporal_inputs : nullptr);
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();
+                if (!capture_file.empty()) {
+                  capture_armed_.store(true, std::memory_order_release);
+                  if (cosmic_settings_.capture_frame_exit.Get()) {
+                    std::error_code ec;
+                    for (int wait_i = 0; wait_i < 500; ++wait_i) {
+                      (void)metal_backend_.Poll();
+                      if (std::filesystem::exists(capture_file, ec)) break;
+                      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    if (std::filesystem::exists(capture_file, ec)) {
+                      capture_logged_.store(true, std::memory_order_release);
+                      REXLOG_INFO("[COSMIC_CAPTURE] Saved frame {} -> {}", capture_idx,
+                                  capture_file.string());
+                    } else {
+                      REXLOG_WARN("[COSMIC_CAPTURE] Timed out waiting for frame {} -> {}",
+                                  capture_idx, capture_file.string());
+                    }
+                    RequestShutdown();
+                  }
+                }
+              }
+              if (capture_armed_.load(std::memory_order_acquire) &&
+                  !capture_logged_.load(std::memory_order_acquire) && !capture_path_str.empty()) {
+                (void)metal_backend_.Poll();
+                std::error_code ec;
+                if (std::filesystem::exists(capture_path_str, ec)) {
+                  capture_logged_.store(true, std::memory_order_release);
+                  REXLOG_INFO("[COSMIC_CAPTURE] Saved frame {} -> {}", capture_idx,
+                              capture_path_str);
+                }
               }
               const auto display = metal_backend_.displayMetrics(1.0);
               metal_guest_.SetDisplayStats(display.fps, display.frame_time_ms, display.presented,
@@ -1187,10 +1258,15 @@ class CosmicDestructApp : public rex::app::TitleApp {
           &corr_state);
     }
 
+    if (cosmic_settings_.save_auto_history.Get()) {
+      save_history_watcher_.Start(REX_PATHS().user_root.Get());
+    }
+
     return rex::Ok();
   }
 
   void OnShutdown() override {
+    save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
@@ -1308,6 +1384,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
       std::string line;
       bool hd_textures_enabled = false;
       bool hd_texture_dump_enabled = false;
+      bool saw_metal_backend = false;
+      bool saw_metal_standalone = false;
       std::string hd_texture_pack_dir;
       auto extract_quoted = [](const std::string& ln) -> std::string {
         const size_t eq = ln.find('=');
@@ -1322,6 +1400,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
       while (std::getline(in, line)) {
         if (line.find("graphics_backend") != std::string::npos) {
           if (line.find("metal") != std::string::npos) {
+            saw_metal_backend = true;
             cosmic::settings::ApplySavedLaunchFlag("nxr.enabled", "true");
             cosmic::settings::ApplySavedLaunchFlag("cosmic.backend", "metal");
             cosmic::settings::ApplySavedLaunchFlag("cosmic.metal_guest", "true");
@@ -1349,7 +1428,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
             setenv("MTL_HUD_ENABLED", "0", 1);
           }
         } else if (line.find("metal_msaa") != std::string::npos) {
-          if (line.find("2") != std::string::npos)
+          if (line.find("4") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.msaa", "4");
+          else if (line.find("2") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.msaa", "2");
           else if (line.find("1") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.msaa", "1");
@@ -1364,6 +1445,16 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "1");
           else
             cosmic::settings::ApplySavedLaunchFlag("native_metal.shadow_scale", "0");
+        } else if (line.find("metal_fxaa") != std::string::npos) {
+          if (line.find("true") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.fxaa", "true");
+          else if (line.find("false") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.fxaa", "false");
+        } else if (line.find("metal_half_res_lights") != std::string::npos) {
+          if (line.find("true") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.half_res_lights", "true");
+          else if (line.find("false") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.half_res_lights", "false");
         } else if (line.find("metal_fx_temporal") != std::string::npos) {
           if (line.find("true") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx_temporal", "true");
@@ -1375,10 +1466,57 @@ class CosmicDestructApp : public rex::app::TitleApp {
           else if (line.find("false") != std::string::npos)
             cosmic::settings::ApplySavedLaunchFlag("native_metal.metalfx", "false");
         } else if (line.find("metal_standalone") != std::string::npos) {
+          saw_metal_standalone = true;
           if (line.find("true") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "true");
           } else if (line.find("false") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "false");
+          }
+        } else if (line.find("metal_anisotropy") != std::string::npos) {
+          const size_t eq = line.find('=');
+          if (eq != std::string::npos) {
+            try {
+              const int val = std::clamp(std::stoi(line.substr(eq + 1)), 0, 16);
+              cosmic::settings::ApplySavedLaunchFlag("native_metal.anisotropy", std::to_string(val));
+            } catch (...) {
+            }
+          }
+        } else if (line.find("metal_cas_sharpness") != std::string::npos) {
+          const size_t eq = line.find('=');
+          if (eq != std::string::npos) {
+            try {
+              const int val = std::clamp(std::stoi(line.substr(eq + 1)), 0, 100);
+              cosmic::settings::ApplySavedLaunchFlag("native_metal.cas_sharpness", std::to_string(val));
+            } catch (...) {
+            }
+          }
+        } else if (line.find("fullscreen") != std::string::npos) {
+          if (line.find("true") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("ui.fullscreen", "true");
+          else if (line.find("false") != std::string::npos)
+            cosmic::settings::ApplySavedLaunchFlag("ui.fullscreen", "false");
+        } else if (line.find("vsync") != std::string::npos) {
+          if (line.find("true") != std::string::npos) {
+            cosmic::settings::ApplySavedLaunchFlag("gpu.vsync", "true");
+            cosmic::settings::ApplySavedLaunchFlag("nxr.present_mode", "vsync");
+          } else if (line.find("false") != std::string::npos) {
+            cosmic::settings::ApplySavedLaunchFlag("gpu.vsync", "false");
+            cosmic::settings::ApplySavedLaunchFlag("nxr.present_mode", "mailbox");
+          }
+        } else if (line.find("output_width") != std::string::npos ||
+                   line.find("output_height") != std::string::npos) {
+          const size_t eq = line.find('=');
+          if (eq != std::string::npos) {
+            try {
+              const int val = std::stoi(line.substr(eq + 1));
+              if (val > 0) {
+                const char* key = line.find("output_width") != std::string::npos
+                                      ? "ui.window_width"
+                                      : "ui.window_height";
+                cosmic::settings::ApplySavedLaunchFlag(key, std::to_string(val));
+              }
+            } catch (...) {
+            }
           }
         } else if (line.find("audio_mute") != std::string::npos) {
           if (line.find("true") != std::string::npos)
@@ -1406,6 +1544,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "0");
           }
         }
+      }
+      if (saw_metal_backend && !saw_metal_standalone) {
+        cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "true");
       }
       if (hd_textures_enabled) {
         const std::filesystem::path dir = hd_texture_pack_dir.empty()
@@ -1671,4 +1812,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
   std::shared_ptr<MetalSchedule> metal_schedule_;
   std::optional<std::chrono::steady_clock::time_point> metal_completed_at_;
   std::unique_ptr<cosmic::launcher::Host> launcher_;
+  cosmic::saves::SaveHistoryWatcher save_history_watcher_;
+  std::atomic<bool> capture_armed_{false};
+  std::atomic<bool> capture_logged_{false};
 };

@@ -31,14 +31,16 @@ class NativeMetalSettings final : public rex::SettingOwner {
   REX_SETTING(rex::u32, shadow_scale, 0,
               "[App-Override] Shadow map (1024x1024 depth) scale override (0=auto up to 2x, 1=1x, 2=2x, 3=3x)");
   REX_SETTING(rex::u32, msaa, 0,
-              "[App-Override] Native Metal MSAA override (0=guest, 1=1x, 2=2x)");
+              "[App-Override] Native Metal MSAA override (0=auto, 1=1x, 2=2x, 4=4x)");
+  REX_SETTING(bool, fxaa, false,
+              "[App-Override] Apply FXAA 3.11 post-process anti-aliasing in PresentQuad");
   REX_SETTING(rex::u32, anisotropy, 16,
               "[App-Override] Forced anisotropic filtering level for linear mipmapped textures (0=guest, 1..16)");
   REX_SETTING(bool, metalfx, false,
               "[App-Override] Use Apple MetalFX Spatial Scaler (MTLFXSpatialScaler) in PresentQuad when upscaling to display/1440p");
   REX_SETTING(bool, metalfx_temporal, false,
               "[App-Override] Use Apple MetalFX Temporal Scaler (MTLFXTemporalScaler) with depth, Halton jitter, and camera motion vectors when MetalFX is enabled");
-  REX_SETTING(rex::u32, cas_sharpness, 50,
+  REX_SETTING(rex::u32, cas_sharpness, 0,
               "[App-Override] Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
 
   // --- [App / Host] (architecture & disk cache) ---

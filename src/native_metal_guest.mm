@@ -623,6 +623,9 @@ struct GuestExecutor::Impl {
   static ClearedEdram::Layout EdramLayout(const GuestSurface& s) {
     return {s.edram_base(),s.pitch(),s.msaa(),s.depth};
   }
+  ClearedEdram::Layout GuestEdramLayout(const GuestSurface& raw_s) const {
+    return EdramLayout(msaa_override == 4u ? raw_s : EffectiveSurface(raw_s));
+  }
   bool RecordColorClear(const GuestSurface& s,id<MTLTexture> t,Rect r,const std::array<float,4>& color,std::string& error) {
     // UNORM endpoints have an exact representation, independent of rounding.
     if(fast_path && !retain_all) {
@@ -639,7 +642,7 @@ struct GuestExecutor::Impl {
           exact &= float(byte) == scaled;
           value |= byte << (channel * 8);
         }
-        cleared_edram.Update(EdramLayout(EffectiveSurface(s)), r.x, r.y, r.width, r.height,
+        cleared_edram.Update(GuestEdramLayout(s), r.x, r.y, r.width, r.height,
                              exact, value);
       }
       return true;
@@ -681,13 +684,18 @@ struct GuestExecutor::Impl {
     if (!fast_path || retain_all) return 2u;
     if (msaa_override == 1u) return 0u;  // xenos::MsaaSamples::k1X
     if (msaa_override == 2u) return 1u;  // xenos::MsaaSamples::k2X
-    return (render_scale >= 2u || GetNativeMetalSettings().metalfx.Get()) ? 0u : 1u;
+    if (msaa_override == 4u) return 2u;  // xenos::MsaaSamples::k4X
+    return GetNativeMetalSettings().metalfx.Get() ? 0u : 1u;
   }
 
   GuestSurface EffectiveSurface(GuestSurface s) const {
     if (!s) return s;
-    const uint32_t max_msaa = EffectiveMaxMsaaEnum();
     const uint32_t cur_msaa = (s.surface_info >> 16) & 3u;
+    if (fast_path && !retain_all && msaa_override == 4u && cur_msaa == 1u) {
+      s.surface_info = (s.surface_info & ~(3u << 16)) | (2u << 16);
+      return s;
+    }
+    const uint32_t max_msaa = EffectiveMaxMsaaEnum();
     if (cur_msaa > max_msaa) {
       s.surface_info = (s.surface_info & ~(3u << 16)) | (max_msaa << 16);
     }
@@ -896,7 +904,7 @@ struct GuestExecutor::Impl {
       if(result.pending||result.passing_samples){
         if(!fast_path || retain_all || track_msaa_clear_aliases) {
           timing::Scope edram_scope(timing::EdramUpdates);
-          cleared_edram.Update(EdramLayout(s),0,0,eff_rs.GuestCoord(uint32_t(target.width)),eff_rs.GuestCoord(uint32_t(target.height)),false);
+          cleared_edram.Update(GuestEdramLayout(c.surfaces[4]),0,0,eff_rs.GuestCoord(uint32_t(target.width)),eff_rs.GuestCoord(uint32_t(target.height)),false);
         }
       }
       if(query_active) {
@@ -914,7 +922,7 @@ struct GuestExecutor::Impl {
       target=Target(s0,error);if(!target)return false;
       uint32_t known_color;
       if (track_msaa_clear_aliases &&
-          cleared_edram.ReadUniformColor(EdramLayout(s0), draw_rs.GuestCoord(uint32_t(target.width)),
+          cleared_edram.ReadUniformColor(GuestEdramLayout(c.surfaces[0]), draw_rs.GuestCoord(uint32_t(target.width)),
                                         draw_rs.GuestCoord(uint32_t(target.height)), known_color)) {
         std::array<float,4> color;
         for (unsigned i = 0; i < color.size(); ++i)
@@ -1048,12 +1056,12 @@ struct GuestExecutor::Impl {
     }
     if (track_msaa_clear_aliases) {
       const RenderScale drs{draw_scale};
-      cleared_edram.Update(EdramLayout(s0), 0, 0, drs.GuestCoord(uint32_t(target.width)),
+      cleared_edram.Update(GuestEdramLayout(c.surfaces[0]), 0, 0, drs.GuestCoord(uint32_t(target.width)),
                            drs.GuestCoord(uint32_t(target.height)), false);
       if (depth_tex) {
         const auto ds = EffectiveSurface(c.surfaces[4]);
         const RenderScale ds_rs{SurfaceScale(TiledSurface(ds))};
-        cleared_edram.Update(EdramLayout(ds), 0, 0, ds_rs.GuestCoord(uint32_t(depth_tex.width)),
+        cleared_edram.Update(GuestEdramLayout(c.surfaces[4]), 0, 0, ds_rs.GuestCoord(uint32_t(depth_tex.width)),
                              ds_rs.GuestCoord(uint32_t(depth_tex.height)), false);
       }
     }
@@ -1193,6 +1201,7 @@ struct GuestExecutor::Impl {
         target->last_resolve_sequence = sequence;
         target->dirty_by_cpu = false;
       }
+      target->half_res_light = from_half_res_light;
       auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
       if(!resolve_guest_buffer){error="GPU resolve guest-memory mapping failed";return false;}
       auto offset_key=std::make_tuple(uint32_t(dx),uint32_t(dy),pitch,uint32_t(w),uint32_t(h));
@@ -2241,7 +2250,15 @@ struct GuestExecutor::Impl {
   }
 };
 GuestExecutor::GuestExecutor():impl_(std::make_unique<Impl>()){}
-GuestExecutor::~GuestExecutor()=default;
+GuestExecutor::~GuestExecutor() {
+  if (impl_) {
+    std::string error = impl_->last_error;
+    impl_->deferred_clears.MaterializeAll(ClearMaterializeReason::kShutdownOrReset, error);
+    impl_->deferred_clears.SetMaterializeCallback({});
+    impl_->submission.Drain(error);
+  }
+  impl_.reset();
+}
 bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::path& dir,std::string& error) {
   impl_->RefreshFrameSettings();
   impl_->submission.constant_ring_bytes = GetNativeMetalSettings().small_constant_ring.Get()
@@ -2249,9 +2266,14 @@ bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::p
   if(!device||!queue||dir.empty()){error="guest executor requires lifecycle device/queue and run directory";return false;}
   impl_->device=(__bridge id<MTLDevice>)device;impl_->queue=(__bridge id<MTLCommandQueue>)queue;
   if(impl_->queue.device!=impl_->device){error="guest queue/device mismatch";return false;}
-  impl_->deferred_clears.SetMaterializeCallback([this](const PendingClearEntry& entry, ClearMaterializeReason reason, std::string& err) -> bool {
+  Impl* impl = impl_.get();
+  impl_->deferred_clears.SetMaterializeCallback([impl](const PendingClearEntry& entry, ClearMaterializeReason reason, std::string& err) -> bool {
     (void)reason;
-    auto command = BatchCommand(impl_->queue);
+    if (!impl || !impl->queue) {
+      err = "Metal queue unavailable during clear materialization";
+      return false;
+    }
+    auto command = BatchCommand(impl->queue);
     if (!command) { err = "BatchCommand failed during clear materialization"; return false; }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     if (entry.is_depth_stencil) {
@@ -2278,13 +2300,13 @@ bool GuestExecutor::Initialize(void* device,void* queue,const std::filesystem::p
     }
     auto encoder = [command renderCommandEncoderWithDescriptor:pass];
     if (!encoder) { err = "Standalone clear materialization encoder failed"; return false; }
-    if (impl_->census && impl_->census->IsEnabled()) {
+    if (impl->census && impl->census->IsEnabled()) {
       AttachmentSignature sig{};
       sig.width = entry.width; sig.height = entry.height; sig.sample_count = entry.sample_count;
-      impl_->census->LabelEncoder(encoder, EncoderRole::kClear, sig);
-      impl_->census->RecordEncoderStart(impl_->timing_frame, EncoderKind::kRender, EncoderRole::kClear,
+      impl->census->LabelEncoder(encoder, EncoderRole::kClear, sig);
+      impl->census->RecordEncoderStart(impl->timing_frame, EncoderKind::kRender, EncoderRole::kClear,
                                         EncoderBreakReason::kFullClear, ClearEligibility::kFullAttachment, sig);
-      impl_->census->NoteDeferredClearMaterialized(impl_->timing_frame);
+      impl->census->NoteDeferredClearMaterialized(impl->timing_frame);
     }
     [encoder endEncoding];
     return true;

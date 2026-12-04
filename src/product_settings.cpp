@@ -18,7 +18,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 18> kDefinitions{{
+constexpr std::array<Definition, 22> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -30,8 +30,12 @@ constexpr std::array<Definition, 18> kDefinitions{{
     {Field::GraphicsBackend, "graphics_backend", "Graphics backend", ApplyPolicy::RestartGame},
     {Field::MetalMsaa, "metal_msaa", "Native Metal MSAA", ApplyPolicy::RestartGame},
     {Field::MetalShadowScale, "metal_shadow_scale", "Shadow Scale", ApplyPolicy::RestartGame},
+    {Field::MetalAnisotropy, "metal_anisotropy", "Anisotropic Filtering", ApplyPolicy::RestartGame},
+    {Field::MetalCasSharpness, "metal_cas_sharpness", "CAS Sharpening", ApplyPolicy::RestartGame},
+    {Field::MetalFxaa, "metal_fxaa", "Native Metal FXAA", ApplyPolicy::RestartGame},
     {Field::MetalFx, "metal_fx", "Apple MetalFX Spatial", ApplyPolicy::RestartGame},
     {Field::MetalFxTemporal, "metal_fx_temporal", "MetalFX Temporal", ApplyPolicy::RestartGame},
+    {Field::MetalHalfResLights, "metal_half_res_lights", "Lighting Quality", ApplyPolicy::RestartGame},
     {Field::MetalStandalone, "metal_standalone", "Direct Metal (No Xenos)", ApplyPolicy::RestartApplication},
     {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
     {Field::HdTextures, "hd_textures", "HD Texture Pack", ApplyPolicy::RestartGame},
@@ -52,8 +56,12 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::GraphicsBackend: return a.graphics_backend == b.graphics_backend;
     case Field::MetalMsaa: return a.metal_msaa == b.metal_msaa;
     case Field::MetalShadowScale: return a.metal_shadow_scale == b.metal_shadow_scale;
+    case Field::MetalAnisotropy: return a.metal_anisotropy == b.metal_anisotropy;
+    case Field::MetalCasSharpness: return a.metal_cas_sharpness == b.metal_cas_sharpness;
+    case Field::MetalFxaa: return a.metal_fxaa == b.metal_fxaa;
     case Field::MetalFx: return a.metal_fx == b.metal_fx;
     case Field::MetalFxTemporal: return a.metal_fx_temporal == b.metal_fx_temporal;
+    case Field::MetalHalfResLights: return a.metal_half_res_lights == b.metal_half_res_lights;
     case Field::MetalStandalone: return a.metal_standalone == b.metal_standalone;
     case Field::AudioMute: return a.audio_mute == b.audio_mute;
     case Field::HdTextures: return a.hd_textures == b.hd_textures;
@@ -180,8 +188,12 @@ std::string Serialize(const Values& v) {
                    {"graphics_backend", BackendName(v.graphics_backend)},
                    {"metal_msaa", int(v.metal_msaa)},
                    {"metal_shadow_scale", int(v.metal_shadow_scale)},
+                   {"metal_anisotropy", v.metal_anisotropy},
+                   {"metal_cas_sharpness", v.metal_cas_sharpness},
+                   {"metal_fxaa", v.metal_fxaa},
                    {"metal_fx", v.metal_fx},
                    {"metal_fx_temporal", v.metal_fx_temporal},
+                   {"metal_half_res_lights", v.metal_half_res_lights},
                    {"metal_standalone", v.metal_standalone},
                    {"audio_mute", v.audio_mute},
                    {"hd_textures", v.hd_textures},
@@ -259,7 +271,8 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   if (msaa_val == 0) candidate.metal_msaa = MetalMsaa::Auto;
   else if (msaa_val == 1) candidate.metal_msaa = MetalMsaa::Msaa1x;
   else if (msaa_val == 2) candidate.metal_msaa = MetalMsaa::Msaa2x;
-  else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1 or 2"});
+  else if (msaa_val == 4) candidate.metal_msaa = MetalMsaa::Msaa4x;
+  else result.errors.push_back({Field::MetalMsaa, "metal_msaa must be 0 (auto), 1, 2 or 4"});
   int shadow_val = int(candidate.metal_shadow_scale);
   get(video, "metal_shadow_scale", shadow_val, Field::MetalShadowScale);
   if (shadow_val == 0) candidate.metal_shadow_scale = MetalShadowScale::Auto;
@@ -267,8 +280,12 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else if (shadow_val == 2) candidate.metal_shadow_scale = MetalShadowScale::Scale2x;
   else if (shadow_val == 3) candidate.metal_shadow_scale = MetalShadowScale::Scale3x;
   else result.errors.push_back({Field::MetalShadowScale, "metal_shadow_scale must be 0 (auto), 1, 2 or 3"});
+  get(video, "metal_anisotropy", candidate.metal_anisotropy, Field::MetalAnisotropy);
+  get(video, "metal_cas_sharpness", candidate.metal_cas_sharpness, Field::MetalCasSharpness);
+  get(video, "metal_fxaa", candidate.metal_fxaa, Field::MetalFxaa);
   get(video, "metal_fx", candidate.metal_fx, Field::MetalFx);
   get(video, "metal_fx_temporal", candidate.metal_fx_temporal, Field::MetalFxTemporal);
+  get(video, "metal_half_res_lights", candidate.metal_half_res_lights, Field::MetalHalfResLights);
   get(video, "metal_standalone", candidate.metal_standalone, Field::MetalStandalone);
   get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
   get(video, "hd_textures", candidate.hd_textures, Field::HdTextures);
@@ -285,7 +302,8 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
       "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
-      "metal_msaa", "metal_shadow_scale", "metal_fx", "metal_fx_temporal", "metal_standalone", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
+      "metal_msaa", "metal_shadow_scale", "metal_anisotropy", "metal_cas_sharpness",
+      "metal_fxaa", "metal_fx", "metal_fx_temporal", "metal_half_res_lights", "metal_standalone", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -296,7 +314,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 18>& Definitions() { return kDefinitions; }
+const std::array<Definition, 22>& Definitions() { return kDefinitions; }
 
 std::filesystem::path DefaultHdTexturePackDir() {
   const char* home = std::getenv("HOME");
@@ -324,11 +342,16 @@ Result Validate(const Values& v) {
       v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
   if (v.graphics_backend != GraphicsBackend::Diligent && v.graphics_backend != GraphicsBackend::Metal)
     invalid(Field::GraphicsBackend, "unsupported graphics backend");
-  if (v.metal_msaa != MetalMsaa::Auto && v.metal_msaa != MetalMsaa::Msaa1x && v.metal_msaa != MetalMsaa::Msaa2x)
+  if (v.metal_msaa != MetalMsaa::Auto && v.metal_msaa != MetalMsaa::Msaa1x &&
+      v.metal_msaa != MetalMsaa::Msaa2x && v.metal_msaa != MetalMsaa::Msaa4x)
     invalid(Field::MetalMsaa, "unsupported Native Metal MSAA mode");
   if (v.metal_shadow_scale != MetalShadowScale::Auto && v.metal_shadow_scale != MetalShadowScale::Scale1x &&
       v.metal_shadow_scale != MetalShadowScale::Scale2x && v.metal_shadow_scale != MetalShadowScale::Scale3x)
     invalid(Field::MetalShadowScale, "unsupported Shadow Scale mode");
+  if (v.metal_anisotropy < 0 || v.metal_anisotropy > 16)
+    invalid(Field::MetalAnisotropy, "anisotropic filtering level must be between 0 and 16");
+  if (v.metal_cas_sharpness < 0 || v.metal_cas_sharpness > 100)
+    invalid(Field::MetalCasSharpness, "CAS sharpness must be between 0 and 100");
   if ((!v.game_data_root.empty() && !v.game_data_root.is_absolute()) ||
       v.game_data_root.string().find('\0') != std::string::npos)
     invalid(Field::GameDataRoot, "game data path must be empty or an absolute path without NUL characters");
@@ -443,6 +466,11 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "nxr.specialize_texture_constants", "false");
     add(Field::MetalMsaa, "native_metal.msaa", std::to_string(int(v.metal_msaa)));
     add(Field::MetalShadowScale, "native_metal.shadow_scale", std::to_string(int(v.metal_shadow_scale)));
+    add(Field::MetalAnisotropy, "native_metal.anisotropy", std::to_string(v.metal_anisotropy));
+    add(Field::MetalCasSharpness, "native_metal.cas_sharpness", std::to_string(v.metal_cas_sharpness));
+    add(Field::MetalFxaa, "native_metal.fxaa", v.metal_fxaa ? "true" : "false");
+    add(Field::MetalHalfResLights, "native_metal.half_res_lights",
+        v.metal_half_res_lights ? "true" : "false");
     if (v.hd_textures) {
       const std::filesystem::path dir = v.hd_texture_pack_dir.empty()
                                             ? DefaultHdTexturePackDir()

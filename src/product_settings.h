@@ -13,12 +13,14 @@ enum class RenderResolution { Native720, Native1080, Native1440, Native4K, Autom
 enum class Antialiasing { Off, Fxaa, Smaa };
 enum class FrameRateMode { Fps30, Fps60, Fps120, Fps180, Uncapped240 };
 enum class GraphicsBackend { Diligent, Metal };
-enum class MetalMsaa { Auto = 0, Msaa1x = 1, Msaa2x = 2 };
+enum class MetalMsaa { Auto = 0, Msaa1x = 1, Msaa2x = 2, Msaa4x = 4 };
 enum class MetalShadowScale { Auto = 0, Scale1x = 1, Scale2x = 2, Scale3x = 3 };
 enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
                    FrameRateMode, Vsync, MetalHud, GameDataRoot, GraphicsBackend,
-                   MetalMsaa, MetalShadowScale, MetalFx, MetalFxTemporal, MetalStandalone, AudioMute, HdTextures, HdTextureDump,
-                   HdTexturePackDir };
+                   MetalMsaa, MetalShadowScale, MetalAnisotropy, MetalCasSharpness,
+                   MetalFxaa, MetalFx, MetalFxTemporal, MetalHalfResLights,
+                   MetalStandalone, AudioMute,
+                   HdTextures, HdTextureDump, HdTexturePackDir };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -27,7 +29,7 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 18>& Definitions();
+const std::array<Definition, 22>& Definitions();
 
 std::filesystem::path DefaultHdTexturePackDir();
 std::filesystem::path DefaultHdTextureDumpDir();
@@ -45,9 +47,13 @@ struct Values {
   GraphicsBackend graphics_backend = GraphicsBackend::Metal;
   MetalMsaa metal_msaa = MetalMsaa::Auto;
   MetalShadowScale metal_shadow_scale = MetalShadowScale::Auto;
+  int metal_anisotropy = 16;
+  int metal_cas_sharpness = 0;
+  bool metal_fxaa = false;
   bool metal_fx = false;
   bool metal_fx_temporal = false;
-  bool metal_standalone = false;
+  bool metal_half_res_lights = true;
+  bool metal_standalone = true;
   bool audio_mute = false;
   bool hd_textures = false;
   bool hd_texture_dump = false;

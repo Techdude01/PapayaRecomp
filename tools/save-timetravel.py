@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -13,6 +14,47 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PROFILE_ID = "B13EBABEBABEBABE"
+SAVE_TITLE_ID = "445007F7"
+SAVE_SLOT_ID = "00000001"
+MISSION_KEY_CRC32 = 0x9067F23C
+KNOWN_MISSIONS = {
+    0x60EFC224: "china",
+    0x962CCBE2: "paris",
+    0x4E72BB2B: "rome",
+    0x9A9E7E47: "rome-day",
+    0x2AACE726: "rome-night",
+    0x6882E7BC: "rome-day",
+    0x543706AC: "rome-night",
+    0xCE47CCF0: "tokyo",
+    0x75FC7F9C: "tokyo-day",
+    0x3F672406: "tokyo-night",
+    0xDF9316FF: "tokyo-day",
+    0x45D96FF1: "tokyo-night",
+    0x426EFD18: "military",
+    0x390B57EE: "military",
+    0x8BA90707: "military",
+    0xBBE5D88B: "rushmore",
+    0x7C49C674: "rushmore",
+    0xB41B728D: "rushmore",
+    0xF1DA6EA3: "rushmore",
+    0x2FBE5092: "rushmore",
+    0x477AAA59: "area51",
+    0xB000F7BF: "area51",
+    0x7FFAF59B: "l_pari",
+    0x6C866239: "l_romd",
+    0x8C538B27: "l_romn",
+    0x05D5685C: "l_chin",
+    0x07DB14BE: "l_mili",
+    0xA0C0376B: "l_rush",
+    0x1FB79A63: "l_tokd",
+    0xFF62737D: "l_tokn",
+    0x2736BA35: "catacombs",
+    0xD7378C36: "colosseum",
+    0xA36F5285: "great-wall",
+    0x14BBA776: "great-wall",
+    0x734087AA: "eiffel",
+    0x70B78CF1: "tokyo-tower",
+}
 USER_ROOT = Path.home() / ".local" / "share" / "cosmic_destruct"
 LIVE_SAVE = USER_ROOT / PROFILE_ID
 HISTORY_ROOT = USER_ROOT / "save-history"
@@ -49,18 +91,60 @@ def sanitize_label(label: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "-" for c in label).strip("-")
 
 
+def _find_tlv_payload(data: bytes, target_key: int) -> bytes | None:
+    off = 0x28
+    while off + 8 <= len(data):
+        key, size = struct.unpack(">II", data[off : off + 8])
+        if key == 0 and size == 0:
+            break
+        if size > len(data) - (off + 8):
+            break
+        if key == target_key:
+            return data[off + 8 : off + 8 + size]
+        off += 8 + size
+    return None
+
+
+def decode_save_metadata(src: Path) -> dict:
+    slot_dir = src / SAVE_TITLE_ID / SAVE_SLOT_ID
+    meta: dict = {}
+    game_dat = slot_dir / "game.dat" / "game.dat"
+    if game_dat.is_file():
+        payload = _find_tlv_payload(game_dat.read_bytes(), MISSION_KEY_CRC32)
+        if payload and len(payload) == 4:
+            mission_hash = struct.unpack(">I", payload)[0]
+            meta["mission"] = KNOWN_MISSIONS.get(mission_hash, f"m{mission_hash:08x}")
+    miss_dat = slot_dir / "miss.dat" / "miss.dat"
+    if miss_dat.is_file():
+        payload = _find_tlv_payload(miss_dat.read_bytes(), MISSION_KEY_CRC32)
+        if payload and len(payload) >= 4:
+            meta["checkpoint"] = struct.unpack(">I", payload[:4])[0]
+    return meta
+
+
+def format_auto_label(meta: dict) -> str:
+    parts = ["auto"]
+    if meta.get("mission"):
+        parts.append(str(meta["mission"]))
+    if "checkpoint" in meta:
+        parts.append(f"cp{meta['checkpoint']}")
+    return "-".join(parts)
+
+
 def snapshot_from(src: Path, label: str = "", force: bool = False, ts_override: str | None = None) -> dict | None:
     if not src.is_dir():
         raise FileNotFoundError(f"Save directory not found: {src}")
     digest = dir_digest(src)
+    meta = decode_save_metadata(src)
+    resolved_label = label or format_auto_label(meta)
     entries = load_manifest()
     if not force and entries and entries[-1]["digest"] == digest:
-        if label and not entries[-1].get("label"):
-            entries[-1]["label"] = label
+        if resolved_label and not entries[-1].get("label"):
+            entries[-1]["label"] = resolved_label
             save_manifest(entries)
         return None
     ts = ts_override or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    slug = f"{ts}-{sanitize_label(label)}" if label else ts
+    slug = f"{ts}-{sanitize_label(resolved_label)}" if resolved_label else ts
     snap_id = slug
     i = 2
     while (HISTORY_ROOT / snap_id).exists():
@@ -71,10 +155,14 @@ def snapshot_from(src: Path, label: str = "", force: bool = False, ts_override: 
     entry = {
         "id": snap_id,
         "timestamp": ts,
-        "label": label,
+        "label": resolved_label,
         "digest": digest,
         "source": str(src),
     }
+    if "mission" in meta:
+        entry["mission"] = meta["mission"]
+    if "checkpoint" in meta:
+        entry["checkpoint"] = meta["checkpoint"]
     entries.append(entry)
     save_manifest(entries)
     return entry
@@ -107,7 +195,12 @@ def cmd_list(_args: argparse.Namespace) -> None:
     for i, e in enumerate(entries):
         marker = " *LIVE*" if e["digest"] == live_digest else ""
         label = f" [{e['label']}]" if e.get("label") else ""
-        print(f"[{i}] {e['id']}{label}  sha={e['digest']}{marker}")
+        extra = ""
+        if e.get("mission") or "checkpoint" in e:
+            m = e.get("mission", "?")
+            cp = f" cp{e['checkpoint']}" if "checkpoint" in e else ""
+            extra = f" ({m}{cp})"
+        print(f"[{i}] {e['id']}{label}{extra}  sha={e['digest']}{marker}")
 
 
 def cmd_snapshot(args: argparse.Namespace) -> None:
@@ -151,7 +244,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if cur and cur != last:
                 time.sleep(0.5)  # debounce multi-file game writes
                 cur = dir_digest(LIVE_SAVE)
-                e = snapshot_from(LIVE_SAVE, label="auto")
+                e = snapshot_from(LIVE_SAVE)
                 if e:
                     print(f"[{datetime.now().strftime('%H:%M:%S')}] Auto-snapshot: {e['id']} (sha={e['digest']})")
                 last = cur

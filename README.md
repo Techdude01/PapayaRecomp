@@ -21,7 +21,7 @@ cosmicR is built specifically for Apple Silicon performance and fidelity rather 
 
 | Project | Game edition | Platform & focus |
 | --- | --- | --- |
-| **cosmicR** | Xbox 360 | **Apple Silicon macOS** — performance-focused custom Native Metal renderer (with optional standalone no-Xenos mode), MetalFX Spatial, 4× BC7 HD texture packs, high-refresh (up to 240 Hz), authentic guest gameplay |
+| **cosmicR** | Xbox 360 | **Apple Silicon macOS** — performance-focused custom Native Metal renderer (direct standalone no-Xenos mode by default), MetalFX Spatial, 4× BC7 HD texture packs, high-refresh (up to 240 Hz), authentic guest gameplay |
 | [Cosmic Recomp by ExtremestoneGG](https://github.com/ExtremestoneGG/Cosmic-Recompi#readme) | Xbox 360 | **Windows 10/11 x64 (Direct3D 12)** — foundational ReXGlue PC port with in-game video options and All Aliens support |
 | [Cosmic Recomp community continuation](https://github.com/nour9264/Cosmic-Recomp-work#readme) | Xbox 360 | **Windows 10/11 x64 (Direct3D 12)** — feature-rich community continuation adding playable Alien Force / PS3 forms, 10 languages, PC mouse/music integration, and enhanced cinematics |
 | [Ben10CosmicDestructionPC](https://github.com/GenissonEmilio/Ben10CosmicDestructionPC#readme) | PS2, US release | **Linux x86-64** — experimental PS2Recomp port |

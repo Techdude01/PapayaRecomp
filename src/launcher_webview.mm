@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <chrono>
 #include <unordered_set>
 
@@ -38,8 +39,17 @@ std::string MsaaToStr(MetalMsaa m) {
     case MetalMsaa::Auto: return "Auto";
     case MetalMsaa::Msaa1x: return "1x";
     case MetalMsaa::Msaa2x: return "2x";
+    case MetalMsaa::Msaa4x: return "4x";
   }
   return "Auto";
+}
+
+std::string MetalAaToStr(const Values& d) {
+  if (d.metal_fxaa) return "FXAA";
+  if (d.metal_msaa == MetalMsaa::Msaa1x) return "Off";
+  if (d.metal_msaa == MetalMsaa::Msaa4x) return "4x MSAA";
+  if (d.metal_msaa == MetalMsaa::Auto && d.metal_fx) return "Off";
+  return "2x MSAA";
 }
 
 std::string ShadowScaleToStr(MetalShadowScale s) {
@@ -113,9 +123,14 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
       {"res", ResolutionToStr(d.render_resolution)},
       {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
       {"msaa", MsaaToStr(d.metal_msaa)},
+      {"metalAa", MetalAaToStr(d)},
+      {"metalFxaa", d.metal_fxaa},
       {"shadowScale", ShadowScaleToStr(d.metal_shadow_scale)},
+      {"anisotropy", d.metal_anisotropy},
+      {"casSharpness", d.metal_cas_sharpness},
       {"metalfx", d.metal_fx},
       {"metalfxTemporal", d.metal_fx_temporal},
+      {"metalHalfResLights", d.metal_half_res_lights},
       {"metalStandalone", d.metal_standalone},
       {"aa", AaToStr(d.antialiasing)},
       {"fullscreen", d.fullscreen},
@@ -143,9 +158,13 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
           {"res", model.Locked(Field::RenderResolution)},
           {"fps", model.Locked(Field::FrameRateMode)},
           {"msaa", model.Locked(Field::MetalMsaa)},
+          {"metalFxaa", model.Locked(Field::MetalFxaa)},
           {"shadowScale", model.Locked(Field::MetalShadowScale)},
+          {"anisotropy", model.Locked(Field::MetalAnisotropy)},
+          {"casSharpness", model.Locked(Field::MetalCasSharpness)},
           {"metalfx", model.Locked(Field::MetalFx)},
           {"metalfxTemporal", model.Locked(Field::MetalFxTemporal)},
+          {"metalHalfResLights", model.Locked(Field::MetalHalfResLights)},
           {"metalStandalone", model.Locked(Field::MetalStandalone)},
           {"aa", model.Locked(Field::Antialiasing)},
           {"fullscreen", model.Locked(Field::Fullscreen)},
@@ -413,25 +432,21 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
     font-size: 11px; color: var(--muted); margin-top: 5px; font-variant-numeric: tabular-nums;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .exp-bar {
-    width: 100%; display: flex; align-items: center; justify-content: space-between;
-    background: var(--card-bg); border: 1px solid var(--card-border);
-    border-radius: var(--radius); padding: 10px 16px; cursor: pointer;
-    margin-top: 14px; transition: border-color 0.14s, background 0.14s;
+  .slider-wrap { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .slider-wrap.disabled { opacity: 0.45; pointer-events: none; }
+  .slider {
+    width: 140px; height: 4px; -webkit-appearance: none; appearance: none;
+    background: #1d2420; border-radius: 999px; outline: none;
+    border: 1px solid var(--card-border); cursor: pointer;
   }
-  .exp-bar:hover { border-color: rgba(255,255,255,0.16); }
-  .exp-bar.open { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-color: transparent; }
-  .exp-bar-left { display: flex; align-items: center; gap: 8px; }
-  .exp-badge {
-    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px;
-    background: rgba(16,185,129,.16); color: #34d399; letter-spacing: .04em; text-transform: uppercase;
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 14px; height: 14px;
+    border-radius: 50%; background: var(--accent); cursor: pointer;
+    border: 1px solid #051406;
   }
-  .exp-chev { transition: transform 0.16s ease; color: var(--muted); }
-  .exp-bar.open .exp-chev { transform: rotate(90deg); color: var(--text); }
-  .exp-card {
-    background: var(--card-bg); border: 1px solid var(--card-border); border-top: 1px solid var(--divider);
-    border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius);
-    padding: 10px 16px; margin-bottom: 0;
+  .slider-val {
+    min-width: 36px; text-align: right; font-size: 11px; font-weight: 600;
+    color: var(--text); font-variant-numeric: tabular-nums;
   }
 </style>
 </head>
@@ -497,9 +512,8 @@ const ICONS = {
 };
 
 let tab = 'video';
-let expOpen = false;
 let st = {
-  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', shadowScale: 'Auto', metalfx: false, metalfxTemporal: false, metalStandalone: false, aa: 'FXAA',
+  backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', metalAa: '2x MSAA', metalFxaa: false, shadowScale: 'Auto', anisotropy: 16, casSharpness: 0, metalfx: false, metalfxTemporal: false, metalHalfResLights: true, metalStandalone: true, aa: 'FXAA',
   fullscreen: true, vsync: false, hud: false, mute: false,
   hdTextures: false, hdTextureDump: false, hdPackDir: '',
   hdInstalledCount: 0, hdReadyToUpscaleCount: 0,
@@ -517,10 +531,6 @@ function setTab(t) {
   tab = t;
   document.getElementById('nav-video').classList.toggle('active', t === 'video');
   document.getElementById('nav-files').classList.toggle('active', t === 'files');
-  render();
-}
-function toggleExp() {
-  expOpen = !expOpen;
   render();
 }
 function setField(field, value) { send({ action: 'set', field, value }); }
@@ -580,7 +590,7 @@ function render() {
     const is4k = isMetal && st.res === '4K';
     const is720 = isMetal && st.res === '720p';
     const mfxActive = isMetal && !is720 && !!st.metalfx;
-    const p1 = isMetal && st.res==='1440p' && !st.metalfx && st.fps==='180' && st.msaa==='Auto';
+    const p1 = isMetal && st.res==='1440p' && !st.metalfx && st.fps==='180' && st.metalAa==='FXAA';
     const p2 = isMetal && st.res==='1440p' && !!st.metalfx && st.fps==='180';
     const p3 = isMetal && st.res==='4K' && !!st.metalfx && st.fps==='120';
     const p4 = isMetal && st.res==='4K' && !st.metalfx && st.fps==='60';
@@ -590,12 +600,26 @@ function render() {
     const mfxSub = is720
       ? 'Requires 1080p or higher'
       : (mfxActive ? (is4k ? '1080p → 4K' : `720p → ${st.res}`) : '');
+    const anisoLabel = st.anisotropy === 0 ? 'Off' : `${st.anisotropy}x`;
+    const lightMode = st.metalHalfResLights ? 'Balanced' : 'Full';
+    const lightSub = st.metalHalfResLights
+      ? 'Bilinear 720p deferred lights · Best frame rate, smooth edges'
+      : 'Full native-res deferred lights · Sharpest micro-detail, higher GPU load';
+    const activeMetalAa = st.metalAa || '2x MSAA';
+    const aaDisabled = mfxActive ? ['2x MSAA', '4x MSAA'] : [];
+    const aaSub = activeMetalAa === 'Off'
+      ? (mfxActive ? 'Upscaling handled by MetalFX' : 'No anti-aliasing · Sharpest native pixels')
+      : activeMetalAa === 'FXAA'
+        ? 'Post-process FXAA 3.11 · Smooths all edges & lighting rims'
+        : activeMetalAa === '4x MSAA'
+          ? 'Hardware 4× MSAA on 3D geometry · Best hardware edge quality'
+          : 'Hardware 2× MSAA on 3D geometry · Full texture sharpness';
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">
         <button type="button" class="preset ${p1?'active':''}" onclick="send({action:'preset',name:'1440p180'})">
           <div class="preset-name">${ICONS.bolt} 1440p · 180 Hz</div>
-          <div class="preset-desc">Native 2× · Auto MSAA</div>
+          <div class="preset-desc">Native 2× · FXAA</div>
         </button>
         <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1440pMfx'})">
           <div class="preset-name">${ICONS.spark} 1440p · MetalFX</div>
@@ -614,7 +638,7 @@ function render() {
       <div class="pane-header"><div class="pane-title">Graphics &amp; Engine</div></div>
       <div class="card">
         <div class="row">
-          <div class="row-title">Graphics Backend</div>
+          <div><div class="row-title">Graphics Backend</div>${isMetal ? '<div class="row-sub">Direct Native Metal (No Xenos)</div>' : ''}</div>
           ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
         </div>
         <div class="row">
@@ -632,8 +656,24 @@ function render() {
         </div>
         ${isMetal ? `
         <div class="row">
-          <div><div class="row-title">Native Metal MSAA</div>${st.msaa === 'Auto' ? '<div class="row-sub">1× at 1440p/4K/MetalFX · 2× at 720p</div>' : ''}</div>
-          ${seg('msaa', st.msaa, ['Auto', '1x', '2x'], lk.msaa)}
+          <div><div class="row-title">Anti-Aliasing</div><div class="row-sub">${aaSub}</div></div>
+          ${seg('metalAa', activeMetalAa, ['Off', 'FXAA', '2x MSAA', '4x MSAA'], lk.msaa || lk.metalFxaa, aaDisabled)}
+        </div>
+        <div class="row">
+          <div class="row-title">Shadow Scale</div>
+          ${seg('shadowScale', st.shadowScale, ['Auto', '1x', '2x', '3x'], lk.shadowScale)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">Lighting Quality</div><div class="row-sub">${lightSub}</div></div>
+          ${seg('lightingQuality', lightMode, ['Balanced', 'Full'], lk.metalHalfResLights)}
+        </div>
+        <div class="row">
+          <div class="row-title">Anisotropic Filtering</div>
+          ${seg('anisotropy', anisoLabel, ['Off', '2x', '4x', '8x', '16x'], lk.anisotropy)}
+        </div>
+        <div class="row">
+          <div><div class="row-title">CAS Sharpening</div><div class="row-sub">Contrast Adaptive Sharpening (0% = Off)</div></div>
+          <div class="slider-wrap ${lk.casSharpness?'disabled':''}"><input type="range" class="slider" min="0" max="100" step="5" value="${st.casSharpness}" oninput="document.getElementById('casVal').textContent=this.value==0?'Off':this.value+'%'" onchange="setField('casSharpness',Number(this.value))" /><span class="slider-val" id="casVal">${st.casSharpness===0?'Off':st.casSharpness+'%'}</span></div>
         </div>` : `
         <div class="row">
           <div class="row-title">Antialiasing</div>
@@ -694,27 +734,7 @@ function render() {
           <div class="row-title">Mute Audio</div>
           ${sw('mute', st.mute, lk.mute)}
         </div>
-      </div>
-
-      ${isMetal ? `
-      <button type="button" class="exp-bar ${expOpen?'open':''}" onclick="toggleExp()">
-        <div class="exp-bar-left">
-          <span class="row-title">Experimental</span>
-          <span class="exp-badge">Lab</span>
-        </div>
-        <svg class="exp-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
-      </button>
-      ${expOpen ? `
-      <div class="exp-card">
-        <div class="row">
-          <div class="row-title">Direct Metal (No Xenos)</div>
-          ${sw('metalStandalone', !!st.metalStandalone, lk.metalStandalone)}
-        </div>
-        <div class="row">
-          <div class="row-title">Shadow Scale</div>
-          ${seg('shadowScale', st.shadowScale, ['Auto', '1x', '2x', '3x'], lk.shadowScale)}
-        </div>
-      </div>` : ''}` : ''}`;
+      </div>`;
   }
   c.scrollTop = prevScroll;
 
@@ -725,7 +745,7 @@ function render() {
   } else {
     fm.className = 'footer-meta';
     const resTag = isMetal && st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
-    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${resTag} · ${esc(st.fps)} Hz · ${isMetal ? 'MSAA '+esc(st.msaa) : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
+    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${resTag} · ${esc(st.fps)} Hz · ${isMetal ? esc(st.metalAa || '2x MSAA') : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
   }
   document.getElementById('btnSave').disabled = st.busy || !!st.error || !st.unsaved;
   document.getElementById('btnReset').disabled = st.busy;
@@ -827,8 +847,11 @@ struct WebViewWindow::Impl {
       };
       if ([field isEqualToString:@"backend"] && [val isKindOfClass:[NSString class]]) {
         d.graphics_backend = [(NSString*)val isEqualToString:@"Metal"] ? GraphicsBackend::Metal : GraphicsBackend::Diligent;
-        if (d.graphics_backend == GraphicsBackend::Metal && d.render_resolution == RenderResolution::Automatic) {
-          d.render_resolution = RenderResolution::Native1440;
+        if (d.graphics_backend == GraphicsBackend::Metal) {
+          d.metal_standalone = true;
+          if (d.render_resolution == RenderResolution::Automatic) {
+            d.render_resolution = RenderResolution::Native1440;
+          }
         }
         clamp4kFps();
       } else if ([field isEqualToString:@"res"] && [val isKindOfClass:[NSString class]]) {
@@ -848,7 +871,25 @@ struct WebViewWindow::Impl {
         clamp4kFps();
       } else if ([field isEqualToString:@"metalfx"] && [val isKindOfClass:[NSNumber class]]) {
         d.metal_fx = [(NSNumber*)val boolValue] && (d.render_resolution != RenderResolution::Native720);
+        if (d.metal_fx && (d.metal_msaa == MetalMsaa::Msaa2x || d.metal_msaa == MetalMsaa::Msaa4x)) {
+          d.metal_msaa = MetalMsaa::Msaa1x;
+        }
         clamp4kFps();
+      } else if ([field isEqualToString:@"metalAa"] && [val isKindOfClass:[NSString class]]) {
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"Off"]) {
+          d.metal_msaa = MetalMsaa::Msaa1x;
+          d.metal_fxaa = false;
+        } else if ([s isEqualToString:@"FXAA"]) {
+          d.metal_msaa = MetalMsaa::Msaa1x;
+          d.metal_fxaa = true;
+        } else if ([s isEqualToString:@"4x MSAA"]) {
+          d.metal_msaa = MetalMsaa::Msaa4x;
+          d.metal_fxaa = false;
+        } else {
+          d.metal_msaa = MetalMsaa::Msaa2x;
+          d.metal_fxaa = false;
+        }
       } else if ([field isEqualToString:@"metalfxTemporal"] && [val isKindOfClass:[NSNumber class]]) {
         d.metal_fx_temporal = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"metalStandalone"] && [val isKindOfClass:[NSNumber class]]) {
@@ -863,15 +904,41 @@ struct WebViewWindow::Impl {
         clamp4kFps();
       } else if ([field isEqualToString:@"msaa"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
-        if ([s isEqualToString:@"1x"]) d.metal_msaa = MetalMsaa::Msaa1x;
-        else if ([s isEqualToString:@"2x"]) d.metal_msaa = MetalMsaa::Msaa2x;
-        else d.metal_msaa = MetalMsaa::Auto;
+        if ([s isEqualToString:@"1x"]) {
+          d.metal_msaa = MetalMsaa::Msaa1x;
+        } else if ([s isEqualToString:@"2x"]) {
+          d.metal_msaa = MetalMsaa::Msaa2x;
+          d.metal_fxaa = false;
+        } else if ([s isEqualToString:@"4x"]) {
+          d.metal_msaa = MetalMsaa::Msaa4x;
+          d.metal_fxaa = false;
+        } else {
+          d.metal_msaa = MetalMsaa::Auto;
+          d.metal_fxaa = false;
+        }
       } else if ([field isEqualToString:@"shadowScale"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"1x"]) d.metal_shadow_scale = MetalShadowScale::Scale1x;
         else if ([s isEqualToString:@"2x"]) d.metal_shadow_scale = MetalShadowScale::Scale2x;
         else if ([s isEqualToString:@"3x"]) d.metal_shadow_scale = MetalShadowScale::Scale3x;
         else d.metal_shadow_scale = MetalShadowScale::Auto;
+      } else if ([field isEqualToString:@"anisotropy"]) {
+        if ([val isKindOfClass:[NSString class]]) {
+          NSString* s = (NSString*)val;
+          if ([s isEqualToString:@"Off"]) d.metal_anisotropy = 0;
+          else if ([s isEqualToString:@"2x"]) d.metal_anisotropy = 2;
+          else if ([s isEqualToString:@"4x"]) d.metal_anisotropy = 4;
+          else if ([s isEqualToString:@"8x"]) d.metal_anisotropy = 8;
+          else if ([s isEqualToString:@"16x"]) d.metal_anisotropy = 16;
+        } else if ([val isKindOfClass:[NSNumber class]]) {
+          d.metal_anisotropy = std::clamp([(NSNumber*)val intValue], 0, 16);
+        }
+      } else if ([field isEqualToString:@"casSharpness"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_cas_sharpness = std::clamp([(NSNumber*)val intValue], 0, 100);
+      } else if ([field isEqualToString:@"lightingQuality"] && [val isKindOfClass:[NSString class]]) {
+        d.metal_half_res_lights = ![(NSString*)val isEqualToString:@"Full"];
+      } else if ([field isEqualToString:@"metalHalfResLights"] && [val isKindOfClass:[NSNumber class]]) {
+        d.metal_half_res_lights = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"aa"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"Off"]) d.antialiasing = Antialiasing::Off;
@@ -898,31 +965,39 @@ struct WebViewWindow::Impl {
       auto& d = model->Draft();
       if ([name isEqualToString:@"1440p180"]) {
         d.graphics_backend = GraphicsBackend::Metal;
+        d.metal_standalone = true;
         d.render_resolution = RenderResolution::Native1440;
         d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps180;
-        d.metal_msaa = MetalMsaa::Auto;
+        d.metal_msaa = MetalMsaa::Msaa1x;
+        d.metal_fxaa = true;
         d.vsync = false;
       } else if ([name isEqualToString:@"1440pMfx"]) {
         d.graphics_backend = GraphicsBackend::Metal;
+        d.metal_standalone = true;
         d.render_resolution = RenderResolution::Native1440;
         d.metal_fx = true;
         d.frame_rate_mode = FrameRateMode::Fps180;
-        d.metal_msaa = MetalMsaa::Auto;
+        d.metal_msaa = MetalMsaa::Msaa1x;
+        d.metal_fxaa = false;
         d.vsync = false;
       } else if ([name isEqualToString:@"4k120Mfx"]) {
         d.graphics_backend = GraphicsBackend::Metal;
+        d.metal_standalone = true;
         d.render_resolution = RenderResolution::Native4K;
         d.metal_fx = true;
         d.frame_rate_mode = FrameRateMode::Fps120;
-        d.metal_msaa = MetalMsaa::Auto;
+        d.metal_msaa = MetalMsaa::Msaa1x;
+        d.metal_fxaa = false;
         d.vsync = false;
       } else if ([name isEqualToString:@"4k60Native"]) {
         d.graphics_backend = GraphicsBackend::Metal;
+        d.metal_standalone = true;
         d.render_resolution = RenderResolution::Native4K;
         d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps60;
-        d.metal_msaa = MetalMsaa::Auto;
+        d.metal_msaa = MetalMsaa::Msaa2x;
+        d.metal_fxaa = false;
       }
       PushState();
       return;

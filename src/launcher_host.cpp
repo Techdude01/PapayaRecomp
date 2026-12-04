@@ -69,15 +69,22 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     const auto backend_val = BaselineValue("cosmic.backend");
     baseline.graphics_backend = (backend_val == "vulkan" || backend_val == "diligent") ? GraphicsBackend::Diligent : GraphicsBackend::Metal;
     const int msaa_val = Integer("native_metal.msaa", 0);
-    baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x : msaa_val == 2 ? MetalMsaa::Msaa2x : MetalMsaa::Auto;
+    baseline.metal_msaa = msaa_val == 1 ? MetalMsaa::Msaa1x
+                        : msaa_val == 2 ? MetalMsaa::Msaa2x
+                        : msaa_val == 4 ? MetalMsaa::Msaa4x
+                                        : MetalMsaa::Auto;
     const int shadow_val = Integer("native_metal.shadow_scale", 0);
     baseline.metal_shadow_scale = shadow_val == 1 ? MetalShadowScale::Scale1x
                                 : shadow_val == 2 ? MetalShadowScale::Scale2x
                                 : shadow_val == 3 ? MetalShadowScale::Scale3x
                                                   : MetalShadowScale::Auto;
+    baseline.metal_anisotropy = std::clamp(Integer("native_metal.anisotropy", 16), 0, 16);
+    baseline.metal_cas_sharpness = std::clamp(Integer("native_metal.cas_sharpness", 0), 0, 100);
+    baseline.metal_fxaa = Boolean("native_metal.fxaa", false);
+    baseline.metal_half_res_lights = Boolean("native_metal.half_res_lights", true);
     baseline.metal_fx = Boolean("native_metal.metalfx", false);
     baseline.metal_fx_temporal = Boolean("native_metal.metalfx_temporal", false);
-    baseline.metal_standalone = Boolean("native_metal.standalone", false);
+    baseline.metal_standalone = Boolean("native_metal.standalone", true);
     baseline.audio_mute = Boolean("apu.mute", false);
     const auto pack_val = BaselineValue("native_metal.texture_pack_dir");
     if (!pack_val.empty()) {
@@ -101,6 +108,10 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::FrameRateMode, "ui.video_mode_refresh_rate"}, {Field::Vsync, "nxr.present_mode"},
       {Field::GameDataRoot, "title.game_root"}, {Field::GraphicsBackend, "cosmic.backend"},
       {Field::MetalMsaa, "native_metal.msaa"}, {Field::MetalShadowScale, "native_metal.shadow_scale"},
+      {Field::MetalAnisotropy, "native_metal.anisotropy"},
+      {Field::MetalCasSharpness, "native_metal.cas_sharpness"},
+      {Field::MetalFxaa, "native_metal.fxaa"},
+      {Field::MetalHalfResLights, "native_metal.half_res_lights"},
       {Field::MetalFx, "native_metal.metalfx"}, {Field::MetalFxTemporal, "native_metal.metalfx_temporal"},
       {Field::MetalStandalone, "native_metal.standalone"},
       {Field::AudioMute, "apu.mute"}, {Field::HdTextures, "native_metal.texture_pack_dir"},

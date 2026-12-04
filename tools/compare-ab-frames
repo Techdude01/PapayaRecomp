@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Record a gameplay input trace and capture matched A/B Metal frames (basic vs enhanced)."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = REPO_ROOT / "out" / "build" / "mac-arm64-release"
+APP_BUNDLE = BUILD_DIR / "cosmicR.app"
+APP_BIN = APP_BUNDLE / "Contents" / "MacOS" / "cosmicR"
+SAVE_TOOL = REPO_ROOT / "tools" / "save-timetravel.py"
+GAME_DATA = REPO_ROOT / "game"
+AB_ROOT = REPO_ROOT / "out" / "ab-compare"
+DEFAULT_USER_ROOT = Path.home() / ".local" / "share" / "cosmic_destruct"
+PROFILE_ID = "B13EBABEBABEBABE"
+TRACE_HEADER = "COSMIC_INPUT_TRACE 1"
+
+
+def default_hd_pack_dir() -> Path | None:
+    candidate = Path.home() / "Library" / "Application Support" / "cosmicR" / "textures"
+    if candidate.is_dir() and any(candidate.glob("*.dds")):
+        return candidate
+    return None
+
+
+def finalize_trace(src: Path, dst: Path) -> tuple[int, int]:
+    """Validate an input trace and, if unfinished, append a neutral release + END."""
+    lines = src.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] != TRACE_HEADER:
+        raise SystemExit(f"{src}: not a valid {TRACE_HEADER} file")
+
+    samples: list[list[str]] = []
+    ended = False
+    end_us = 0
+    end_poll = 0
+    for line in lines[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "END":
+            if len(parts) != 3:
+                raise SystemExit(f"{src}: malformed END row: {line}")
+            ended = True
+            end_us = int(parts[1])
+            end_poll = int(parts[2])
+            break
+        if parts[0] != "S" or len(parts) != 12:
+            raise SystemExit(f"{src}: malformed sample row: {line}")
+        samples.append(parts)
+
+    if not samples:
+        raise SystemExit(f"{src}: trace has zero recorded input rows")
+
+    if ended:
+        shutil.copy2(src, dst)
+        return end_us, end_poll
+
+    last = samples[-1]
+    last_us = int(last[1])
+    last_poll = int(last[2])
+    last_result = int(last[3])
+    last_packet = int(last[4])
+    is_neutral = all(int(x) == 0 for x in last[5:12])
+
+    out = [TRACE_HEADER, *(" ".join(s) for s in samples)]
+    cur_us = last_us
+    cur_poll = last_poll
+    if not is_neutral:
+        cur_us += 1
+        cur_poll += 1
+        out.append(f"S {cur_us} {cur_poll} {last_result} {last_packet + 1} 0 0 0 0 0 0 0")
+    out.append(f"END {cur_us} {cur_poll}")
+    dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return cur_us, cur_poll
+
+
+def build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    dyld_dirs = [
+        APP_BUNDLE / "Contents" / "MacOS",
+        BUILD_DIR,
+        REPO_ROOT / "external" / "rexglue-sdk" / "out" / "mac-arm64",
+    ]
+    existing = env.get("DYLD_LIBRARY_PATH", "")
+    parts = [str(p) for p in dyld_dirs if p.is_dir()]
+    if existing:
+        parts.append(existing)
+    env["DYLD_LIBRARY_PATH"] = ":".join(parts)
+    icd = BUILD_DIR / "vulkan" / "kosmickrisp_icd.json"
+    if icd.is_file():
+        env["VK_ICD_FILENAMES"] = str(icd)
+        env["VK_DRIVER_FILES"] = str(icd)
+    return env
+
+
+def ensure_app_ready() -> None:
+    if not APP_BIN.is_file():
+        raise SystemExit(f"Packaged app missing at {APP_BIN}. Run tools/package-app first.")
+
+
+def cmd_record(args: argparse.Namespace) -> None:
+    ensure_app_ready()
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in args.name).strip("-") or "session"
+    session_dir = AB_ROOT / f"{ts}-{slug}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    seed_profile = session_dir / "seed-save" / PROFILE_ID
+    seed_snap_id = None
+    if args.save:
+        manifest_path = DEFAULT_USER_ROOT / "save-history" / "manifest.json"
+        if not manifest_path.is_file():
+            raise SystemExit(f"No save-history manifest at {manifest_path}")
+        entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+        matches = [
+            e
+            for e in entries
+            if e["id"] == args.save or e.get("label") == args.save or args.save in e["id"]
+        ]
+        if not matches:
+            raise SystemExit(f"Save snapshot not found: {args.save}")
+        chosen = matches[-1]
+        seed_snap_id = chosen["id"]
+        shutil.copytree(DEFAULT_USER_ROOT / "save-history" / seed_snap_id, seed_profile)
+    else:
+        live_profile = DEFAULT_USER_ROOT / PROFILE_ID
+        if live_profile.is_dir():
+            subprocess.run(
+                [sys.executable, str(SAVE_TOOL), "snapshot", "--label", f"pre-ab-{slug}"],
+                check=False,
+            )
+            shutil.copytree(live_profile, seed_profile)
+
+    trace_path = session_dir / "input.trace"
+    hd_pack = default_hd_pack_dir()
+    meta = {
+        "session_dir": str(session_dir),
+        "created_utc": ts,
+        "refresh_hz": args.refresh,
+        "seed_snapshot_id": seed_snap_id,
+        "input_trace": str(trace_path),
+        "hd_pack_dir": str(hd_pack) if hd_pack else "",
+    }
+    (session_dir / "session.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    # Seed an isolated user_data_root if --save was explicitly chosen so the live save stays untouched.
+    user_root_args = (
+        [f"--user_data_root={session_dir / 'record-userdata'}"]
+        if args.save
+        else []
+    )
+    if args.save:
+        shutil.copytree(seed_profile, session_dir / "record-userdata" / PROFILE_ID)
+
+    launch_args = [
+        f"--cosmic.launcher={'true' if args.launcher else 'false'}",
+        f"--game_data_root={GAME_DATA}",
+        "--native_x_renderer=true",
+        "--cosmic.backend=metal",
+        "--cosmic.metal_guest=true",
+        "--native_metal.standalone=true",
+        "--gpu.driver=none",
+        f"--video_mode_refresh_rate={args.refresh}",
+        f"--input_record_path={trace_path}",
+        "--cosmic.save_auto_history=true",
+        *user_root_args,
+    ]
+
+    subprocess.run(["pkill", "-9", "-f", "cosmicR.app/Contents/MacOS/cosmicR"], check=False)
+    time.sleep(0.5)
+
+    open_target = Path("/Applications/cosmicR.app")
+    if not open_target.exists():
+        open_target = APP_BUNDLE
+
+    cmd = [
+        "open",
+        "-na",
+        str(open_target),
+        "--env",
+        "MTL_HUD_ENABLED=1",
+        "--args",
+        *launch_args,
+    ]
+    subprocess.run(cmd, check=True)
+
+    print(f"Recording session created: {session_dir}")
+    print(f"Input trace path:          {trace_path}")
+    print(f"Refresh target:            {args.refresh} Hz")
+    print()
+    print("Next steps:")
+    print("  1. Play to the exact scene you want to compare (e.g., Paris Level 1).")
+    print("  2. Release controls and either:")
+    print(f"       touch {trace_path}.stop")
+    print("     or simply quit the game (compare will finalize the trace automatically).")
+    print("  3. Run the matched A/B comparison:")
+    print(f"       tools/compare-ab-frames compare {session_dir}")
+
+
+def run_capture_pass(
+    name: str,
+    width: int,
+    height: int,
+    extra_cvars: list[str],
+    trace_path: Path,
+    seed_profile: Path | None,
+    frame_index: int,
+    refresh_hz: float,
+    clock: str,
+    out_dir: Path,
+) -> Path:
+    ppm_path = out_dir / f"{name}.ppm"
+    png_path = out_dir / f"{name}.png"
+    for p in (ppm_path, png_path):
+        if p.exists():
+            p.unlink()
+
+    with tempfile.TemporaryDirectory(prefix=f"cosmicr-ab-{name}-") as tmp:
+        user_root = Path(tmp) / "userdata"
+        if seed_profile and seed_profile.is_dir():
+            shutil.copytree(seed_profile, user_root / PROFILE_ID)
+        else:
+            user_root.mkdir(parents=True, exist_ok=True)
+
+        args = [
+            str(APP_BIN),
+            "--cosmic.launcher=false",
+            f"--game_data_root={GAME_DATA}",
+            f"--user_data_root={user_root}",
+            "--native_x_renderer=true",
+            "--cosmic.backend=metal",
+            "--cosmic.metal_guest=true",
+            "--native_metal.standalone=true",
+            "--gpu.driver=none",
+            "--gpu.vsync=true",
+            "--fullscreen=false",
+            f"--window_width={width}",
+            f"--window_height={height}",
+            f"--video_mode_refresh_rate={refresh_hz}",
+            "--audio_mute=true",
+            "--cosmic.save_auto_history=false",
+            f"--input_replay_path={trace_path}",
+            f"--input_replay_clock={clock}",
+            f"--cosmic.capture_frame_index={frame_index}",
+            f"--cosmic.capture_frame_path={ppm_path}",
+            "--cosmic.capture_frame_exit=true",
+            *extra_cvars,
+        ]
+        log_path = out_dir / f"{name}.stdout.log"
+        print(f"Running pass [{name}] ({width}x{height}, frame #{frame_index})...")
+        with log_path.open("w", encoding="utf-8") as log_f:
+            proc = subprocess.run(
+                args,
+                cwd=str(APP_BUNDLE / "Contents" / "MacOS"),
+                env=build_env(),
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                timeout=600,
+            )
+        if proc.returncode != 0:
+            raise SystemExit(f"Pass [{name}] failed with exit code {proc.returncode}. See {log_path}")
+        if not ppm_path.is_file() or ppm_path.stat().st_size == 0:
+            raise SystemExit(f"Pass [{name}] did not produce {ppm_path}. See {log_path}")
+
+    subprocess.run(
+        ["/usr/bin/sips", "-s", "format", "png", str(ppm_path), "--out", str(png_path)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    print(f"  Captured -> {png_path}")
+    return png_path
+
+
+def build_side_by_side(basic_png: Path, enhanced_png: Path, out_png: Path, basic_label: str, enh_label: str) -> None:
+    if not shutil.which("ffmpeg"):
+        print("ffmpeg not found; skipping side-by-side composite (individual PNGs are ready).")
+        return
+    vf = (
+        "[0:v]scale=-1:1440:flags=bilinear,"
+        f"drawtext=text='{basic_label}':x=24:y=24:fontsize=36:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=8[left];"
+        "[1:v]scale=-1:1440:flags=bilinear,"
+        f"drawtext=text='{enh_label}':x=24:y=24:fontsize=36:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=8[right];"
+        "[left][right]hstack=inputs=2[v]"
+    )
+    res = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(basic_png), "-i", str(enhanced_png), "-filter_complex", vf, "-map", "[v]", str(out_png)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        # Fallback without drawtext in case libfreetype isn't compiled into ffmpeg
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(basic_png), "-i", str(enhanced_png),
+                "-filter_complex", "[0:v]scale=-1:1440[l];[1:v]scale=-1:1440[r];[l][r]hstack=inputs=2[v]",
+                "-map", "[v]", str(out_png),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    print(f"Side-by-side comparison -> {out_png}")
+
+
+def cmd_compare(args: argparse.Namespace) -> None:
+    ensure_app_ready()
+    session_dir = Path(args.session).expanduser().resolve()
+    raw_trace = session_dir / "input.trace"
+    if not raw_trace.is_file():
+        raise SystemExit(f"Missing input trace: {raw_trace}")
+
+    final_trace = session_dir / "input.final.trace"
+    end_us, _end_poll = finalize_trace(raw_trace, final_trace)
+
+    session_meta = {}
+    session_json = session_dir / "session.json"
+    if session_json.is_file():
+        session_meta = json.loads(session_json.read_text(encoding="utf-8"))
+
+    refresh = float(args.refresh if args.refresh is not None else session_meta.get("refresh_hz", 60.0))
+    frame_idx = args.frame if args.frame is not None else max(10, int((end_us / 1_000_000.0) * refresh) + 15)
+
+    seed_profile = session_dir / "seed-save" / PROFILE_ID
+    if not seed_profile.is_dir():
+        seed_profile = None
+
+    hd_pack = Path(args.hd_pack) if args.hd_pack else (
+        Path(session_meta["hd_pack_dir"]) if session_meta.get("hd_pack_dir") else default_hd_pack_dir()
+    )
+    hd_pack_str = str(hd_pack) if hd_pack and hd_pack.is_dir() else ""
+
+    if args.baseline_res == "720p":
+        base_w, base_h, base_name = 1280, 720, "basic-720p"
+    else:
+        base_w, base_h, base_name = 1920, 1080, "basic-1080p"
+
+    basic_cvars = [
+        "--nxr.resolution_scale=1",
+        "--nxr.antialiasing=off",
+        "--native_metal.msaa=1",
+        "--native_metal.anisotropy=0",
+        "--native_metal.shadow_scale=1",
+        "--native_metal.cas_sharpness=0",
+        "--native_metal.metalfx=false",
+        "--native_metal.metalfx_temporal=false",
+        "--native_metal.half_res_lights=false",
+        "--native_metal.texture_pack_dir=",
+        "--cosmic.draw_distance_scale=1.0",
+    ]
+    enhanced_cvars = [
+        "--nxr.resolution_scale=2",
+        "--nxr.antialiasing=fxaa",
+        "--native_metal.msaa=2",
+        "--native_metal.anisotropy=16",
+        "--native_metal.shadow_scale=2",
+        "--native_metal.cas_sharpness=0",
+        "--native_metal.metalfx=false",
+        "--native_metal.metalfx_temporal=false",
+        "--native_metal.half_res_lights=true",
+        f"--native_metal.texture_pack_dir={hd_pack_str}",
+        "--cosmic.draw_distance_scale=2.5",
+    ]
+
+    subprocess.run(["pkill", "-9", "-f", "cosmicR.app/Contents/MacOS/cosmicR"], check=False)
+    time.sleep(0.5)
+
+    basic_png = session_dir / f"{base_name}.png"
+    enh_png = session_dir / "enhanced-1440p.png"
+    if args.only in ("both", "basic"):
+        basic_png = run_capture_pass(
+            base_name, base_w, base_h, basic_cvars, final_trace, seed_profile,
+            frame_idx, refresh, args.clock, session_dir,
+        )
+    if args.only in ("both", "enhanced"):
+        enh_png = run_capture_pass(
+            "enhanced-1440p", 2560, 1440, enhanced_cvars, final_trace, seed_profile,
+            frame_idx, refresh, args.clock, session_dir,
+        )
+    if basic_png.is_file() and enh_png.is_file():
+        comp_png = session_dir / "comparison.png"
+        build_side_by_side(
+            basic_png,
+            enh_png,
+            comp_png,
+            f"Original Xbox 1x ({base_w}x{base_h})",
+            "cosmicR 1440p Rescaled + Enhanced",
+        )
+    else:
+        print("Skipping comparison.png (need both basic and enhanced PNGs).")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    rec = sub.add_parser("record", help="Launch cosmicR visibly with input recording enabled")
+    rec.add_argument("--name", default="paris-ab", help="Session slug name")
+    rec.add_argument("--save", default="", help="Optional save-history snapshot id/label to seed from")
+    rec.add_argument("--refresh", type=float, default=60.0, help="Guest video refresh rate (Hz)")
+    rec.add_argument("--launcher", action="store_true", help="Open launcher before starting game")
+    rec.set_defaults(func=cmd_record)
+
+    cmp = sub.add_parser("compare", help="Replay trace in 1080p basic vs 1440p enhanced and capture same frame")
+    cmp.add_argument("session", help="Session directory created by `record`")
+    cmp.add_argument("--frame", type=int, default=None, help="1-based Metal present index to capture")
+    cmp.add_argument("--baseline-res", choices=["1080p", "720p"], default="1080p", help="Window size for 1x basic pass")
+    cmp.add_argument("--refresh", type=float, default=None, help="Override refresh rate (Hz)")
+    cmp.add_argument("--clock", choices=["time", "poll"], default="time", help="Input replay clock")
+    cmp.add_argument("--hd-pack", default="", help="Override HD texture pack directory for 1440p pass")
+    cmp.add_argument("--only", choices=["both", "basic", "enhanced"], default="both", help="Run both passes or only one pass")
+    cmp.set_defaults(func=cmd_compare)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

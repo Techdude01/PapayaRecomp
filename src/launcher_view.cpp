@@ -99,8 +99,17 @@ const char* MsaaName(MetalMsaa msaa) {
     case MetalMsaa::Auto: return "Auto";
     case MetalMsaa::Msaa1x: return "1x";
     case MetalMsaa::Msaa2x: return "2x";
+    case MetalMsaa::Msaa4x: return "4x";
   }
   return "Auto";
+}
+
+const char* MetalAaName(const Values& d) {
+  if (d.metal_fxaa) return "FXAA";
+  if (d.metal_msaa == MetalMsaa::Msaa1x) return "Off";
+  if (d.metal_msaa == MetalMsaa::Msaa4x) return "4x MSAA";
+  if (d.metal_msaa == MetalMsaa::Auto && d.metal_fx) return "Off";
+  return "2x MSAA";
 }
 
 bool Segmented(const char* id, int& value, const char* const* labels, int count) {
@@ -189,7 +198,7 @@ void VideoPage(const View& view, Model& model) {
   ImGui::Dummy(ImVec2(0, 10));
   SectionHeader(view, "GRAPHICS & ENGINE");
   ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
-  ImGui::BeginChild("graphics-card", ImVec2(0, is_metal ? 228.0f : 272.0f), ImGuiChildFlags_Borders);
+  ImGui::BeginChild("graphics-card", ImVec2(0, is_metal ? 356.0f : 272.0f), ImGuiChildFlags_Borders);
   if (ImGui::BeginTable("video-settings", 2)) {
     ImGui::TableSetupColumn("Setting", ImGuiTableColumnFlags_WidthStretch, 0.48f);
     ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.52f);
@@ -224,10 +233,67 @@ void VideoPage(const View& view, Model& model) {
     }
 
     if (is_metal) {
-      if (!SettingRowStart(view, model, Field::MetalMsaa, "Native Metal MSAA", "Auto uses 1x at 1440p and 2x at 720p")) {
-        int m = int(draft.metal_msaa);
-        const char* opts[] = {"Auto", "1x", "2x"};
-        if (Segmented("msaa", m, opts, 3)) draft.metal_msaa = MetalMsaa(m);
+      if (model.Locked(Field::MetalMsaa) || model.Locked(Field::MetalFxaa)) {
+        ImGui::TableNextRow(0, 44);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Anti-Aliasing");
+        ImGui::PushFont(view.fonts.small, 13.0f);
+        ImGui::TextDisabled("%s", "Mutually exclusive FXAA or hardware MSAA");
+        ImGui::PopFont();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        const std::string label = model.Locked(Field::MetalFxaa)
+                                      ? model.OverrideLabel(Field::MetalFxaa)
+                                      : model.OverrideLabel(Field::MetalMsaa);
+        ImGui::TextDisabled("%s (launch override)", label.c_str());
+      } else {
+        ImGui::TableNextRow(0, 44);
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted("Anti-Aliasing");
+        ImGui::PushFont(view.fonts.small, 13.0f);
+        ImGui::TextDisabled("%s", "Mutually exclusive FXAA or hardware MSAA");
+        ImGui::PopFont();
+        ImGui::TableNextColumn();
+        int aa_idx = draft.metal_fxaa ? 1
+                   : draft.metal_msaa == MetalMsaa::Msaa1x ? 0
+                   : draft.metal_msaa == MetalMsaa::Msaa4x ? 3
+                   : 2;
+        const char* opts[] = {"Off", "FXAA", "2x MSAA", "4x MSAA"};
+        if (Segmented("metal_aa", aa_idx, opts, 4)) {
+          if (aa_idx == 0) {
+            draft.metal_msaa = MetalMsaa::Msaa1x;
+            draft.metal_fxaa = false;
+          } else if (aa_idx == 1) {
+            draft.metal_msaa = MetalMsaa::Msaa1x;
+            draft.metal_fxaa = true;
+          } else if (aa_idx == 2) {
+            draft.metal_msaa = MetalMsaa::Msaa2x;
+            draft.metal_fxaa = false;
+          } else {
+            draft.metal_msaa = MetalMsaa::Msaa4x;
+            draft.metal_fxaa = false;
+          }
+        }
+      }
+      if (!SettingRowStart(view, model, Field::MetalAnisotropy, "Anisotropic Filtering", "Texture sampling clarity on angled surfaces")) {
+        int a = draft.metal_anisotropy == 0 ? 0
+              : draft.metal_anisotropy <= 2 ? 1
+              : draft.metal_anisotropy <= 4 ? 2
+              : draft.metal_anisotropy <= 8 ? 3
+                                            : 4;
+        const int levels[] = {0, 2, 4, 8, 16};
+        const char* opts[] = {"Off", "2x", "4x", "8x", "16x"};
+        if (Segmented("aniso", a, opts, 5)) draft.metal_anisotropy = levels[a];
+      }
+      if (!SettingRowStart(view, model, Field::MetalCasSharpness, "CAS Sharpening", "Contrast Adaptive Sharpening (0% = Off)")) {
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderInt("##cas", &draft.metal_cas_sharpness, 0, 100,
+                         draft.metal_cas_sharpness == 0 ? "Off" : "%d%%");
+      }
+      if (!SettingRowStart(view, model, Field::MetalHalfResLights, "Lighting Quality", "Balanced uses bilinear 720p lights (+FPS); Full shades at native res")) {
+        int light_idx = draft.metal_half_res_lights ? 0 : 1;
+        const char* opts[] = {"Balanced", "Full"};
+        if (Segmented("lighting_quality", light_idx, opts, 2)) draft.metal_half_res_lights = (light_idx == 0);
       }
     } else {
       if (!SettingRowStart(view, model, Field::Antialiasing, "Antialiasing", "Vulkan post-process antialiasing")) {
@@ -350,7 +416,7 @@ void OverviewPage(const View& view, Model& model) {
     row("Graphics Backend", val(Field::GraphicsBackend, d.graphics_backend == GraphicsBackend::Metal ? "Native Metal" : "Vulkan"));
     row("Internal Resolution", val(Field::RenderResolution, RenderName(d.render_resolution)));
     row("Frame Rate Target", val(Field::FrameRateMode, RateName(d.frame_rate_mode)));
-    row("Native Metal MSAA", val(Field::MetalMsaa, MsaaName(d.metal_msaa)));
+    row("Anti-Aliasing", val(Field::MetalMsaa, MetalAaName(d)));
     row("Metal Performance HUD", val(Field::MetalHud, d.metal_hud ? "Enabled" : "Off"));
     row("Audio", val(Field::AudioMute, d.audio_mute ? "Muted" : "Active"));
     ImGui::EndTable();

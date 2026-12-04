@@ -34,6 +34,7 @@ struct ResolvedTexture {
   mutable bool ram_scatter_pending=false;
   mutable uint32_t ram_scatter_bytes=0;
   bool swap_rb=false;
+  bool half_res_light=false;
   uint32_t watched_ram_bytes=0;
   // Zero means the backing uses the entire guest destination height.
   uint32_t backing_height=0;

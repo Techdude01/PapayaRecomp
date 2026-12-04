@@ -195,25 +195,53 @@ int main() {
 
     auto wrong_enum = baseline; wrong_enum.antialiasing = Antialiasing(99);
     Check(!Validate(wrong_enum).ok(), "invalid typed enum accepted");
+    auto bad_aniso = baseline; bad_aniso.metal_anisotropy = 17;
+    Check(!Validate(bad_aniso).ok(), "out-of-range anisotropy accepted");
+    auto bad_aniso_neg = baseline; bad_aniso_neg.metal_anisotropy = -1;
+    Check(!Validate(bad_aniso_neg).ok(), "negative anisotropy accepted");
+    auto bad_cas = baseline; bad_cas.metal_cas_sharpness = 101;
+    Check(!Validate(bad_cas).ok(), "out-of-range CAS sharpness accepted");
+    auto bad_cas_neg = baseline; bad_cas_neg.metal_cas_sharpness = -1;
+    Check(!Validate(bad_cas_neg).ok(), "negative CAS sharpness accepted");
+    auto bad_msaa = baseline; bad_msaa.metal_msaa = MetalMsaa(3);
+    Check(!Validate(bad_msaa).ok(), "invalid Metal MSAA accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 18, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 22, "product allowlist changed unexpectedly");
+    Check(baseline.metal_half_res_lights == true, "lighting quality should default to balanced (half_res_lights=true)");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     metal_mode.render_resolution = RenderResolution::Native4K;
     metal_mode.metal_fx = true;
+    metal_mode.metal_anisotropy = 8;
+    metal_mode.metal_cas_sharpness = 35;
+    metal_mode.metal_msaa = MetalMsaa::Msaa4x;
+    metal_mode.metal_fxaa = true;
+    metal_mode.metal_half_res_lights = false;
     Store metal_store(temp.path / "metal.toml", baseline);
     Check(metal_store.Apply(metal_mode).ok() && metal_store.Save().ok(), "metal backend was not supported");
     Store metal_reload(temp.path / "metal.toml", baseline);
     Check(metal_reload.Load().ok() && metal_reload.Read().desired.graphics_backend == GraphicsBackend::Metal &&
           metal_reload.Read().desired.render_resolution == RenderResolution::Native4K &&
-          metal_reload.Read().desired.metal_fx == true,
-          "metal backend / 4K / MetalFX was lost on reload");
+          metal_reload.Read().desired.metal_fx == true &&
+          metal_reload.Read().desired.metal_anisotropy == 8 &&
+          metal_reload.Read().desired.metal_cas_sharpness == 35 &&
+          metal_reload.Read().desired.metal_msaa == MetalMsaa::Msaa4x &&
+          metal_reload.Read().desired.metal_fxaa == true &&
+          metal_reload.Read().desired.metal_half_res_lights == false &&
+          metal_reload.Read().desired.metal_standalone == true,
+          "metal backend / 4K / MetalFX / anisotropy / CAS / AA / lighting quality was lost on reload");
     const auto metal_plan = metal_reload.BuildLaunchPlan();
     std::map<std::string, std::string> metal_map;
     for (const auto& item : metal_plan.cvars) metal_map[item.name] = item.value;
     Check(metal_map.at("cosmic.backend") == "metal" && metal_map.at("cosmic.metal_guest") == "true" &&
-          metal_map.at("nxr.resolution_scale") == "3" && metal_map.at("native_metal.metalfx") == "true",
-          "metal launch plan did not configure native Metal 4K + MetalFX");
+          metal_map.at("nxr.resolution_scale") == "3" && metal_map.at("native_metal.metalfx") == "true" &&
+          metal_map.at("native_metal.anisotropy") == "8" &&
+          metal_map.at("native_metal.cas_sharpness") == "35" &&
+          metal_map.at("native_metal.msaa") == "4" &&
+          metal_map.at("native_metal.fxaa") == "true" &&
+          metal_map.at("native_metal.half_res_lights") == "false" &&
+          metal_map.at("native_metal.standalone") == "true",
+          "metal launch plan did not configure native Metal 4K + MetalFX + anisotropy + CAS + 4x MSAA + FXAA + full lighting + standalone");
     auto automatic = baseline; automatic.render_resolution = RenderResolution::Automatic;
     Store automatic_store(temp.path / "automatic.toml", baseline);
     Check(automatic_store.Apply(automatic).ok() && automatic_store.Save().ok(), "automatic scale was not supported");

@@ -1770,6 +1770,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  if(!null_texture){e="null texture allocation failed";return false;}
 
  uint32_t scaled_texture_mask=0;
+ uint32_t bilinear_upsample_mask=0;
  bool samples_resolved_rt = false;
  const auto upload_queue = defer_draw && GetNativeMetalSettings().private_guest_textures.Get() ? q : nil;
  auto load_texture_fetch = [&](uint32_t fetch_idx, id<MTLTexture> __strong& out_base, id<MTLTexture> __strong& out_view) -> bool {
@@ -1910,6 +1911,9 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      e="texture format "+std::to_string(uint32_t(fetch.format))+" unsupported (RGBA8, guest DXT1/DXT4_5, R8, or D24S8 only)";return false;
    }
    if(source&&source->render_scale>1)scaled_texture_mask|=1u<<fetch_idx;
+   if (source && source->half_res_light && render_scale > 1 && fetch_idx < 32) {
+     bilinear_upsample_mask |= 1u << fetch_idx;
+   }
    uint8_t signs=x::SwizzleSigns(fetch);if(signs!=0){e="texture signs/gamma unsupported";return false;}
    const bool is_depth = fetch.format == x::TextureFormat::k_24_8 || fetch.format == x::TextureFormat::k_24_8_FLOAT;
    const bool is_r8 = fetch.format == x::TextureFormat::k_8;
@@ -1941,10 +1945,15 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    return true;
  };
 
- auto create_sampler = [&](const rg::DXBCShader::SamplerBinding& sb) -> id<MTLSamplerState> {
+ auto create_sampler = [&](const rg::DXBCShader::SamplerBinding& sb, bool& clamp_neg_lod) -> id<MTLSamplerState> {
+   clamp_neg_lod = false;
    auto fetch=regs.GetTextureFetch(sb.fetch_constant);
    x::TextureFilter mag=sb.mag_filter==x::TextureFilter::kUseFetchConst?fetch.mag_filter:sb.mag_filter;
    x::TextureFilter min=sb.min_filter==x::TextureFilter::kUseFetchConst?fetch.min_filter:sb.min_filter;
+   if (sb.fetch_constant < 32 && (bilinear_upsample_mask & (1u << sb.fetch_constant))) {
+     mag = x::TextureFilter::kLinear;
+     min = x::TextureFilter::kLinear;
+   }
    x::TextureFilter mip=sb.mip_filter==x::TextureFilter::kUseFetchConst?fetch.mip_filter:sb.mip_filter;
    x::AnisoFilter aniso=sb.aniso_filter==x::AnisoFilter::kUseFetchConst?fetch.aniso_filter:sb.aniso_filter;
    x::ClampMode cx,cy,cz;x::GetClampModesForDimension(fetch,cx,cy,cz);
@@ -1987,6 +1996,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        fetch.mip_max_level > fetch.mip_min_level) {
      const NSUInteger clamped_aniso = NSUInteger(std::clamp(forced_aniso, 1u, 16u));
      max_aniso = std::max(max_aniso, clamped_aniso);
+     mip = x::TextureFilter::kLinear;
+     clamp_neg_lod = true;
    }
    const uint64_t skey_bits =
        (uint64_t(uint32_t(mag) & 3u)) |
@@ -2049,10 +2060,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
  }
  for(const auto& sb:pixel_samplers){
-   auto samp=create_sampler(sb);
+   bool clamp_neg_lod = false;
+   auto samp=create_sampler(sb, clamp_neg_lod);
    if(!samp){e="pixel sampler creation failed";return false;}
    uint32_t s_slot=uint32_t(descriptor_samplers.size());
    float bias=float(regs.GetTextureFetch(sb.fetch_constant).lod_bias)/32.0f;
+   if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
    descriptor_samplers.emplace_back(samp,bias);
    if(sb.bindless_descriptor_index>=pind_values.size())pind_values.resize(sb.bindless_descriptor_index+1,0);
    pind_values[sb.bindless_descriptor_index]=s_slot;
@@ -2082,10 +2095,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
  }
  for(const auto& sb:shaders.vertex_samplers){
-   auto samp=create_sampler(sb);
+   bool clamp_neg_lod = false;
+   auto samp=create_sampler(sb, clamp_neg_lod);
    if(!samp){e="vertex sampler creation failed";return false;}
    uint32_t s_slot=uint32_t(descriptor_samplers.size());
    float bias=float(regs.GetTextureFetch(sb.fetch_constant).lod_bias)/32.0f;
+   if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
    descriptor_samplers.emplace_back(samp,bias);
    if(sb.bindless_descriptor_index>=vind_values.size())vind_values.resize(sb.bindless_descriptor_index+1,0);
    vind_values[sb.bindless_descriptor_index]=s_slot;

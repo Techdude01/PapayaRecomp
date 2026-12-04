@@ -154,6 +154,7 @@ struct Backend::Impl {
     uint8_t comparison_tolerance = 0;
     std::filesystem::path capture;
     std::vector<uint8_t> expected;
+    bool verify_pixels = true;
   };
 
   id<MTLDevice> device = nil;
@@ -219,27 +220,29 @@ struct Backend::Impl {
         if (!pixels) {
           result.error = "Native Metal completed readback has no shared contents";
         } else {
-          const auto expected = BGRA(slot.rgba);
           result.pixels_match = true;
-          for (uint32_t y = 0; y < slot.height && result.pixels_match; ++y) {
-            const uint8_t* row = pixels + static_cast<size_t>(y) * slot.row_bytes;
-            if (slot.expected.empty()) {
-              for (uint32_t x = 0; x < slot.width; ++x) {
-                if (std::memcmp(row + size_t(x)*4, expected.data(), 4) != 0) {
+          if (slot.verify_pixels) {
+            const auto expected = BGRA(slot.rgba);
+            for (uint32_t y = 0; y < slot.height && result.pixels_match; ++y) {
+              const uint8_t* row = pixels + static_cast<size_t>(y) * slot.row_bytes;
+              if (slot.expected.empty()) {
+                for (uint32_t x = 0; x < slot.width; ++x) {
+                  if (std::memcmp(row + size_t(x)*4, expected.data(), 4) != 0) {
+                    result.pixels_match = false;
+                    result.error = "Native Metal exact BGRA mismatch at row " + std::to_string(y);
+                    break;
+                  }
+                }
+              } else {
+                const uint8_t* wanted_row = slot.expected.data() + size_t(y) * slot.width * 4;
+                bool mismatch=false;
+                for(size_t i=0;i<size_t(slot.width)*4;++i)
+                  if(std::abs(int(row[i])-int(wanted_row[i]))>slot.comparison_tolerance){mismatch=true;break;}
+                if (mismatch) {
                   result.pixels_match = false;
-                  result.error = "Native Metal exact BGRA mismatch at row " + std::to_string(y);
+                  result.error = "Native Metal BGRA reference mismatch at row " + std::to_string(y) + " (tolerance " + std::to_string(slot.comparison_tolerance) + ")";
                   break;
                 }
-              }
-            } else {
-              const uint8_t* wanted_row = slot.expected.data() + size_t(y) * slot.width * 4;
-              bool mismatch=false;
-              for(size_t i=0;i<size_t(slot.width)*4;++i)
-                if(std::abs(int(row[i])-int(wanted_row[i]))>slot.comparison_tolerance){mismatch=true;break;}
-              if (mismatch) {
-                result.pixels_match = false;
-                result.error = "Native Metal BGRA reference mismatch at row " + std::to_string(y) + " (tolerance " + std::to_string(slot.comparison_tolerance) + ")";
-                break;
               }
             }
           }
@@ -378,6 +381,7 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
          gpu_vsync.value()->GetText() == "false");
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
+    layer.contentsGravity = kCAGravityResizeAspect;
     layer.colorspace = nullptr;
     layer.drawableSize = (width && height) ? CGSizeMake(width, height)
                                            : CGSizeMake(1, 1);
@@ -471,7 +475,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   void* front_texture, uint64_t guest_frame_id,
                                   const TemporalInputs* temporal) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
-      letterbox_rect.size()!=4 || (!capture.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
+      letterbox_rect.size()!=4 ||
+      (!capture.empty() && !expected_bgra.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
     error="Native Metal PresentQuad invalid source or capture reference";
     return SubmitResult::error;
   }
@@ -549,6 +554,21 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       return SubmitResult::busy;
     }
     id<MTLTexture> target_tex = drawable.texture;
+    const uint32_t dst_w = uint32_t(target_tex.width);
+    const uint32_t dst_h = uint32_t(target_tex.height);
+    std::array<float, 4> vp = {letterbox_rect[0], letterbox_rect[1], letterbox_rect[2], letterbox_rect[3]};
+    if (dst_w != impl_->width || dst_h != impl_->height ||
+        vp[0] < 0.0f || vp[1] < 0.0f ||
+        vp[0] + vp[2] > float(dst_w) + 0.5f ||
+        vp[1] + vp[3] > float(dst_h) + 0.5f) {
+      const float s = std::min(float(dst_w) / float(source_width), float(dst_h) / float(source_height));
+      const uint32_t rw = std::max(1u, uint32_t(float(source_width) * s));
+      const uint32_t rh = std::max(1u, uint32_t(float(source_height) * s));
+      vp[0] = float((dst_w - rw) / 2);
+      vp[1] = float((dst_h - rh) / 2);
+      vp[2] = float(rw);
+      vp[3] = float(rh);
+    }
     id<MTLTexture> src_tex = nil;
     if (front_texture) {
       src_tex = (__bridge id<MTLTexture>)front_texture;
@@ -612,34 +632,119 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           uint swizzle;
           uint gamma_identity;
           float sharpness;
+          uint fxaa;
         };
+        static inline float3 sample_swizzled(texture2d<half,access::sample> tex, sampler s,
+                                             float2 uv, uint sw) {
+          half4 c = tex.sample(s, uv);
+          float3 out;
+          for (uint i = 0; i < 3; ++i) {
+            uint ch = (sw >> (3 * i)) & 7u;
+            out[i] = ch < 4u ? float(c[ch]) : float(ch & 1u);
+          }
+          return out;
+        }
+        static inline float fxaa_luma(float3 rgb) {
+          return dot(rgb, float3(0.299f, 0.587f, 0.114f));
+        }
         fragment half4 ps(VertexOut in [[stage_in]],
                           texture2d<half,access::sample> tex [[texture(0)]],
                           texture2d<half,access::read> lut [[texture(1)]],
                           constant PresentParams& params [[buffer(0)]]) {
           constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-          half4 c = tex.sample(s, in.uv);
+          float2 inv_size = float2(1.0f / float(tex.get_width()), 1.0f / float(tex.get_height()));
+          float3 rgb = sample_swizzled(tex, s, in.uv, params.swizzle);
+          if (params.fxaa != 0u) {
+            float lumaM = fxaa_luma(rgb);
+            float lumaN = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle));
+            float lumaS = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle));
+            float lumaW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle));
+            float lumaE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle));
+            float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+            float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+            float lumaRange = lumaMax - lumaMin;
+            if (lumaRange >= max(0.0312f, lumaMax * 0.125f)) {
+              float lumaNW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, -inv_size.y), params.swizzle));
+              float lumaNE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, -inv_size.y), params.swizzle));
+              float lumaSW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, inv_size.y), params.swizzle));
+              float lumaSE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, inv_size.y), params.swizzle));
+              float lumaNS = lumaN + lumaS;
+              float lumaWE = lumaW + lumaE;
+              float subpixNSWE = lumaNS + lumaWE;
+              float subpixNWSWNESE = lumaNW + lumaSW + lumaNE + lumaSE;
+              float edgeH = abs(-2.0f * lumaW + lumaNW + lumaSW) +
+                            abs(-2.0f * lumaM + lumaNS) * 2.0f +
+                            abs(-2.0f * lumaE + lumaNE + lumaSE);
+              float edgeV = abs(-2.0f * lumaN + lumaNW + lumaNE) +
+                            abs(-2.0f * lumaM + lumaWE) * 2.0f +
+                            abs(-2.0f * lumaS + lumaSW + lumaSE);
+              bool isH = edgeH >= edgeV;
+              float stepLen = isH ? inv_size.y : inv_size.x;
+              float luma1 = isH ? lumaN : lumaW;
+              float luma2 = isH ? lumaS : lumaE;
+              float grad1 = luma1 - lumaM;
+              float grad2 = luma2 - lumaM;
+              bool is1Steepest = abs(grad1) >= abs(grad2);
+              float gradScaled = 0.25f * max(abs(grad1), abs(grad2));
+              float lumaLocalAvg;
+              if (is1Steepest) {
+                stepLen = -stepLen;
+                lumaLocalAvg = 0.5f * (luma1 + lumaM);
+              } else {
+                lumaLocalAvg = 0.5f * (luma2 + lumaM);
+              }
+              float2 curUv = in.uv;
+              if (isH) curUv.y += stepLen * 0.5f; else curUv.x += stepLen * 0.5f;
+              float2 off = isH ? float2(inv_size.x, 0.0f) : float2(0.0f, inv_size.y);
+              float2 uv1 = curUv - off;
+              float2 uv2 = curUv + off;
+              float lumaEnd1 = fxaa_luma(sample_swizzled(tex, s, uv1, params.swizzle)) - lumaLocalAvg;
+              float lumaEnd2 = fxaa_luma(sample_swizzled(tex, s, uv2, params.swizzle)) - lumaLocalAvg;
+              bool reached1 = abs(lumaEnd1) >= gradScaled;
+              bool reached2 = abs(lumaEnd2) >= gradScaled;
+              const float steps[7] = {1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f, 8.0f};
+              for (int k = 0; k < 7 && !(reached1 && reached2); ++k) {
+                if (!reached1) {
+                  uv1 -= off * steps[k];
+                  lumaEnd1 = fxaa_luma(sample_swizzled(tex, s, uv1, params.swizzle)) - lumaLocalAvg;
+                  reached1 = abs(lumaEnd1) >= gradScaled;
+                }
+                if (!reached2) {
+                  uv2 += off * steps[k];
+                  lumaEnd2 = fxaa_luma(sample_swizzled(tex, s, uv2, params.swizzle)) - lumaLocalAvg;
+                  reached2 = abs(lumaEnd2) >= gradScaled;
+                }
+              }
+              float dist1 = isH ? (in.uv.x - uv1.x) : (in.uv.y - uv1.y);
+              float dist2 = isH ? (uv2.x - in.uv.x) : (uv2.y - in.uv.y);
+              bool isDir1 = dist1 < dist2;
+              float distMin = min(dist1, dist2);
+              bool goodSpan = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0f) != ((lumaM - lumaLocalAvg) < 0.0f);
+              float edgeOffset = goodSpan ? (-distMin / max(dist1 + dist2, 1e-6f) + 0.5f) : 0.0f;
+              float subpixA = subpixNSWE * 2.0f + subpixNWSWNESE;
+              float subpixB = clamp(abs((subpixA / 12.0f) - lumaM) / lumaRange, 0.0f, 1.0f);
+              float subpixC = (-2.0f * subpixB + 3.0f) * subpixB * subpixB;
+              float subpixF = subpixC * subpixC * 0.75f;
+              float finalOffset = max(edgeOffset, subpixF);
+              float2 finalUv = in.uv;
+              if (isH) finalUv.y += finalOffset * stepLen; else finalUv.x += finalOffset * stepLen;
+              rgb = sample_swizzled(tex, s, finalUv, params.swizzle);
+            }
+          }
           if (params.sharpness > 0.0f) {
-            float2 inv_size = float2(1.0f / float(tex.get_width()), 1.0f / float(tex.get_height()));
-            float3 e = float3(c.rgb);
-            float3 b = float3(tex.sample(s, in.uv + float2(0.0f, -inv_size.y)).rgb);
-            float3 d = float3(tex.sample(s, in.uv + float2(-inv_size.x, 0.0f)).rgb);
-            float3 f = float3(tex.sample(s, in.uv + float2(inv_size.x, 0.0f)).rgb);
-            float3 h = float3(tex.sample(s, in.uv + float2(0.0f, inv_size.y)).rgb);
+            float3 e = rgb;
+            float3 b = sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle);
+            float3 d = sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle);
+            float3 f = sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle);
+            float3 h = sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle);
             float3 mn = min(min(min(b, d), min(f, h)), e);
             float3 mx = max(max(max(b, d), max(f, h)), e);
             float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, float3(1e-5f))));
             float peak = -1.0f / mix(8.0f, 5.0f, params.sharpness);
             float3 w = amp * peak;
-            float3 out_rgb = saturate((e + (b + d + f + h) * w) / (1.0f + 4.0f * w));
-            c.rgb = half3(out_rgb);
+            rgb = saturate((e + (b + d + f + h) * w) / (1.0f + 4.0f * w));
           }
-          const uint sw = params.swizzle;
-          half3 swz;
-          for (uint i = 0; i < 3; ++i) {
-            uint ch = (sw >> (3 * i)) & 7;
-            swz[i] = ch < 4 ? c[ch] : half(ch & 1);
-          }
+          half3 swz = half3(saturate(rgb));
           if (params.gamma_identity != 0) return half4(swz, half(1.0));
           uint3 idx = uint3(round(swz * half(255.0)));
           return half4(lut.read(uint2(idx.x, 0)).r,
@@ -681,12 +786,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
       [compute endEncoding];
     }
     id<MTLTexture> sample_tex = src_tex;
-    const uint32_t out_w = (letterbox_rect.size() >= 4 && letterbox_rect[2] >= 1.0f)
-                               ? uint32_t(letterbox_rect[2] + 0.5f)
-                               : impl_->width;
-    const uint32_t out_h = (letterbox_rect.size() >= 4 && letterbox_rect[3] >= 1.0f)
-                               ? uint32_t(letterbox_rect[3] + 0.5f)
-                               : impl_->height;
+    const uint32_t out_w = (vp[2] >= 1.0f) ? uint32_t(vp[2] + 0.5f) : dst_w;
+    const uint32_t out_h = (vp[3] >= 1.0f) ? uint32_t(vp[3] + 0.5f) : dst_h;
     bool used_temporal_fx = false;
     const bool want_temporal_fx =
         GetNativeMetalSettings().metalfx.Get() &&
@@ -898,18 +999,16 @@ kernel void build_temporal_inputs_ms(
     }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target_tex;
-    const bool full_drawable = letterbox_rect.size() >= 4 &&
-        letterbox_rect[0] <= 0.0f && letterbox_rect[1] <= 0.0f &&
-        letterbox_rect[2] >= float(impl_->width) && letterbox_rect[3] >= float(impl_->height);
+    const bool full_drawable =
+        vp[0] <= 0.0f && vp[1] <= 0.0f &&
+        vp[2] >= float(dst_w) && vp[3] >= float(dst_h);
     pass.colorAttachments[0].loadAction = full_drawable ? MTLLoadActionDontCare : MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
     auto enc = [command renderCommandEncoderWithDescriptor:pass];
     enc.label = @"Present.ScaleGamma";
     [enc setRenderPipelineState:s_quad_pso];
-    if (letterbox_rect.size() >= 4) {
-      [enc setViewport:{letterbox_rect[0], letterbox_rect[1], letterbox_rect[2], letterbox_rect[3], 0.0, 1.0}];
-    }
+    [enc setViewport:{vp[0], vp[1], vp[2], vp[3], 0.0, 1.0}];
     [enc setFragmentTexture:sample_tex atIndex:0];
     if (!impl_->gamma_valid || impl_->last_gamma != gamma || !impl_->gamma_tex) {
       std::array<uint8_t, 256 * 4> lut_bytes{};
@@ -947,13 +1046,19 @@ kernel void build_temporal_inputs_ms(
       uint32_t swizzle;
       uint32_t gamma_identity;
       float sharpness;
+      uint32_t fxaa;
     };
     const uint32_t cas_setting = GetNativeMetalSettings().cas_sharpness.Get();
     const float cas_sharpness =
-        (capture.empty() && cas_setting > 0)
+        ((capture.empty() || expected_bgra.empty()) && cas_setting > 0)
             ? float(std::clamp(cas_setting, 0u, 100u)) / 100.0f
             : 0.0f;
-    PresentParams present_params{swizzle, impl_->gamma_identity ? 1u : 0u, cas_sharpness};
+    const uint32_t fxaa_enabled =
+        ((capture.empty() || expected_bgra.empty()) && GetNativeMetalSettings().fxaa.Get())
+            ? 1u
+            : 0u;
+    PresentParams present_params{swizzle, impl_->gamma_identity ? 1u : 0u, cas_sharpness,
+                               fxaa_enabled};
     [enc setFragmentBytes:&present_params length:sizeof(present_params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
@@ -984,6 +1089,7 @@ kernel void build_temporal_inputs_ms(
     slot.height = impl_->height;
     slot.rgba = 0;
     slot.expected.assign(expected_bgra.begin(),expected_bgra.end());
+    slot.verify_pixels = !expected_bgra.empty();
     // GPU interpolation and UNORM conversion can differ from CPU float
     // evaluation by one quantization step. Other paths remain exact.
     slot.comparison_tolerance=1;
