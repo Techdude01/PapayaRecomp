@@ -37,6 +37,9 @@ std::vector<Field> ExplicitLaunchLocks() {
       {Field::HdExtraTextures, "native_metal.texture_extra_pack_dir"},
       {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
       {Field::HdTextureDump, "native_metal.texture_dump_dir"},
+      {Field::KeyboardMouse, "hid.mnk_mode"}, {Field::KeyboardMouse, "mnk_mode"},
+      {Field::MouseCamera, "hid.mnk_mouse"}, {Field::MouseCamera, "mnk_mouse"},
+      {Field::MouseSensitivity, "hid.mnk_sensitivity"},
   };
   auto& reg = REX_SETTINGS();
   std::vector<Field> result;

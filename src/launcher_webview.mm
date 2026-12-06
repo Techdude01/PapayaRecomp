@@ -140,6 +140,9 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
       {"hdTextures", d.hd_textures},
       {"hdTextureDump", d.hd_texture_dump},
       {"hdPackDir", pack_dir.string()},
+      {"keyboardMouse", d.keyboard_mouse},
+      {"mouseCamera", d.mouse_camera},
+      {"mouseSensitivity", d.mouse_sensitivity},
       {"hdInstalledCount", hd.installed_count},
       {"hdReadyToUpscaleCount", hd.ready_count},
       {"hdGenRunning", hd.running},
@@ -174,6 +177,9 @@ std::string BuildStateJson(Model& model, const HdUiState& hd) {
           {"hdTextures", model.Locked(Field::HdTextures)},
           {"hdTextureDump", model.Locked(Field::HdTextureDump)},
           {"hdPackDir", model.Locked(Field::HdTexturePackDir)},
+          {"keyboardMouse", model.Locked(Field::KeyboardMouse)},
+          {"mouseCamera", model.Locked(Field::MouseCamera)},
+          {"mouseSensitivity", model.Locked(Field::MouseSensitivity)},
           {"gameRoot", model.Locked(Field::GameDataRoot)},
       }},
   };
@@ -448,20 +454,38 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
     min-width: 36px; text-align: right; font-size: 11px; font-weight: 600;
     color: var(--text); font-variant-numeric: tabular-nums;
   }
+  .keymap-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 18px; padding: 4px 0;
+  }
+  .keymap-item {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.04);
+  }
+  .keymap-label { font-size: 12px; color: var(--muted); }
+  .kbd {
+    font-family: ui-monospace, Menlo, monospace; font-size: 11px; font-weight: 600;
+    color: var(--text); background: #0c0e0d; border: 1px solid var(--card-border);
+    border-radius: 5px; padding: 2px 7px; white-space: nowrap;
+  }
 </style>
 </head>
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="sidebar-drag"></div>
-    <div class="brand-box">
+    <div class="sidebar-drag" onmousedown="if(event.button===0)send({action:'drag'})"></div>
+    <div class="brand-box" onmousedown="if(event.button===0)send({action:'drag'})">
       <svg class="omni-badge" viewBox="0 0 64 64" fill="none">
-        <circle cx="32" cy="32" r="29" fill="#111512" stroke="var(--accent)" stroke-width="2.4"/>
-        <circle cx="32" cy="32" r="23" fill="#0c0e0d" stroke="rgba(255,255,255,0.12)" stroke-width="1.2"/>
-        <polygon points="15,15 49,15 32,32" fill="var(--accent)"/>
-        <polygon points="15,49 49,49 32,32" fill="var(--accent)"/>
-        <polygon points="15,18 29,32 15,46" fill="#0c0e0d"/>
-        <polygon points="49,18 35,32 49,46" fill="#0c0e0d"/>
+        <defs>
+          <clipPath id="omniDialClip">
+            <circle cx="32" cy="32" r="19.2"/>
+          </clipPath>
+        </defs>
+        <circle cx="32" cy="32" r="29.2" fill="#0c0e0d" stroke="var(--accent)" stroke-opacity="0.72" stroke-width="1.5"/>
+        <circle cx="32" cy="32" r="23" fill="#0c0e0d" stroke="var(--accent)" stroke-width="2.8"/>
+        <g clip-path="url(#omniDialClip)">
+          <path d="M 12 10 L 52 10 L 36.2 30.8 Q 35.5 32 36.2 33.2 L 52 54 L 12 54 L 27.8 33.2 Q 28.5 32 27.8 30.8 Z" fill="var(--accent)"/>
+        </g>
       </svg>
       <div>
         <div class="brand-name">COSMICR</div>
@@ -474,6 +498,14 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
         <span>Video &amp; Metal</span>
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
       </button>
+      <button type="button" class="nav-btn" id="nav-controls" onclick="setTab('controls')">
+        <span>Controls</span>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
+      <button type="button" class="nav-btn" id="nav-textures" onclick="setTab('textures')">
+        <span>HD Textures</span>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
       <button type="button" class="nav-btn" id="nav-files" onclick="setTab('files')">
         <span>Game Files</span>
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
@@ -484,7 +516,7 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
   </aside>
 
   <div class="main">
-    <div class="main-topbar">
+    <div class="main-topbar" onmousedown="if(event.button===0)send({action:'drag'})">
       <span class="tb-title" id="tbTitle">COSMICR · NATIVE METAL</span>
     </div>
     <div class="content" id="content"></div>
@@ -516,6 +548,7 @@ let st = {
   backend: 'Metal', res: '1440p', fps: '180', msaa: 'Auto', metalAa: '2x MSAA', metalFxaa: false, shadowScale: 'Auto', anisotropy: 16, casSharpness: 0, metalfx: false, metalfxTemporal: false, metalHalfResLights: true, metalStandalone: true, aa: 'FXAA',
   fullscreen: true, vsync: false, hud: false, mute: false,
   hdTextures: false, hdTextureDump: false, hdPackDir: '',
+  keyboardMouse: false, mouseCamera: true, mouseSensitivity: 100,
   hdInstalledCount: 0, hdReadyToUpscaleCount: 0,
   hdGenRunning: false, hdGenDone: 0, hdGenTotal: 0, hdGenMessage: '',
   gameRoot: '', verified: false, busy: false, canPlay: false, unsaved: false,
@@ -530,6 +563,8 @@ function send(msg) {
 function setTab(t) {
   tab = t;
   document.getElementById('nav-video').classList.toggle('active', t === 'video');
+  document.getElementById('nav-controls').classList.toggle('active', t === 'controls');
+  document.getElementById('nav-textures').classList.toggle('active', t === 'textures');
   document.getElementById('nav-files').classList.toggle('active', t === 'files');
   render();
 }
@@ -564,7 +599,95 @@ function render() {
 
   const c = document.getElementById('content');
   const prevScroll = c.scrollTop;
-  if (tab === 'files') {
+  if (tab === 'controls') {
+    const kbmOn = !!st.keyboardMouse;
+    const mouseCamOn = !!st.mouseCamera;
+    const sensPct = Number(st.mouseSensitivity || 100);
+    const sensDisabled = !!lk.mouseSensitivity || !kbmOn || !mouseCamOn;
+    c.innerHTML = `
+      <div class="pane-header"><div class="pane-title">Keyboard &amp; Mouse</div></div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-title">Enable Keyboard &amp; Mouse</div>
+            <div class="row-sub">Play without a controller using WASD + Mouse (works alongside any gamepad on Player 1)</div>
+          </div>
+          ${sw('keyboardMouse', kbmOn, lk.keyboardMouse)}
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-title">Mouse Camera Look</div>
+            <div class="row-sub">Moves camera with the mouse and locks cursor in-game (Cmd+Tab or unfocus to release)</div>
+          </div>
+          ${sw('mouseCamera', mouseCamOn, lk.mouseCamera || !kbmOn)}
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-title">Mouse Sensitivity</div>
+            <div class="row-sub">Camera speed multiplier when Mouse Camera Look is enabled</div>
+          </div>
+          <div class="slider-wrap ${sensDisabled?'disabled':''}"><input type="range" class="slider" min="10" max="300" step="5" value="${sensPct}" ${sensDisabled?'disabled':''} oninput="document.getElementById('sensVal').textContent=this.value+'%'" onchange="setField('mouseSensitivity',Number(this.value))" /><span class="slider-val" id="sensVal">${sensPct}%</span></div>
+        </div>
+      </div>
+
+      <div class="pane-header"><div class="pane-title">Default Keymap</div></div>
+      <div class="card" style="margin-bottom:0">
+        <div class="keymap-grid">
+          <div class="keymap-item"><span class="keymap-label">Move</span><span class="kbd">W A S D</span></div>
+          <div class="keymap-item"><span class="keymap-label">Camera</span><span class="kbd">Mouse / Arrows</span></div>
+          <div class="keymap-item"><span class="keymap-label">Jump (A)</span><span class="kbd">Space</span></div>
+          <div class="keymap-item"><span class="keymap-label">Grab / Cancel (B)</span><span class="kbd">F / Backspace</span></div>
+          <div class="keymap-item"><span class="keymap-label">Light Attack (X)</span><span class="kbd">Left Click</span></div>
+          <div class="keymap-item"><span class="keymap-label">Heavy Attack (Y)</span><span class="kbd">Right Click</span></div>
+          <div class="keymap-item"><span class="keymap-label">Shoulders (LB / RB)</span><span class="kbd">Q / E</span></div>
+          <div class="keymap-item"><span class="keymap-label">Triggers (LT / RT)</span><span class="kbd">R / C · Mouse4</span></div>
+          <div class="keymap-item"><span class="keymap-label">Quick-Select (D-Pad)</span><span class="kbd">1 2 3 4</span></div>
+          <div class="keymap-item"><span class="keymap-label">Pause / Back</span><span class="kbd">Esc, Enter / Tab</span></div>
+        </div>
+      </div>`;
+  } else if (tab === 'textures') {
+    c.innerHTML = `
+      <div class="pane-header"><div class="pane-title">HD Texture Pack</div></div>
+      <div class="card" style="margin-bottom:0">
+        ${!isMetal ? `
+        <div class="row">
+          <div>
+            <div class="row-title">Native Metal Required</div>
+            <div class="row-sub">Switch Graphics Backend to Metal in Video &amp; Metal to use 4× BC7 HD textures in-game</div>
+          </div>
+        </div>` : ''}
+        <div class="row">
+          <div>
+            <div class="row-title">Enable HD Texture Pack (4× BC7)</div>
+            <div class="row-sub">${st.hdInstalledCount} installed${st.hdReadyToUpscaleCount > 0 ? ` · ${st.hdReadyToUpscaleCount} ready to upscale` : ''}</div>
+          </div>
+          ${sw('hdTextures', !!st.hdTextures, lk.hdTextures || !isMetal)}
+        </div>
+        <div class="row" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div class="row-title">Texture Pack Folder</div>
+              <div class="row-sub">${st.hdPackDir ? esc(st.hdPackDir) : 'Default Application Support folder'}</div>
+            </div>
+            <div class="hd-actions" style="margin-top:0;">
+              <button type="button" class="btn-sec" ${lk.hdPackDir||st.hdGenRunning?'disabled':''} onclick="send({action:'chooseHdFolder'})">Choose Folder…</button>
+              <button type="button" class="btn-sec" onclick="send({action:'openHdFolder'})">Open Folder</button>
+              ${st.hdGenRunning
+                ? `<button type="button" class="btn-sec" onclick="send({action:'cancelHd'})">Cancel</button>`
+                : `<button type="button" class="btn-accent-sec" onclick="send({action:'generateHd'})">Generate HD Textures</button>`}
+            </div>
+          </div>
+          ${(st.hdGenRunning || st.hdGenMessage) ? `
+          <div class="hd-prog-wrap">
+            ${st.hdGenRunning ? `
+            <div class="hd-prog-bar">
+              <div class="hd-prog-fill" style="width:${st.hdGenTotal > 0 ? Math.min(100, Math.round((st.hdGenDone * 100) / st.hdGenTotal)) : 12}%"></div>
+            </div>` : ''}
+            <div class="hd-prog-text">${st.hdGenRunning && st.hdGenTotal > 0 ? `${st.hdGenDone}/${st.hdGenTotal} · ` : ''}${esc(st.hdGenMessage)}</div>
+          </div>` : ''}
+        </div>
+      </div>`;
+  } else if (tab === 'files') {
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Xbox 360 Game Files</div></div>
       <div class="card">
@@ -680,41 +803,6 @@ function render() {
           ${seg('aa', st.aa, ['Off', 'FXAA', 'SMAA'], lk.aa)}
         </div>`}
       </div>
-
-      ${isMetal ? `
-      <div class="pane-header"><div class="pane-title">HD Texture Pack</div></div>
-      <div class="card">
-        <div class="row">
-          <div>
-            <div class="row-title">Enable HD Texture Pack (4× BC7)</div>
-            <div class="row-sub">${st.hdInstalledCount} installed${st.hdReadyToUpscaleCount > 0 ? ` · ${st.hdReadyToUpscaleCount} ready to upscale` : ''}</div>
-          </div>
-          ${sw('hdTextures', !!st.hdTextures, lk.hdTextures)}
-        </div>
-        <div class="row" style="flex-direction:column;align-items:stretch;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-            <div>
-              <div class="row-title">Texture Pack Folder</div>
-              <div class="row-sub">${st.hdPackDir ? esc(st.hdPackDir) : 'Default Application Support folder'}</div>
-            </div>
-            <div class="hd-actions" style="margin-top:0;">
-              <button type="button" class="btn-sec" ${lk.hdPackDir||st.hdGenRunning?'disabled':''} onclick="send({action:'chooseHdFolder'})">Choose Folder…</button>
-              <button type="button" class="btn-sec" onclick="send({action:'openHdFolder'})">Open Folder</button>
-              ${st.hdGenRunning
-                ? `<button type="button" class="btn-sec" onclick="send({action:'cancelHd'})">Cancel</button>`
-                : `<button type="button" class="btn-accent-sec" onclick="send({action:'generateHd'})">Generate HD Textures</button>`}
-            </div>
-          </div>
-          ${(st.hdGenRunning || st.hdGenMessage) ? `
-          <div class="hd-prog-wrap">
-            ${st.hdGenRunning ? `
-            <div class="hd-prog-bar">
-              <div class="hd-prog-fill" style="width:${st.hdGenTotal > 0 ? Math.min(100, Math.round((st.hdGenDone * 100) / st.hdGenTotal)) : 12}%"></div>
-            </div>` : ''}
-            <div class="hd-prog-text">${st.hdGenRunning && st.hdGenTotal > 0 ? `${st.hdGenDone}/${st.hdGenTotal} · ` : ''}${esc(st.hdGenMessage)}</div>
-          </div>` : ''}
-        </div>
-      </div>` : ''}
 
       <div class="pane-header"><div class="pane-title">Display &amp; Audio</div></div>
       <div class="card" style="margin-bottom:0">
@@ -956,6 +1044,12 @@ struct WebViewWindow::Impl {
         d.hd_textures = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"hdTextureDump"] && [val isKindOfClass:[NSNumber class]]) {
         d.hd_texture_dump = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"keyboardMouse"] && [val isKindOfClass:[NSNumber class]]) {
+        d.keyboard_mouse = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"mouseCamera"] && [val isKindOfClass:[NSNumber class]]) {
+        d.mouse_camera = [(NSNumber*)val boolValue];
+      } else if ([field isEqualToString:@"mouseSensitivity"] && [val isKindOfClass:[NSNumber class]]) {
+        d.mouse_sensitivity = std::clamp([(NSNumber*)val intValue], 10, 300);
       }
       PushState();
       return;
@@ -1105,6 +1199,13 @@ struct WebViewWindow::Impl {
       PushState(true);
       return;
     }
+    if ([action isEqualToString:@"drag"]) {
+      NSEvent* ev = [NSApp currentEvent];
+      if (panel_window && ev && (ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeLeftMouseDragged)) {
+        [panel_window performWindowDragWithEvent:ev];
+      }
+      return;
+    }
     if ([action isEqualToString:@"quit"]) {
       if (model) model->Cancel();
       if (on_quit) on_quit();
@@ -1116,6 +1217,18 @@ struct WebViewWindow::Impl {
 
 @interface CosmicLauncherWebDelegate : NSObject <WKScriptMessageHandler, NSWindowDelegate>
 @property (nonatomic, assign) cosmic::launcher::WebViewWindow::Impl* impl;
+@end
+
+@interface CosmicLauncherDragView : NSView
+@end
+
+@implementation CosmicLauncherDragView
+- (BOOL)mouseDownCanMoveWindow {
+  return YES;
+}
+- (void)mouseDown:(NSEvent*)event {
+  [self.window performWindowDragWithEvent:event];
+}
 @end
 
 @implementation CosmicLauncherWebDelegate
@@ -1177,11 +1290,25 @@ void WebViewWindow::Show() {
     win.delegate = del;
     [win center];
 
-    WKWebView* wv = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+    NSView* container = [[NSView alloc] initWithFrame:frame];
+    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    WKWebView* wv = [[WKWebView alloc] initWithFrame:container.bounds configuration:cfg];
     wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [wv setValue:@NO forKey:@"drawsBackground"];
     [wv loadHTMLString:kLauncherHtml baseURL:nil];
-    win.contentView = wv;
+    [container addSubview:wv];
+
+    // Native titlebar drag strip (avoids traffic lights at x < 76) since WKWebView ignores -webkit-app-region.
+    constexpr CGFloat kTrafficLightsRight = 76.0;
+    constexpr CGFloat kDragHeight = 40.0;
+    CosmicLauncherDragView* drag_view = [[CosmicLauncherDragView alloc]
+        initWithFrame:NSMakeRect(kTrafficLightsRight, frame.size.height - kDragHeight,
+                                 frame.size.width - kTrafficLightsRight, kDragHeight)];
+    drag_view.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [container addSubview:drag_view];
+
+    win.contentView = container;
 
     impl_->panel_window = win;
     impl_->webview = wv;

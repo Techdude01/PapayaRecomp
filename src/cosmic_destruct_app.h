@@ -235,6 +235,29 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // never flashes a black/fullscreen game window before the launcher panel appears.
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.sdl.start_hidden", "true");
 
+    // Seed action-game-friendly Keyboard & Mouse defaults at title layer so user config/CLI win.
+    static constexpr std::pair<const char*, const char*> kDefaultKbmBinds[] = {
+        {"hid.keybind_a", "Space"},
+        {"hid.keybind_b", "F,Backspace"},
+        {"hid.keybind_x", "LMB"},
+        {"hid.keybind_y", "RMB"},
+        {"hid.keybind_left_shoulder", "Q"},
+        {"hid.keybind_right_shoulder", "E"},
+        {"hid.keybind_left_trigger", "R"},
+        {"hid.keybind_right_trigger", "C,Mouse4"},
+        {"hid.keybind_lstick_press", "G"},
+        {"hid.keybind_rstick_press", "MMB,T"},
+        {"hid.keybind_back", "Tab"},
+        {"hid.keybind_start", "Escape,Return"},
+        {"hid.keybind_dpad_up", "1"},
+        {"hid.keybind_dpad_down", "2"},
+        {"hid.keybind_dpad_left", "3"},
+        {"hid.keybind_dpad_right", "4"},
+    };
+    for (const auto& [key, val] : kDefaultKbmBinds) {
+      (void)settings.SetText(rex::SettingLayer::kTitle, key, val);
+    }
+
     // Pre-seed kRestart settings (refresh rate, standalone gpu.driver, vsync) from saved user
     // preferences at kTitle layer so CLI/env overrides still win, and saved values take effect on first launch.
     bool saved_vulkan = false;
@@ -1387,6 +1410,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
       bool hd_texture_dump_enabled = false;
       bool saw_metal_backend = false;
       bool saw_metal_standalone = false;
+      bool kbm_enabled = false;
+      bool mouse_camera_enabled = true;
       std::string hd_texture_pack_dir;
       auto extract_quoted = [](const std::string& ln) -> std::string {
         const size_t eq = ln.find('=');
@@ -1535,6 +1560,23 @@ class CosmicDestructApp : public rex::app::TitleApp {
         } else if (line.find("hd_textures") != std::string::npos) {
           if (line.find("true") != std::string::npos) hd_textures_enabled = true;
           else if (line.find("false") != std::string::npos) hd_textures_enabled = false;
+        } else if (line.find("keyboard_mouse") != std::string::npos) {
+          if (line.find("true") != std::string::npos) kbm_enabled = true;
+          else if (line.find("false") != std::string::npos) kbm_enabled = false;
+        } else if (line.find("mouse_camera") != std::string::npos) {
+          if (line.find("true") != std::string::npos) mouse_camera_enabled = true;
+          else if (line.find("false") != std::string::npos) mouse_camera_enabled = false;
+        } else if (line.find("mouse_sensitivity") != std::string::npos) {
+          const size_t eq = line.find('=');
+          if (eq != std::string::npos) {
+            try {
+              const int pct = std::clamp(std::stoi(line.substr(eq + 1)), 10, 300);
+              char buf[16];
+              std::snprintf(buf, sizeof(buf), "%.2f", pct / 100.0);
+              cosmic::settings::ApplySavedLaunchFlag("hid.mnk_sensitivity", buf);
+            } catch (...) {
+            }
+          }
         } else if (line.find("render_resolution") != std::string::npos) {
           if (line.find("4k") != std::string::npos || line.find("4K") != std::string::npos) {
             cosmic::settings::ApplySavedLaunchFlag("nxr.resolution_scale", "3");
@@ -1552,6 +1594,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
       if (saw_metal_backend && !saw_metal_standalone) {
         cosmic::settings::ApplySavedLaunchFlag("native_metal.standalone", "true");
       }
+      cosmic::settings::ApplySavedLaunchFlag("hid.mnk_mode", kbm_enabled ? "true" : "false");
+      cosmic::settings::ApplySavedLaunchFlag(
+          "hid.mnk_mouse", (kbm_enabled && mouse_camera_enabled) ? "true" : "false");
       if (hd_textures_enabled) {
         const std::filesystem::path dir = hd_texture_pack_dir.empty()
                                               ? cosmic::settings::DefaultHdTexturePackDir()

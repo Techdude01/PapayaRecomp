@@ -5,6 +5,7 @@
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 
@@ -95,6 +96,18 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
     if (!dump_val.empty()) {
       baseline.hd_texture_dump = true;
     }
+    baseline.keyboard_mouse = Boolean("hid.mnk_mode", false);
+    baseline.mouse_camera = Explicit("hid.mnk_mouse") ? Boolean("hid.mnk_mouse", true)
+                          : (baseline.keyboard_mouse ? Boolean("hid.mnk_mouse", true) : true);
+    {
+      double sens = 1.0;
+      try {
+        const auto s = BaselineValue("hid.mnk_sensitivity");
+        if (!s.empty()) sens = std::stod(s);
+      } catch (...) {
+      }
+      baseline.mouse_sensitivity = std::clamp(int(std::lround(sens * 100.0)), 10, 300);
+    }
     baseline.game_data_root = BaselineValue("title.game_root");
     if (!baseline.game_data_root.empty()) baseline.game_data_root = std::filesystem::absolute(baseline.game_data_root);
     auto locks = ExplicitLaunchLocks();
@@ -117,7 +130,10 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::AudioMute, "apu.mute"}, {Field::HdTextures, "native_metal.texture_pack_dir"},
       {Field::HdExtraTextures, "native_metal.texture_extra_pack_dir"},
       {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
-      {Field::HdTextureDump, "native_metal.texture_dump_dir"}};
+      {Field::HdTextureDump, "native_metal.texture_dump_dir"},
+      {Field::KeyboardMouse, "hid.mnk_mode"},
+      {Field::MouseCamera, "hid.mnk_mouse"},
+      {Field::MouseSensitivity, "hid.mnk_sensitivity"}};
     for (const auto& [field, key] : keys) descriptions[field] = GetSettingText(key);
     descriptions[Field::OutputSize] = GetSettingText("ui.window_width") + " x " + GetSettingText("ui.window_height");
     if (const char* hud = std::getenv("MTL_HUD_ENABLED")) descriptions[Field::MetalHud] = hud;

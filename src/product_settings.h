@@ -20,7 +20,8 @@ enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
                    MetalMsaa, MetalShadowScale, MetalAnisotropy, MetalCasSharpness,
                    MetalFxaa, MetalFx, MetalFxTemporal, MetalHalfResLights,
                    MetalStandalone, AudioMute,
-                   HdTextures, HdExtraTextures, HdTextureDump, HdTexturePackDir };
+                   HdTextures, HdExtraTextures, HdTextureDump, HdTexturePackDir,
+                   KeyboardMouse, MouseCamera, MouseSensitivity };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -29,7 +30,7 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 23>& Definitions();
+const std::array<Definition, 26>& Definitions();
 
 std::filesystem::path DefaultHdTexturePackDir();
 std::filesystem::path DefaultHdExtraTexturePackDir();
@@ -60,6 +61,9 @@ struct Values {
   bool hd_extra_textures = true;
   bool hd_texture_dump = false;
   std::string hd_texture_pack_dir;
+  bool keyboard_mouse = false;
+  bool mouse_camera = true;
+  int mouse_sensitivity = 100;
   bool operator==(const Values&) const = default;
 };
 

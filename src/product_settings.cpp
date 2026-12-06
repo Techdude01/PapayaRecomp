@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -18,7 +19,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 23> kDefinitions{{
+constexpr std::array<Definition, 26> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -42,6 +43,9 @@ constexpr std::array<Definition, 23> kDefinitions{{
     {Field::HdExtraTextures, "hd_extra_textures", "Extra HD Textures", ApplyPolicy::RestartGame},
     {Field::HdTextureDump, "hd_texture_dump", "Dump new textures", ApplyPolicy::RestartGame},
     {Field::HdTexturePackDir, "hd_texture_pack_dir", "HD Texture Pack folder", ApplyPolicy::RestartGame},
+    {Field::KeyboardMouse, "keyboard_mouse", "Keyboard & Mouse", ApplyPolicy::RestartGame},
+    {Field::MouseCamera, "mouse_camera", "Mouse Camera", ApplyPolicy::RestartGame},
+    {Field::MouseSensitivity, "mouse_sensitivity", "Mouse Sensitivity", ApplyPolicy::RestartGame},
 }};
 
 bool Equal(Field field, const Values& a, const Values& b) {
@@ -69,6 +73,9 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::HdExtraTextures: return a.hd_extra_textures == b.hd_extra_textures;
     case Field::HdTextureDump: return a.hd_texture_dump == b.hd_texture_dump;
     case Field::HdTexturePackDir: return a.hd_texture_pack_dir == b.hd_texture_pack_dir;
+    case Field::KeyboardMouse: return a.keyboard_mouse == b.keyboard_mouse;
+    case Field::MouseCamera: return a.mouse_camera == b.mouse_camera;
+    case Field::MouseSensitivity: return a.mouse_sensitivity == b.mouse_sensitivity;
   }
   return false;
 }
@@ -202,7 +209,11 @@ std::string Serialize(const Values& v) {
                    {"hd_extra_textures", v.hd_extra_textures},
                    {"hd_texture_dump", v.hd_texture_dump},
                    {"hd_texture_pack_dir", v.hd_texture_pack_dir}};
+  toml::table controls{{"keyboard_mouse", v.keyboard_mouse},
+                       {"mouse_camera", v.mouse_camera},
+                       {"mouse_sensitivity", v.mouse_sensitivity}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
+                   {"controls", std::move(controls)},
                    {"game", toml::table{{"game_data_root", v.game_data_root.string()}}}};
   std::ostringstream text;
   text << toml::toml_formatter{root} << '\n';
@@ -224,6 +235,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
     return node->as_table();
   };
   const auto* video = section("video");
+  const auto* controls = section("controls");
   const auto* game = section("game");
   auto get = [&]<typename T>(const toml::table* table, const char* key, T& value, Field field) {
     if (!table || !table->contains(key)) return;
@@ -295,13 +307,16 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   get(video, "hd_extra_textures", candidate.hd_extra_textures, Field::HdExtraTextures);
   get(video, "hd_texture_dump", candidate.hd_texture_dump, Field::HdTextureDump);
   get(video, "hd_texture_pack_dir", candidate.hd_texture_pack_dir, Field::HdTexturePackDir);
+  get(controls, "keyboard_mouse", candidate.keyboard_mouse, Field::KeyboardMouse);
+  get(controls, "mouse_camera", candidate.mouse_camera, Field::MouseCamera);
+  get(controls, "mouse_sensitivity", candidate.mouse_sensitivity, Field::MouseSensitivity);
   std::string path = candidate.game_data_root.string();
   get(game, "game_data_root", path, Field::GameDataRoot);
   candidate.game_data_root = path;
   const auto validated = Validate(candidate);
   result.errors.insert(result.errors.end(), validated.errors.begin(), validated.errors.end());
   for (const auto& [key, value] : root) {
-    if (key != "schema_version" && key != "video" && key != "game")
+    if (key != "schema_version" && key != "video" && key != "controls" && key != "game")
       result.warnings.push_back("Ignoring unknown section/key: " + std::string(key.str()));
   }
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
@@ -311,6 +326,10 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
+  const std::vector<std::string_view> controls_keys{"keyboard_mouse", "mouse_camera", "mouse_sensitivity"};
+  if (controls) for (const auto& [key, value] : *controls)
+    if (std::find(controls_keys.begin(), controls_keys.end(), key.str()) == controls_keys.end())
+      result.warnings.push_back("Ignoring unknown controls key: " + std::string(key.str()));
   if (game) for (const auto& [key, value] : *game)
     if (key != "game_data_root") result.warnings.push_back("Ignoring unknown game key: " + std::string(key.str()));
   if (result.ok()) output = std::move(candidate);
@@ -318,7 +337,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 23>& Definitions() { return kDefinitions; }
+const std::array<Definition, 26>& Definitions() { return kDefinitions; }
 
 std::filesystem::path DefaultHdTexturePackDir() {
   const char* home = std::getenv("HOME");
@@ -368,6 +387,8 @@ Result Validate(const Values& v) {
   if ((!v.hd_texture_pack_dir.empty() && !std::filesystem::path(v.hd_texture_pack_dir).is_absolute()) ||
       v.hd_texture_pack_dir.find('\0') != std::string::npos)
     invalid(Field::HdTexturePackDir, "HD texture pack path must be empty or an absolute path without NUL characters");
+  if (v.mouse_sensitivity < 10 || v.mouse_sensitivity > 300)
+    invalid(Field::MouseSensitivity, "mouse sensitivity must be between 10 and 300");
   return r;
 }
 
@@ -517,6 +538,14 @@ LaunchPlan Store::BuildLaunchPlan() const {
     add(Field::GraphicsBackend, "cosmic.metal_guest", "false");
   }
   add(Field::AudioMute, "apu.mute", v.audio_mute ? "true" : "false");
+  add(Field::KeyboardMouse, "hid.mnk_mode", v.keyboard_mouse ? "true" : "false");
+  add(Field::MouseCamera, "hid.mnk_mouse",
+      ((v.keyboard_mouse || Locked(session_, Field::KeyboardMouse)) && v.mouse_camera) ? "true" : "false");
+  {
+    char sens_buf[16];
+    std::snprintf(sens_buf, sizeof(sens_buf), "%.2f", v.mouse_sensitivity / 100.0);
+    add(Field::MouseSensitivity, "hid.mnk_sensitivity", sens_buf);
+  }
   if (!v.game_data_root.empty()) add(Field::GameDataRoot, "title.game_root", v.game_data_root.string());
   if (!Locked(session_, Field::MetalHud)) plan.metal_hud = v.metal_hud;
   return plan;

@@ -327,7 +327,7 @@ void VideoPage(const View& view, Model& model) {
   ImGui::Dummy(ImVec2(0, 8));
   SectionHeader(view, "DISPLAY & AUDIO");
   ImGui::PushStyleColor(ImGuiCol_ChildBg, kCardBg);
-  ImGui::BeginChild("toggles-card", ImVec2(0, 108.0f), ImGuiChildFlags_Borders);
+  ImGui::BeginChild("toggles-card", ImVec2(0, is_metal ? 182.0f : 144.0f), ImGuiChildFlags_Borders);
   if (ImGui::BeginTable("toggles", 2)) {
     ImGui::TableSetupColumn("Left", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("Right", ImGuiTableColumnFlags_WidthStretch);
@@ -356,6 +356,15 @@ void VideoPage(const View& view, Model& model) {
       if (!model.Locked(Field::HdTextureDump)) ImGui::Checkbox("Dump New Textures", &draft.hd_texture_dump);
       else ImGui::TextDisabled("Dump Textures: %s", model.OverrideLabel(Field::HdTextureDump).c_str());
     }
+    ImGui::TableNextRow(0, 38);
+    ImGui::TableNextColumn();
+    if (!model.Locked(Field::KeyboardMouse)) ImGui::Checkbox("Keyboard & Mouse", &draft.keyboard_mouse);
+    else ImGui::TextDisabled("Keyboard & Mouse: %s", model.OverrideLabel(Field::KeyboardMouse).c_str());
+    ImGui::TableNextColumn();
+    ImGui::BeginDisabled(!draft.keyboard_mouse);
+    if (!model.Locked(Field::MouseCamera)) ImGui::Checkbox("Mouse Camera Look", &draft.mouse_camera);
+    else ImGui::TextDisabled("Mouse Camera: %s", model.OverrideLabel(Field::MouseCamera).c_str());
+    ImGui::EndDisabled();
     ImGui::EndTable();
   }
   ImGui::EndChild();

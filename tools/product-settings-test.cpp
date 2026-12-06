@@ -205,11 +205,17 @@ int main() {
     Check(!Validate(bad_cas_neg).ok(), "negative CAS sharpness accepted");
     auto bad_msaa = baseline; bad_msaa.metal_msaa = MetalMsaa(3);
     Check(!Validate(bad_msaa).ok(), "invalid Metal MSAA accepted");
+    auto bad_sens_low = baseline; bad_sens_low.mouse_sensitivity = 9;
+    Check(!Validate(bad_sens_low).ok(), "too-low mouse sensitivity accepted");
+    auto bad_sens_high = baseline; bad_sens_high.mouse_sensitivity = 301;
+    Check(!Validate(bad_sens_high).ok(), "too-high mouse sensitivity accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 23, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 26, "product allowlist changed unexpectedly");
     Check(baseline.metal_half_res_lights == true, "lighting quality should default to balanced (half_res_lights=true)");
     Check(baseline.hd_extra_textures == true, "extra HD textures should default to enabled");
+    Check(baseline.keyboard_mouse == false && baseline.mouse_camera == true && baseline.mouse_sensitivity == 100,
+          "KBM defaults mismatch");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     metal_mode.render_resolution = RenderResolution::Native4K;
     metal_mode.metal_fx = true;
@@ -220,6 +226,9 @@ int main() {
     metal_mode.metal_half_res_lights = false;
     metal_mode.hd_textures = true;
     metal_mode.hd_extra_textures = false;
+    metal_mode.keyboard_mouse = true;
+    metal_mode.mouse_camera = true;
+    metal_mode.mouse_sensitivity = 150;
     Store metal_store(temp.path / "metal.toml", baseline);
     Check(metal_store.Apply(metal_mode).ok() && metal_store.Save().ok(), "metal backend was not supported");
     Store metal_reload(temp.path / "metal.toml", baseline);
@@ -233,8 +242,11 @@ int main() {
           metal_reload.Read().desired.metal_half_res_lights == false &&
           metal_reload.Read().desired.metal_standalone == true &&
           metal_reload.Read().desired.hd_textures == true &&
-          metal_reload.Read().desired.hd_extra_textures == false,
-          "metal backend / 4K / MetalFX / anisotropy / CAS / AA / lighting quality was lost on reload");
+          metal_reload.Read().desired.hd_extra_textures == false &&
+          metal_reload.Read().desired.keyboard_mouse == true &&
+          metal_reload.Read().desired.mouse_camera == true &&
+          metal_reload.Read().desired.mouse_sensitivity == 150,
+          "metal backend / 4K / MetalFX / anisotropy / CAS / AA / lighting quality / KBM was lost on reload");
     const auto metal_plan = metal_reload.BuildLaunchPlan();
     std::map<std::string, std::string> metal_map;
     for (const auto& item : metal_plan.cvars) metal_map[item.name] = item.value;
@@ -246,8 +258,11 @@ int main() {
           metal_map.at("native_metal.fxaa") == "true" &&
           metal_map.at("native_metal.half_res_lights") == "false" &&
           metal_map.at("native_metal.standalone") == "true" &&
-          metal_map.at("native_metal.texture_extra_pack_dir").empty(),
-          "metal launch plan did not configure native Metal 4K + MetalFX + anisotropy + CAS + 4x MSAA + FXAA + full lighting + standalone");
+          metal_map.at("native_metal.texture_extra_pack_dir").empty() &&
+          metal_map.at("hid.mnk_mode") == "true" &&
+          metal_map.at("hid.mnk_mouse") == "true" &&
+          metal_map.at("hid.mnk_sensitivity") == "1.50",
+          "metal launch plan did not configure native Metal + KBM cvars");
 
     // Verify separated extra HD texture directory resolves when enabled and exists.
     {
