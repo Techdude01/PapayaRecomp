@@ -4,7 +4,15 @@
 #include "generated/vilgax_attacks/vilgax_attacks_init.h"
 
 #include "cosmic_destruct_app.h"
+#include "macos_keyboard_ui.h"
 #include "native_x_renderer_vilgax.h"
+
+DECLARE_REX_FUNC(__imp__XamShowKeyboardUI);
+
+REX_HOOK_RAW(sub_8241C3B0) {
+  if (papaya::HandleMacosKeyboardUI(ctx, base)) return;
+  __imp__XamShowKeyboardUI(ctx, base);
+}
 
 #include <rex/ppc/hook.h>
 

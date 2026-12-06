@@ -4,7 +4,15 @@
 
 #include "cosmic_destruct_app.h"
 #include "high_fps_fixes.h"
+#include "macos_keyboard_ui.h"
 #include "native_x_renderer_ben10.h"
+
+DECLARE_REX_FUNC(__imp__XamShowKeyboardUI);
+
+REX_HOOK_RAW(sub_82473728) {
+  if (papaya::HandleMacosKeyboardUI(ctx, base)) return;
+  __imp__XamShowKeyboardUI(ctx, base);
+}
 
 namespace {
 
