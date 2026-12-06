@@ -383,3 +383,65 @@ target_link_libraries(ben10_guest_read_test PRIVATE rex::sdk)
 if(APPLE)
     target_link_options(ben10_guest_read_test PRIVATE -Wl,-dead_strip)
 endif()
+
+# Optional Papaya multi-game target: Ben 10: Alien Force — Vilgax Attacks.
+# Activates automatically when user-supplied game_vilgax/default.xex is present,
+# reusing the entire Native Metal, settings, save-history, and ReXGlue stack
+# without modifying cosmic_destruct or the cosmicR launcher.
+set(PAPAYA_VILGAX_GAME_DIR "${CMAKE_CURRENT_LIST_DIR}/game_vilgax" CACHE PATH
+    "Optional folder containing Vilgax Attacks default.xex and asset folders")
+if(EXISTS "${PAPAYA_VILGAX_GAME_DIR}/default.xex" AND
+   EXISTS "${CMAKE_CURRENT_LIST_DIR}/codegen/vilgax_attacks_manifest.toml")
+    message(STATUS "Papaya: enabling optional target vilgax_attacks (${PAPAYA_VILGAX_GAME_DIR})")
+    unset(REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
+    unset(REXGLUE_ENTRYPOINT_PREFIX)
+    unset(REXGLUE_ENTRYPOINT_INCLUDE_DIR)
+    set(REXGLUE_HOST_TARGET vilgax_attacks)
+    rexglue_project(vilgax_attacks
+        OUTPUT_DIR generated/vilgax_attacks
+        MANIFEST "${CMAKE_CURRENT_LIST_DIR}/codegen/vilgax_attacks_manifest.toml")
+    if(WIN32)
+        add_executable(vilgax_attacks WIN32 src/vilgax_main.cpp src/native_x_renderer_vilgax.cpp)
+    else()
+        add_executable(vilgax_attacks src/vilgax_main.cpp src/native_x_renderer_vilgax.cpp)
+    endif()
+    rexglue_setup_target(vilgax_attacks)
+    target_link_libraries(vilgax_attacks PRIVATE
+        native_x_renderer
+        cosmic_settings_runtime
+        cosmic_save_history
+        cosmic_launcher)
+    if(APPLE)
+        target_link_libraries(vilgax_attacks PRIVATE cosmic_native_metal)
+        target_link_options(vilgax_attacks PRIVATE
+            -Wl,-unexported_symbol,"*glslang*"
+            -Wl,-unexported_symbol,"*TPoolAllocator*"
+        )
+        get_filename_component(_papaya_dxil_dir "${COSMICR_DXILCONV_LIB}" DIRECTORY)
+        get_filename_component(_papaya_msc_dir "${COSMICR_METAL_IRCONVERTER_LIB}" DIRECTORY)
+        set_property(TARGET vilgax_attacks APPEND PROPERTY BUILD_RPATH "${_papaya_dxil_dir};${_papaya_msc_dir}")
+    endif()
+    target_include_directories(vilgax_attacks PRIVATE
+        "${NATIVEX_ROOT}/NativeXRenderer/src"
+        "${NATIVEX_ROOT}/NativeXRenderer/include"
+        "${REXSDK_DIR}/thirdparty/inja/third_party/include"
+        "${REXSDK_DIR}/thirdparty/imgui"
+        "${REXSDK_DIR}/thirdparty/imgui/backends")
+else()
+    message(STATUS "Papaya: vilgax_attacks target skipped (place extracted files in ${PAPAYA_VILGAX_GAME_DIR}/default.xex to enable)")
+endif()
+
+if(APPLE)
+    add_executable(papaya src/papaya_launcher.mm)
+    target_compile_options(papaya PRIVATE -fobjc-arc)
+    target_include_directories(papaya PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/src"
+        "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(papaya PRIVATE
+        cosmic_launcher
+        "-framework AppKit"
+        "-framework WebKit"
+        "-framework QuartzCore")
+    target_link_options(papaya PRIVATE -Wl,-dead_strip)
+    set_target_properties(papaya PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+endif()

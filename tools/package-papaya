@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Package Papaya.app (multi-game Ben 10 / Papaya Studio launcher + both game binaries)
+# and install it into /Applications/Papaya.app (removing cosmicR.app from /Applications).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PRESET="${PRESET:-mac-arm64-release}"
+BUILD="${BUILD_DIR:-$ROOT/out/build/$PRESET}"
+RES="$ROOT/app-resources"
+APP="$BUILD/Papaya.app"
+MACOS="$APP/Contents/MacOS"
+RESOURCES="$APP/Contents/Resources"
+
+if [[ ! -x "$BUILD/papaya" ]]; then
+  echo "missing $BUILD/papaya — build first" >&2
+  exit 1
+fi
+if [[ ! -x "$BUILD/cosmic_destruct" ]]; then
+  echo "missing $BUILD/cosmic_destruct — build first" >&2
+  exit 1
+fi
+if [[ ! -f "$RES/PapayaIcon.icns" || ! -f "$RES/PapayaInfo.plist" ]]; then
+  echo "missing app-resources/PapayaIcon.icns or PapayaInfo.plist" >&2
+  exit 1
+fi
+
+rm -rf "$APP"
+mkdir -p "$MACOS" "$RESOURCES" "$MACOS/vulkan/lib" "$MACOS/logs"
+
+# Main launcher + game executables
+cp "$BUILD/papaya" "$MACOS/papaya"
+cp "$BUILD/cosmic_destruct" "$MACOS/cosmic_destruct"
+chmod +x "$MACOS/papaya" "$MACOS/cosmic_destruct"
+if [[ -x "$BUILD/vilgax_attacks" ]]; then
+  cp "$BUILD/vilgax_attacks" "$MACOS/vilgax_attacks"
+  chmod +x "$MACOS/vilgax_attacks"
+fi
+
+# ReXGlue & Vulkan runtime dylibs
+for dylib in "$ROOT/external/rexglue-sdk/out/mac-arm64"/lib*.dylib "$BUILD"/lib*.dylib; do
+  if [[ -f "$dylib" ]]; then
+    cp "$dylib" "$MACOS/$(basename "$dylib")"
+  fi
+done
+if [[ -f "$BUILD/vulkan/lib/libvulkan.1.dylib" ]]; then
+  cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
+  cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
+fi
+cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
+
+# Metal shader converter dylibs
+cache_file="$BUILD/CMakeCache.txt"
+macxenos=""
+dxilconv=""
+metalirconverter=""
+if [[ -f "$cache_file" ]]; then
+  macxenos="$(sed -n 's/^COSMICR_MACXENOS:PATH=//p' "$cache_file")"
+  dxilconv="$(sed -n 's/^COSMICR_DXILCONV_LIB:FILEPATH=//p' "$cache_file")"
+  metalirconverter="$(sed -n 's/^COSMICR_METAL_IRCONVERTER_LIB:FILEPATH=//p' "$cache_file")"
+fi
+MSC_ROOT="${macxenos:-$ROOT/out/research/macXenos}/third_party"
+dxilconv="${dxilconv:-$MSC_ROOT/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib}"
+if [[ -z "$metalirconverter" ]]; then
+  metalirconverter="$MSC_ROOT/metal-shader-converter/lib/libmetalirconverter.dylib"
+  [[ -f /usr/local/lib/libmetalirconverter.dylib ]] && metalirconverter=/usr/local/lib/libmetalirconverter.dylib
+fi
+cp "$dxilconv" "$MACOS/libdxilconv.dylib"
+cp "$metalirconverter" "$MACOS/libmetalirconverter.dylib"
+
+# Bundle metadata & icon
+cp "$RES/PapayaInfo.plist" "$APP/Contents/Info.plist"
+cp "$RES/PapayaIcon.icns" "$RESOURCES/PapayaIcon.icns"
+echo -n "APPL????" > "$APP/Contents/PkgInfo"
+
+# Bundle HD texture tools
+HD_SRC="$ROOT/tools/hd-textures"
+if [[ -f "$HD_SRC/generate-hd-pack.py" ]]; then
+  HD_DST="$RESOURCES/hd-tools"
+  mkdir -p "$HD_DST"
+  cp "$HD_SRC/generate-hd-pack.py" "$HD_DST/generate-hd-pack.py"
+  chmod +x "$HD_DST/generate-hd-pack.py"
+  for bin_name in realesrgan-ncnn-vulkan bc7enc; do
+    if [[ -f "$HD_SRC/bin/$bin_name" ]]; then
+      cp "$HD_SRC/bin/$bin_name" "$HD_DST/$bin_name"
+      chmod +x "$HD_DST/$bin_name"
+    fi
+  done
+  if [[ -x "$BUILD/extract_game_textures" ]]; then
+    cp "$BUILD/extract_game_textures" "$HD_DST/extract_game_textures"
+    chmod +x "$HD_DST/extract_game_textures"
+  fi
+  if [[ -d "$HD_SRC/bin/models" ]]; then
+    cp -R "$HD_SRC/bin/models" "$HD_DST/models"
+  elif [[ -d "$HD_SRC/models" ]]; then
+    cp -R "$HD_SRC/models" "$HD_DST/models"
+  fi
+fi
+
+# Ad-hoc codesign with entitlements
+ENT="$(mktemp)"
+cat >"$ENT" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+  <true/>
+</dict>
+</plist>
+EOF
+codesign --force --deep --sign - --entitlements "$ENT" "$APP" >/dev/null
+rm -f "$ENT"
+
+# Replace cosmicR.app / CosmicDestruct.app in /Applications with Papaya.app
+rm -f /Applications/cosmicR.app /Applications/CosmicDestruct.app
+ln -sfn "$APP" /Applications/Papaya.app
+
+echo "Packaged $APP"
+echo "  Installed: /Applications/Papaya.app -> $APP"
+echo "  Removed:   /Applications/cosmicR.app"
+ls -la "$MACOS" | grep -E "papaya|cosmic_destruct|vilgax_attacks"

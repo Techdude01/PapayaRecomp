@@ -201,6 +201,17 @@ inline uint32_t CeilLog2(uint32_t v) {
   return k;
 }
 
+inline bool HasPapayaV8ZeroPad(const uint8_t* p) {
+  if (ReadBe32(p + 0x0C) != 0) return false;
+  for (size_t i = 0x10; i < 0x2C; i += 4) {
+    if (ReadBe32(p + i) != 0) return false;
+  }
+  for (size_t i = 0x30; i < 0x80; i += 4) {
+    if (ReadBe32(p + i) != 0) return false;
+  }
+  return true;
+}
+
 bool ExtractTextureAtOffset(const uint8_t* buf, size_t len, size_t pos, uint32_t min_dim,
                             bool require_log2_match,
                             std::unordered_set<uint64_t>& seen_hashes,
@@ -210,12 +221,21 @@ bool ExtractTextureAtOffset(const uint8_t* buf, size_t len, size_t pos, uint32_t
   const uint32_t w0 = ReadBe32(buf + pos);
   uint32_t fmt_id = 0, bw = 0, kblock = 0, klog2 = 0;
   bool swap32 = false;
-  if (w0 == 0x90434000u) {
+  bool papaya_v8 = false;
+  if (w0 == 0x90434000u || w0 == 0x00000001u) {
+    if (w0 == 0x00000001u) {
+      if (!HasPapayaV8ZeroPad(buf + pos)) return false;
+      papaya_v8 = true;
+    }
     fmt_id = 18;  // k_DXT1
     bw = 4;
     kblock = 8;
     klog2 = 3;
-  } else if (w0 == 0xA0848000u) {
+  } else if (w0 == 0xA0848000u || w0 == 0x00000002u) {
+    if (w0 == 0x00000002u) {
+      if (!HasPapayaV8ZeroPad(buf + pos)) return false;
+      papaya_v8 = true;
+    }
     fmt_id = 20;  // k_DXT4_5
     bw = 4;
     kblock = 16;
@@ -235,7 +255,7 @@ bool ExtractTextureAtOffset(const uint8_t* buf, size_t len, size_t pos, uint32_t
   const uint32_t w = w1 & 0xFFFFu;
   const uint32_t h = (w2 >> 16) & 0xFFFFu;
   if (w < min_dim || h < min_dim || w > 4096 || h > 4096) return false;
-  if (require_log2_match) {
+  if (require_log2_match || papaya_v8) {
     const uint32_t lw = (w2 >> 8) & 0xFFu;
     const uint32_t lh = w2 & 0xFFu;
     if (lw != CeilLog2(w) || lh != CeilLog2(h)) return false;
@@ -312,7 +332,8 @@ void ScanStreamingBuffer(const uint8_t* buf, size_t len, uint32_t min_dim,
   if (len < 0x80) return;
   for (size_t pos = 0; pos + 0x80 <= len; pos += 4) {
     const uint32_t w0 = ReadBe32(buf + pos);
-    if (w0 != 0x90434000u && w0 != 0xA0848000u && w0 != 0x52048888u) continue;
+    if (w0 != 0x90434000u && w0 != 0xA0848000u && w0 != 0x52048888u &&
+        w0 != 0x00000001u && w0 != 0x00000002u) continue;
     if (ExtractTextureAtOffset(buf, len, pos, min_dim, /*require_log2_match=*/true,
                                seen_hashes, existing_hashes, out_list)) {
       pos += 0x7C;  // loop adds +4 -> +0x80 past this header
@@ -388,9 +409,8 @@ int main(int argc, char** argv) {
     if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
     if (buf.size() >= 4 && std::memcmp(buf.data(), "vaps", 4) == 0) {
       ScanVapsBuffer(buf.data(), buf.size(), 0, min_dim, seen_hashes, existing_hashes, todo);
-    } else {
-      ScanStreamingBuffer(buf.data(), buf.size(), min_dim, seen_hashes, existing_hashes, todo);
     }
+    ScanStreamingBuffer(buf.data(), buf.size(), min_dim, seen_hashes, existing_hashes, todo);
   }
 
   const size_t total = todo.size();

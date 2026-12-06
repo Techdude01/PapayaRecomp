@@ -5,6 +5,7 @@
 # User-owned game inputs and derived game-specific outputs
 /private/
 /game/
+/game_vilgax/
 /evidence/
 /external/nativex/
 /generated/
@@ -13,6 +14,7 @@
 *.xex
 *.iso
 *.xcp
+*.7z
 
 # Editor / OS
 .DS_Store

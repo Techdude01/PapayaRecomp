@@ -80,9 +80,16 @@ struct HdUiState {
   std::string message;
 };
 
-std::filesystem::path EffectiveHdPackDir(const Values& d) {
-  return d.hd_texture_pack_dir.empty() ? DefaultHdTexturePackDir()
-                                       : std::filesystem::path(d.hd_texture_pack_dir);
+std::filesystem::path EffectiveHdPackDir(const Values& d,
+                                         const std::optional<MultiGameConfig>& mg = std::nullopt) {
+  if (!d.hd_texture_pack_dir.empty()) return std::filesystem::path(d.hd_texture_pack_dir);
+  if (mg && mg->default_hd_pack_dir) return mg->default_hd_pack_dir(mg->selected_id);
+  return DefaultHdTexturePackDir();
+}
+
+std::filesystem::path EffectiveHdDumpDir(const std::optional<MultiGameConfig>& mg = std::nullopt) {
+  if (mg && mg->default_hd_dump_dir) return mg->default_hd_dump_dir(mg->selected_id);
+  return DefaultHdTextureDumpDir();
 }
 
 void ScanHdTextureCounts(const std::filesystem::path& pack_dir,
@@ -115,10 +122,41 @@ void ScanHdTextureCounts(const std::filesystem::path& pack_dir,
   }
 }
 
-std::string BuildStateJson(Model& model, const HdUiState& hd) {
+std::string BuildStateJson(Model& model, const HdUiState& hd,
+                           const std::optional<MultiGameConfig>& mg = std::nullopt) {
   const auto& d = model.Draft();
-  const auto pack_dir = EffectiveHdPackDir(d);
+  const auto pack_dir = EffectiveHdPackDir(d, mg);
+  nlohmann::json games_json = nlohmann::json::array();
+  std::string brand_name = "COSMICR";
+  std::string brand_sub = "ULTIMATE ALIEN";
+  std::string title_id = "445007F7";
+  std::string selected_game_id;
+  std::string selected_game_title;
+  if (mg) {
+    brand_name = mg->brand_name;
+    brand_sub = mg->brand_sub;
+    selected_game_id = mg->selected_id;
+    for (const auto& g : mg->games) {
+      if (g.id == mg->selected_id) {
+        title_id = g.title_id;
+        selected_game_title = g.title;
+      }
+      games_json.push_back({
+          {"id", g.id},
+          {"title", g.title},
+          {"subtitle", g.subtitle},
+          {"titleId", g.title_id},
+          {"available", g.available},
+      });
+    }
+  }
   nlohmann::json j = {
+      {"brandName", brand_name},
+      {"brandSub", brand_sub},
+      {"titleId", title_id},
+      {"games", games_json},
+      {"selectedGameId", selected_game_id},
+      {"selectedGameTitle", selected_game_title},
       {"backend", d.graphics_backend == GraphicsBackend::Metal ? "Metal" : "Vulkan"},
       {"res", ResolutionToStr(d.render_resolution)},
       {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
@@ -468,6 +506,24 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
     color: var(--text); background: #0c0e0d; border: 1px solid var(--card-border);
     border-radius: 5px; padding: 2px 7px; white-space: nowrap;
   }
+  .game-switcher { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+  .game-switcher-label {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.9px; text-transform: uppercase;
+    color: var(--muted); padding: 0 4px 2px;
+  }
+  .game-pill {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    width: 100%; padding: 8px 10px; border-radius: 9px; text-align: left;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--card-border);
+    color: var(--text); cursor: pointer; transition: 120ms ease;
+  }
+  .game-pill:hover { background: rgba(255,255,255,0.06); }
+  .game-pill.active {
+    background: var(--accent-soft); border-color: var(--accent-dim);
+  }
+  .game-pill-title { font-size: 12.5px; font-weight: 650; }
+  .game-pill.active .game-pill-title { color: var(--accent); }
+  .game-pill-sub { font-size: 10.5px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -475,23 +531,27 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
   <aside class="sidebar">
     <div class="sidebar-drag" onmousedown="if(event.button===0)send({action:'drag'})"></div>
     <div class="brand-box" onmousedown="if(event.button===0)send({action:'drag'})">
-      <svg class="omni-badge" viewBox="0 0 64 64" fill="none">
-        <defs>
-          <clipPath id="omniDialClip">
-            <circle cx="32" cy="32" r="19.2"/>
-          </clipPath>
-        </defs>
-        <circle cx="32" cy="32" r="29.2" fill="#0c0e0d" stroke="var(--accent)" stroke-opacity="0.72" stroke-width="1.5"/>
-        <circle cx="32" cy="32" r="23" fill="#0c0e0d" stroke="var(--accent)" stroke-width="2.8"/>
-        <g clip-path="url(#omniDialClip)">
-          <path d="M 12 10 L 52 10 L 36.2 30.8 Q 35.5 32 36.2 33.2 L 52 54 L 12 54 L 27.8 33.2 Q 28.5 32 27.8 30.8 Z" fill="var(--accent)"/>
-        </g>
-      </svg>
+      <div id="brandBadge">
+        <svg class="omni-badge" viewBox="0 0 64 64" fill="none">
+          <defs>
+            <clipPath id="omniDialClip">
+              <circle cx="32" cy="32" r="19.2"/>
+            </clipPath>
+          </defs>
+          <circle cx="32" cy="32" r="29.2" fill="#0c0e0d" stroke="var(--accent)" stroke-opacity="0.72" stroke-width="1.5"/>
+          <circle cx="32" cy="32" r="23" fill="#0c0e0d" stroke="var(--accent)" stroke-width="2.8"/>
+          <g clip-path="url(#omniDialClip)">
+            <path d="M 12 10 L 52 10 L 36.2 30.8 Q 35.5 32 36.2 33.2 L 52 54 L 12 54 L 27.8 33.2 Q 28.5 32 27.8 30.8 Z" fill="var(--accent)"/>
+          </g>
+        </svg>
+      </div>
       <div>
-        <div class="brand-name">COSMICR</div>
-        <div class="brand-sub">ULTIMATE ALIEN</div>
+        <div class="brand-name" id="brandName">COSMICR</div>
+        <div class="brand-sub" id="brandSub">ULTIMATE ALIEN</div>
       </div>
     </div>
+
+    <div id="gameSwitcher"></div>
 
     <nav class="nav-list">
       <button type="button" class="nav-btn active" id="nav-video" onclick="setTab('video')">
@@ -583,12 +643,46 @@ function esc(s) { return String(s||'').replace(/[&<>"']/g, m => ({'&':'&amp;','<
 function render() {
   const isMetal = st.backend === 'Metal';
   const lk = st.locked || {};
-  document.getElementById('tbTitle').textContent = `COSMICR · ${isMetal ? 'NATIVE METAL' : 'VULKAN'}`;
+  const brand = st.brandName || 'COSMICR';
+  const brandSub = st.brandSub || 'ULTIMATE ALIEN';
+  document.getElementById('brandName').textContent = brand;
+  document.getElementById('brandSub').textContent = brandSub;
+  const gameTag = st.selectedGameTitle ? ` · ${st.selectedGameTitle.toUpperCase()}` : '';
+  document.getElementById('tbTitle').textContent = `${brand}${gameTag} · ${isMetal ? 'NATIVE METAL' : 'VULKAN'}`;
+
+  const gs = document.getElementById('gameSwitcher');
+  if (Array.isArray(st.games) && st.games.length > 0) {
+    const bb = document.getElementById('brandBadge');
+    if (bb && !bb.dataset.papaya) {
+      bb.dataset.papaya = '1';
+      bb.innerHTML = `<svg class="omni-badge" viewBox="0 0 64 64" fill="none">
+        <rect x="2" y="2" width="60" height="60" rx="15" fill="#0c110e" stroke="var(--accent)" stroke-opacity="0.55" stroke-width="1.5"/>
+        <g transform="translate(33 33) rotate(26)">
+          <path d="M0 -21 C9 -20 14 -8 13 4 C12 16 7 22 0 22 C-7 22 -12 16 -13 4 C-14 -8 -9 -20 0 -21 Z" fill="#2ee636"/>
+          <path d="M0 -18 C7.5 -17 11.5 -7 10.5 3.5 C9.8 13.5 5.5 18.5 0 18.5 C-5.5 18.5 -9.8 13.5 -10.5 3.5 C-11.5 -7 -7.5 -17 0 -18 Z" fill="#ff8c1a"/>
+          <ellipse cx="0" cy="2" rx="5.5" ry="9.5" fill="#5c1709"/>
+          <circle cx="-2" cy="-2" r="1.4" fill="#140c0a"/><circle cx="2" cy="-1" r="1.4" fill="#140c0a"/>
+          <circle cx="0" cy="2" r="1.5" fill="#140c0a"/><circle cx="-2.2" cy="5.5" r="1.4" fill="#140c0a"/>
+          <circle cx="2.2" cy="5.5" r="1.4" fill="#140c0a"/><circle cx="0" cy="8.5" r="1.3" fill="#140c0a"/>
+          <path d="M0 -21 C3 -26 9 -27 12 -24 C8 -21 4 -20 0 -21 Z" fill="#34eb49"/>
+        </g>
+      </svg>`;
+    }
+    gs.innerHTML = `<div class="game-switcher"><div class="game-switcher-label">Game</div>${st.games.map(g => {
+      const act = g.id === st.selectedGameId;
+      return `<button type="button" class="game-pill ${act?'active':''}" onclick="send({action:'switchGame',id:'${esc(g.id)}'})">
+        <div class="game-pill-title">${esc(g.title)}</div>
+        <div class="game-pill-sub">${esc(g.subtitle)}</div>
+      </button>`;
+    }).join('')}</div>`;
+  } else {
+    gs.innerHTML = '';
+  }
 
   const ledClass = st.verified ? 'led-ok' : (st.gameRoot ? 'led-warn' : 'led-err');
   const ledColor = st.verified ? 'var(--accent)' : (st.gameRoot ? 'var(--warn)' : 'var(--err)');
   const ledTitle = st.busy ? 'Verifying...' : (st.verified ? 'XEX Verified' : (st.gameRoot ? 'Ready to Verify' : 'No Game Folder'));
-  const titleLine = st.verified ? 'Title ID: 445007F7<br/>' : 'Title ID: Unverified<br/>';
+  const titleLine = st.verified ? `Title ID: ${esc(st.titleId || '445007F7')}<br/>` : 'Title ID: Unverified<br/>';
   document.getElementById('statusCard').innerHTML = `
     <div class="status-head" style="color:${ledColor}"><span class="status-led ${ledClass}"></span><span>${ledTitle}</span></div>
     <div class="status-meta">
@@ -862,6 +956,7 @@ struct WebViewWindow::Impl {
   id delegate = nil;
   std::shared_ptr<Model> model;
   std::function<void()> on_quit;
+  std::optional<MultiGameConfig> multi_game;
   std::string last_json;
   bool closing_for_launch = false;
   HdPackGenerator hd_gen;
@@ -877,7 +972,8 @@ struct WebViewWindow::Impl {
       return;
     }
     last_hd_scan = now;
-    ScanHdTextureCounts(EffectiveHdPackDir(model->Draft()), DefaultHdTextureDumpDir(),
+    ScanHdTextureCounts(EffectiveHdPackDir(model->Draft(), multi_game),
+                        EffectiveHdDumpDir(multi_game),
                         hd_state.installed_count, hd_state.ready_count);
   }
 
@@ -905,7 +1001,7 @@ struct WebViewWindow::Impl {
 
   void PushState(bool force = false) {
     if (!webview || !model) return;
-    std::string json = BuildStateJson(*model, hd_state);
+    std::string json = BuildStateJson(*model, hd_state, multi_game);
     if (!force && json == last_json) return;
     last_json = json;
     NSString* js = [NSString stringWithFormat:@"if(window.__updateState){window.__updateState(%s);}", json.c_str()];
@@ -919,6 +1015,22 @@ struct WebViewWindow::Impl {
 
     if ([action isEqualToString:@"ready"]) {
       PushState(true);
+      return;
+    }
+    if ([action isEqualToString:@"switchGame"]) {
+      NSString* gid = dict[@"id"];
+      if (multi_game && multi_game->on_switch_game && [gid isKindOfClass:[NSString class]]) {
+        const std::string next_id = gid.UTF8String;
+        if (next_id != multi_game->selected_id && !hd_state.running) {
+          if (auto next_model = multi_game->on_switch_game(next_id)) {
+            multi_game->selected_id = next_id;
+            model = std::move(next_model);
+            hd_state.message.clear();
+            RefreshHdCounts(true);
+            PushState(true);
+          }
+        }
+      }
       return;
     }
     if ([action isEqualToString:@"set"]) {
@@ -1164,13 +1276,13 @@ struct WebViewWindow::Impl {
       return;
     }
     if ([action isEqualToString:@"openHdFolder"]) {
-      OpenFolderInFinder(EffectiveHdPackDir(model->Draft()));
+      OpenFolderInFinder(EffectiveHdPackDir(model->Draft(), multi_game));
       return;
     }
     if ([action isEqualToString:@"generateHd"]) {
       RefreshHdCounts(true);
-      const auto dump_dir = DefaultHdTextureDumpDir();
-      const auto pack_dir = EffectiveHdPackDir(model->Draft());
+      const auto dump_dir = EffectiveHdDumpDir(multi_game);
+      const auto pack_dir = EffectiveHdPackDir(model->Draft(), multi_game);
       const auto game_root = model->GameRoot();
       if (hd_state.ready_count == 0 && game_root.empty()) {
         hd_state.message = "Select your game folder first to extract and generate HD textures.";
@@ -1250,10 +1362,12 @@ struct WebViewWindow::Impl {
 
 namespace cosmic::launcher {
 
-WebViewWindow::WebViewWindow(void* host_native_view, std::shared_ptr<Model> model, std::function<void()> on_quit)
+WebViewWindow::WebViewWindow(void* host_native_view, std::shared_ptr<Model> model, std::function<void()> on_quit,
+                             std::optional<MultiGameConfig> multi_game)
     : impl_(std::make_unique<Impl>()) {
   impl_->model = std::move(model);
   impl_->on_quit = std::move(on_quit);
+  impl_->multi_game = std::move(multi_game);
   if (host_native_view) {
     NSView* view = (__bridge NSView*)host_native_view;
     impl_->host_window = view.window;
@@ -1280,7 +1394,9 @@ void WebViewWindow::Show() {
     const NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
     NSWindow* win = [[NSWindow alloc] initWithContentRect:frame styleMask:mask backing:NSBackingStoreBuffered defer:NO];
-    win.title = @"cosmicR";
+    win.title = impl_->multi_game
+                    ? [NSString stringWithUTF8String:impl_->multi_game->window_title.c_str()]
+                    : @"cosmicR";
     win.titleVisibility = NSWindowTitleHidden;
     win.titlebarAppearsTransparent = YES;
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];

@@ -41,6 +41,7 @@ class Model {
   void Tick();
   settings::Result Save();
   void Cancel();
+  void ResetStarted() { started_ = false; }
   void SetError(std::string error) { error_ = std::move(error); }
   const std::string& Error() const { return error_; }
  private:

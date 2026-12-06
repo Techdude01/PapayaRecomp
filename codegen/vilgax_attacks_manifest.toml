@@ -1,0 +1,13 @@
+# Papaya multi-game ReXGlue manifest for Ben 10: Alien Force — Vilgax Attacks (Xbox 360).
+#
+# Paths are relative to the repo root. Game data is user-supplied and stays
+# gitignored in game_vilgax/.
+
+[project]
+name = "vilgax_attacks"
+sdk_version = "0.11.0"
+game_root = "../game_vilgax"
+
+[entrypoint]
+file_path = "../game_vilgax/default.xex"
+out_directory_path = "../generated/vilgax_attacks"

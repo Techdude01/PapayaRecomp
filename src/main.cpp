@@ -3,8 +3,42 @@
 #include "generated/default/cosmic_destruct_init.h"
 
 #include "cosmic_destruct_app.h"
+#include "high_fps_fixes.h"
+#include "native_x_renderer_ben10.h"
 
-static int CosmicDestructMain(CosmicDestructApp& app, const rex::CLIArgList& args) {
+namespace {
+
+const native_x_renderer::Profile* GetCosmicNativeXProfile() {
+  return &cosmic_destruct::GetBen10Profile();
+}
+
+constexpr papaya::GameDescriptor kCosmicDestructGame{
+    .id = "cosmic_destruct",
+    .display_name = "Ben 10: Ultimate Alien — Cosmic Destruction",
+    .window_prefix = "cosmicR",
+    .save_dir_name = "cosmic_destruct",
+    .game_dir_name = "game",
+    .supports_launcher = true,
+    .hooks =
+        {
+            .set_high_fps_fixes_enabled = &cosmic::SetHighFpsFixesEnabled,
+            .set_draw_distance_scale = &cosmic::SetDrawDistanceScale,
+            .print_high_fps_fixes_summary = &cosmic::PrintHighFpsFixesSummary,
+            .get_nativex_profile = &GetCosmicNativeXProfile,
+            .set_nativex_hooks_active = &cosmic_destruct::SetBen10HooksActive,
+            .are_nativex_hooks_active = &cosmic_destruct::AreBen10HooksActive,
+            .print_nativex_hook_telemetry = &cosmic_destruct::PrintBen10HookTelemetry,
+        },
+};
+
+class CosmicDestructTitleApp final : public CosmicDestructApp {
+ public:
+  CosmicDestructTitleApp() : CosmicDestructApp(kCosmicDestructGame, kPPCImageConfig) {}
+};
+
+}  // namespace
+
+static int CosmicDestructMain(CosmicDestructTitleApp& app, const rex::CLIArgList& args) {
   std::set_terminate([]() {
     try {
       std::exception_ptr e = std::current_exception();
@@ -31,4 +65,4 @@ static int CosmicDestructMain(CosmicDestructApp& app, const rex::CLIArgList& arg
   return app.Shutdown();
 }
 
-REX_TITLE_APP_MAIN(CosmicDestructApp, CosmicDestructMain)
+REX_TITLE_APP_MAIN(CosmicDestructTitleApp, CosmicDestructMain)

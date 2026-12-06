@@ -38,7 +38,6 @@
 
 #include "external_executor.h"
 #include "game_data_paths.h"
-#include "high_fps_fixes.h"
 #include "launcher_host.h"
 #include "launcher_platform.h"
 #include "native_metal_backend.h"
@@ -48,7 +47,7 @@
 #include "native_metal_present.h"
 #include "native_metal_scale.h"
 #include "native_metal_settings.h"
-#include "native_x_renderer_ben10.h"
+#include "papaya_game.h"
 #include "save_history.h"
 #include "settings_launch_overrides.h"
 
@@ -132,7 +131,8 @@ class CosmicSettings final : public rex::SettingOwner {
 
 class CosmicDestructApp : public rex::app::TitleApp {
  public:
-  CosmicDestructApp() : rex::app::TitleApp("cosmic_destruct", kPPCImageConfig) {}
+  CosmicDestructApp(const papaya::GameDescriptor& game, const rex::ppc::PPCImage& image_config)
+      : rex::app::TitleApp(game.id, image_config), game_(game) {}
   ~CosmicDestructApp() override {
     save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
@@ -155,7 +155,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // Stop and release the standalone Metal VSync host-thread ScopeGuard before
     // TitleContext::~TitleContext() waits for live_handles_ == 0.
     StopStandaloneMetalVsync();
-    cosmic::PrintHighFpsFixesSummary();
+    if (game_.hooks.print_high_fps_fixes_summary) {
+      game_.hooks.print_high_fps_fixes_summary();
+    }
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
     metal_guest_.SetCpuWriteWatch({});
@@ -219,12 +221,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
       settings.AddAlias(old_name, new_name);
     }
 
-    // Default user_root to ~/.local/share/cosmic_destruct (matching v0.10.0 save location)
+    // Default user_root to ~/.local/share/<save_dir_name> (cosmic_destruct matches v0.10.0 save location)
     // and log_root beside the executable unless overridden by config/env/CLI.
     const auto exe_dir = rex::platform::GetExecutableFolder();
     const char* home_dir = std::getenv("HOME");
     const auto userdata = (home_dir && *home_dir)
-                              ? (std::filesystem::path(home_dir) / ".local/share/cosmic_destruct")
+                              ? (std::filesystem::path(home_dir) / ".local/share" / game_.save_dir_name)
                               : (exe_dir / "userdata");
     (void)settings.SetText(rex::SettingLayer::kTitle, "app.user_root", userdata.string());
     (void)settings.SetText(rex::SettingLayer::kTitle, "app.log_root", (exe_dir / "logs").string());
@@ -333,7 +335,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
     const bool probe = cosmic_settings_.metal_lifecycle_probe.Get();
     metal_guest_selected_ = cosmic_settings_.metal_guest.Get();
     metal_selected_ = (backend == "metal" && probe);
-    const bool launcher_enabled = cosmic_settings_.launcher.Get();
+    const bool launcher_enabled = game_.supports_launcher && cosmic_settings_.launcher.Get();
     const bool nxr_enabled = ReadBoolSetting("nxr.enabled", false);
 
     if (backend != "vulkan" && backend != "metal") {
@@ -383,7 +385,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
         const char* home = std::getenv("HOME");
         default_root = cosmic::ResolveGameDataRoot(
             hint.empty() ? std::filesystem::path{} : std::filesystem::path(hint),
-            rex::platform::GetExecutableFolder(), home ? home : "");
+            rex::platform::GetExecutableFolder(), home ? home : "", game_.game_dir_name);
       }
       waiting_for_launcher_ = true;
       if (!launcher_->Start(
@@ -417,7 +419,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
     if (GetTitleRuntime().GetTitlePaths().game_root.Get().empty()) {
       const char* home = std::getenv("HOME");
       const auto resolved = cosmic::ResolveGameDataRoot(
-          {}, rex::platform::GetExecutableFolder(), home ? home : "");
+          {}, rex::platform::GetExecutableFolder(), home ? home : "", game_.game_dir_name);
       if (!resolved.empty()) {
         (void)GetTitleRuntime().GetTitlePaths().game_root.Set(resolved);
       }
@@ -426,8 +428,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
   }
 
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
-    cosmic::SetHighFpsFixesEnabled(cosmic_settings_.high_fps_fixes.Get());
-    cosmic::SetDrawDistanceScale(static_cast<float>(cosmic_settings_.draw_distance_scale.Get()));
+    if (game_.hooks.set_high_fps_fixes_enabled) {
+      game_.hooks.set_high_fps_fixes_enabled(cosmic_settings_.high_fps_fixes.Get());
+    }
+    if (game_.hooks.set_draw_distance_scale) {
+      game_.hooks.set_draw_distance_scale(
+          static_cast<float>(cosmic_settings_.draw_distance_scale.Get()));
+    }
     metal_guest_selected_ =
         cosmic_settings_.metal_guest.Get() && (cosmic_settings_.backend.Get() == "metal");
 
@@ -1203,22 +1210,27 @@ class CosmicDestructApp : public rex::app::TitleApp {
                               : "Present drawable acquisition timed out";
             return false;
           });
-      cosmic::launcher::SetWindowTitle(
-          ns_window, "cosmicR — experimental authentic Metal (fail-closed)");
+      const std::string window_title =
+          std::string(game_.window_prefix) + " — experimental authentic Metal (fail-closed)";
+      cosmic::launcher::SetWindowTitle(ns_window, window_title.c_str());
       REXLOG_INFO("[METAL_GUEST] synthetic=false device={}", metal_backend_.device_name());
     }
 
     if (ReadBoolSetting("nxr.enabled", false)) {
-      REXLOG_INFO("[cosmic_destruct] Opt-in NativeXRenderer backend requested, initializing...");
-      const auto& profile = cosmic_destruct::GetBen10Profile();
-      native_x_renderer::Initialize(profile, &GetGraphics(), &GetUI(), REX_PATHS().cache_root.Get());
-      if (native_x_renderer::Renders()) {
-        REXLOG_INFO(
-            "[cosmic_destruct] NativeXRenderer initialized and rendering on native swapchain");
+      if (!game_.hooks.get_nativex_profile) {
+        REXLOG_WARN("[{}] NativeXRenderer profile not configured for this title", game_.id);
       } else {
-        REXLOG_WARN(
-            "[cosmic_destruct] NativeXRenderer failed to start, falling back to Xenos renderer");
-        GetGraphics().SetHostRendering(true);
+        REXLOG_INFO("[{}] Opt-in NativeXRenderer backend requested, initializing...", game_.id);
+        const auto* profile = game_.hooks.get_nativex_profile();
+        native_x_renderer::Initialize(*profile, &GetGraphics(), &GetUI(), REX_PATHS().cache_root.Get());
+        if (native_x_renderer::Renders()) {
+          REXLOG_INFO(
+              "[{}] NativeXRenderer initialized and rendering on native swapchain", game_.id);
+        } else {
+          REXLOG_WARN(
+              "[{}] NativeXRenderer failed to start, falling back to Xenos renderer", game_.id);
+          GetGraphics().SetHostRendering(true);
+        }
       }
     }
 
@@ -1259,9 +1271,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
       REXLOG_INFO("[DRAW_OBSERVER_PROBE] registered draw observer on startup");
     }
 
-    if (cosmic_settings_.test_ben10_d3d_hooks.Get()) {
+    if (cosmic_settings_.test_ben10_d3d_hooks.Get() && game_.hooks.set_nativex_hooks_active) {
       REXLOG_INFO("[BEN10_D3D_HOOKS] Activating Ben 10 D3D entry points observer validation");
-      cosmic_destruct::SetBen10HooksActive(true);
+      game_.hooks.set_nativex_hooks_active(true);
       struct ObserverCorrState {
         std::atomic<uint32_t> draw_packet_count{0};
       };
@@ -1331,8 +1343,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
       launcher_->Cancel();
       launcher_.reset();
     }
-    if (cosmic_settings_.test_ben10_d3d_hooks.Get() || cosmic_destruct::AreBen10HooksActive()) {
-      cosmic_destruct::PrintBen10HookTelemetry();
+    if (game_.hooks.print_nativex_hook_telemetry &&
+        (cosmic_settings_.test_ben10_d3d_hooks.Get() ||
+         (game_.hooks.are_nativex_hooks_active && game_.hooks.are_nativex_hooks_active()))) {
+      game_.hooks.print_nativex_hook_telemetry();
     }
   }
 
@@ -1708,8 +1722,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
       launcher_->Cancel();
       launcher_.reset();
     }
-    if (cosmic_settings_.test_ben10_d3d_hooks.Get() || cosmic_destruct::AreBen10HooksActive()) {
-      cosmic_destruct::PrintBen10HookTelemetry();
+    if (game_.hooks.print_nativex_hook_telemetry &&
+        (cosmic_settings_.test_ben10_d3d_hooks.Get() ||
+         (game_.hooks.are_nativex_hooks_active && game_.hooks.are_nativex_hooks_active()))) {
+      game_.hooks.print_nativex_hook_telemetry();
     }
     RequestShutdown();
   }
@@ -1840,6 +1856,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
     metal_guest_.SetVblankCounterSource(nullptr);
   }
 
+  papaya::GameDescriptor game_;
   cosmic::CosmicSettings cosmic_settings_;
   std::atomic<bool> metal_vsync_running_{false};
   std::atomic<uint32_t> metal_vblank_counter_{0};
