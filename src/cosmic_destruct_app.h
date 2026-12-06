@@ -1383,6 +1383,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
       std::ifstream in(config_path);
       std::string line;
       bool hd_textures_enabled = false;
+      bool hd_extra_textures_enabled = true;
       bool hd_texture_dump_enabled = false;
       bool saw_metal_backend = false;
       bool saw_metal_standalone = false;
@@ -1525,6 +1526,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
             cosmic::settings::ApplySavedLaunchFlag("apu.mute", "false");
         } else if (line.find("hd_texture_pack_dir") != std::string::npos) {
           hd_texture_pack_dir = extract_quoted(line);
+        } else if (line.find("hd_extra_textures") != std::string::npos) {
+          if (line.find("true") != std::string::npos) hd_extra_textures_enabled = true;
+          else if (line.find("false") != std::string::npos) hd_extra_textures_enabled = false;
         } else if (line.find("hd_texture_dump") != std::string::npos) {
           if (line.find("true") != std::string::npos) hd_texture_dump_enabled = true;
           else if (line.find("false") != std::string::npos) hd_texture_dump_enabled = false;
@@ -1554,6 +1558,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
                                               : std::filesystem::path(hd_texture_pack_dir);
         if (!dir.empty() && std::filesystem::exists(dir)) {
           cosmic::settings::ApplySavedLaunchFlag("native_metal.texture_pack_dir", dir.string());
+        }
+        if (hd_extra_textures_enabled) {
+          const auto extra_dir = cosmic::settings::DefaultHdExtraTexturePackDir();
+          if (!extra_dir.empty() && std::filesystem::exists(extra_dir)) {
+            cosmic::settings::ApplySavedLaunchFlag("native_metal.texture_extra_pack_dir",
+                                                   extra_dir.string());
+          }
         }
       }
       if (hd_texture_dump_enabled) {

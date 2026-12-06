@@ -164,7 +164,8 @@ bool ExecuteStencilDraw(void* device,void* queue,void* depth,const uint8_t* memo
   const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,uint32_t render_scale=1);
 bool LoadGuestTexture(void* device, const uint8_t* memory, const rex::xenos::TextureFetch& fetch,
   const std::vector<ResolvedTexture>& resolved, const std::filesystem::path& dir, void*& out_texture,
-  uint32_t& levels, std::string& error, bool debug_evidence=false);
+  uint32_t& levels, std::string& error, bool debug_evidence=false,
+  void* compute_queue=nullptr, bool upscale_r8=false);
 
 void RegisterGuestMemoryRange(uint32_t address, uint32_t size);
 void UnregisterGuestMemoryRange(uint32_t address, uint32_t size);
@@ -173,6 +174,15 @@ void ClearGuestMemoryOwnership();
 
 void InvalidateTextureCacheRange(uint32_t address, uint32_t size);
 void ClearTextureCache();
+
+void RecordRenderTargetAudit(const char* kind, uint32_t guest_addr, uint32_t guest_w,
+                             uint32_t guest_h, uint32_t host_w, uint32_t host_h,
+                             uint32_t scale, uint32_t sample_count,
+                             const char* pixel_format, const char* note = "");
+void RecordPresentAudit(uint32_t src_w, uint32_t src_h, uint32_t sample_w,
+                        uint32_t sample_h, uint32_t out_w, uint32_t out_h,
+                        const char* upscaler, bool nearest);
+void FlushUpscaleAuditIfConfigured();
 
 float DepthUnorm24ToFloat(uint32_t z24);
 float DepthFloat24ToFloat(uint32_t f24);

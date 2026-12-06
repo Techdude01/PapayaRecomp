@@ -1,5 +1,6 @@
 #include "native_metal_backend.h"
 #include "native_metal_census.h"
+#include "native_metal_draw.h"
 #include "native_metal_settings.h"
 
 #import <AppKit/AppKit.h>
@@ -633,6 +634,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           uint gamma_identity;
           float sharpness;
           uint fxaa;
+          uint present_nearest;
         };
         static inline float3 sample_swizzled(texture2d<half,access::sample> tex, sampler s,
                                              float2 uv, uint sw) {
@@ -652,8 +654,11 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                           texture2d<half,access::read> lut [[texture(1)]],
                           constant PresentParams& params [[buffer(0)]]) {
           constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+          constexpr sampler s_nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
           float2 inv_size = float2(1.0f / float(tex.get_width()), 1.0f / float(tex.get_height()));
-          float3 rgb = sample_swizzled(tex, s, in.uv, params.swizzle);
+          float3 rgb = (params.present_nearest != 0u)
+              ? sample_swizzled(tex, s_nearest, in.uv, params.swizzle)
+              : sample_swizzled(tex, s, in.uv, params.swizzle);
           if (params.fxaa != 0u) {
             float lumaM = fxaa_luma(rgb);
             float lumaN = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle));
@@ -1047,18 +1052,25 @@ kernel void build_temporal_inputs_ms(
       uint32_t gamma_identity;
       float sharpness;
       uint32_t fxaa;
+      uint32_t present_nearest;
     };
+    const bool nearest_present = GetNativeMetalSettings().present_nearest.Get();
     const uint32_t cas_setting = GetNativeMetalSettings().cas_sharpness.Get();
     const float cas_sharpness =
-        ((capture.empty() || expected_bgra.empty()) && cas_setting > 0)
+        (!nearest_present && (capture.empty() || expected_bgra.empty()) && cas_setting > 0)
             ? float(std::clamp(cas_setting, 0u, 100u)) / 100.0f
             : 0.0f;
     const uint32_t fxaa_enabled =
-        ((capture.empty() || expected_bgra.empty()) && GetNativeMetalSettings().fxaa.Get())
+        (!nearest_present && (capture.empty() || expected_bgra.empty()) && GetNativeMetalSettings().fxaa.Get())
             ? 1u
             : 0u;
     PresentParams present_params{swizzle, impl_->gamma_identity ? 1u : 0u, cas_sharpness,
-                               fxaa_enabled};
+                               fxaa_enabled, nearest_present ? 1u : 0u};
+    const char* upscaler_kind = used_temporal_fx ? "metalfx_temporal"
+                                                 : (sample_tex == impl_->metalfx_output ? "metalfx_spatial" : "none");
+    RecordPresentAudit(uint32_t(src_tex.width), uint32_t(src_tex.height),
+                       uint32_t(sample_tex.width), uint32_t(sample_tex.height),
+                       impl_->width, impl_->height, upscaler_kind, nearest_present);
     [enc setFragmentBytes:&present_params length:sizeof(present_params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];

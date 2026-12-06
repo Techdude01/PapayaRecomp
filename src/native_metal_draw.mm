@@ -33,6 +33,7 @@
 #include <fstream>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -94,6 +95,7 @@ struct CachedGuestTex {
   bool watch_covers_writes = false;
   uint64_t hd_hash = 0;
   bool hd_replaced = false;
+  bool hd_from_extra = false;
 };
 
 struct TexKey {
@@ -112,13 +114,14 @@ struct TexKey {
   uint8_t mip_min_level = 0;
   uint8_t mip_max_level = 0;
   bool private_storage = false;
+  bool r8_upscale = false;
 
   bool operator==(const TexKey&) const = default;
 
   size_t Hash() const noexcept {
     return TupleHash{}(std::tie(device, memory, base_address, mip_address, width, height, pitch,
                                format, endianness, dimension, tiled, packed_mips,
-                               mip_min_level, mip_max_level, private_storage));
+                               mip_min_level, mip_max_level, private_storage, r8_upscale));
   }
 };
 struct TexKeyHash {
@@ -355,6 +358,105 @@ std::once_flag s_hd_summary_once;
 std::mutex s_hd_hook_mutex;
 std::unordered_set<uint64_t> s_hd_dumped_hashes;
 
+struct UpscaleAuditState {
+  static constexpr size_t kMaxUniqueSamplers = 256;
+  static constexpr size_t kMaxUniqueMissedHashes = 512;
+
+  struct TargetRecord {
+    std::string kind;
+    uint32_t guest_addr = 0;
+    uint32_t guest_w = 0;
+    uint32_t guest_h = 0;
+    uint32_t host_w = 0;
+    uint32_t host_h = 0;
+    uint32_t scale = 1;
+    uint32_t sample_count = 1;
+    std::string pixel_format;
+    std::string note;
+    auto operator<=>(const TargetRecord&) const = default;
+  };
+
+  struct PresentRecord {
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    uint32_t sample_w = 0;
+    uint32_t sample_h = 0;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    std::string upscaler;
+    bool nearest = false;
+    auto operator<=>(const PresentRecord&) const = default;
+  };
+
+  struct ViewportScissorRecord {
+    double vp_w = 0.0;
+    double vp_h = 0.0;
+    uint32_t sc_x = 0;
+    uint32_t sc_y = 0;
+    uint32_t sc_w = 0;
+    uint32_t sc_h = 0;
+    uint32_t bound_w = 0;
+    uint32_t bound_h = 0;
+    auto operator<=>(const ViewportScissorRecord&) const = default;
+  };
+
+  struct SamplerRecord {
+    uint32_t mip_min_level = 0;
+    uint32_t mip_max_level = 0;
+    float lod_bias = 0.0f;
+    uint32_t max_aniso = 1;
+    bool base_map = false;
+    bool hd_replaced = false;
+    bool operator<(const SamplerRecord& o) const {
+      return std::tie(mip_min_level, mip_max_level, lod_bias, max_aniso, base_map, hd_replaced) <
+             std::tie(o.mip_min_level, o.mip_max_level, o.lod_bias, o.max_aniso, o.base_map, o.hd_replaced);
+    }
+  };
+
+  struct HashTextureInfo {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t format = 0;
+    uint32_t host_w = 0;
+    uint32_t host_h = 0;
+    uint32_t mips = 1;
+  };
+
+  std::mutex mutex;
+  std::set<TargetRecord> targets;
+  std::set<PresentRecord> presents;
+  PresentRecord latest_present{};
+  bool has_latest_present = false;
+  std::set<ViewportScissorRecord> viewports;
+  std::set<SamplerRecord> samplers;
+  std::map<std::string, HashTextureInfo> extra_hits_info;
+  std::map<std::string, HashTextureInfo> missed_hashes_info;
+
+  std::atomic<uint64_t> hd_primary_hits{0};
+  std::atomic<uint64_t> hd_extra_hits{0};
+  std::atomic<uint64_t> hd_async_pending{0};
+  std::atomic<uint64_t> hd_hash_misses{0};
+  std::atomic<uint64_t> r8_upscaled_hits{0};
+  std::atomic<uint64_t> r8_skipped_hits{0};
+  std::atomic<uint64_t> resolved_samples_scaled{0};
+  std::atomic<uint64_t> resolved_samples_1x{0};
+  std::atomic<uint64_t> hd_sampled_draws{0};
+  std::atomic<uint64_t> hd_mip0_allowed_draws{0};
+  std::atomic<uint64_t> hd_lod_min_nonzero_draws{0};
+  double min_lod_bias = 0.0;
+  double max_lod_bias = 0.0;
+  bool has_lod_bias = false;
+
+  static UpscaleAuditState& Get() {
+    static UpscaleAuditState s_state;
+    return s_state;
+  }
+
+  static bool Enabled() {
+    return !GetNativeMetalSettings().upscale_audit_path.Get().empty();
+  }
+};
+
 void RegisterHdTextureSummaryOnce() {
   std::call_once(s_hd_summary_once, []() {
     std::atexit([]() {
@@ -364,6 +466,7 @@ void RegisterHdTextureSummaryOnce() {
         std::fprintf(stderr, "[native_metal] texture hook summary: dumped=%llu replaced=%llu\n",
                      (unsigned long long)dumped, (unsigned long long)replaced);
       }
+      FlushUpscaleAuditIfConfigured();
     });
   });
 }
@@ -588,6 +691,7 @@ struct ReadyHdTexture {
   id<MTLTexture> texture = nil;
   uint32_t levels = 1;
   bool is_srgb = false;
+  bool from_extra = false;
   id<MTLDevice> device = nil;
 };
 
@@ -603,10 +707,11 @@ class HdPackAsyncLoader {
     return ready_count_.load(std::memory_order_relaxed) > 0;
   }
 
-  void SetPackDir(const std::string& pack_dir) {
+  void SetPackDirs(const std::string& pack_dir, const std::string& extra_pack_dir) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (pack_dir == pack_dir_) return;
+    if (pack_dir == pack_dir_ && extra_pack_dir == extra_pack_dir_) return;
     pack_dir_ = pack_dir;
+    extra_pack_dir_ = extra_pack_dir;
     ++generation_;
     queue_.clear();
     pending_hashes_.clear();
@@ -627,7 +732,46 @@ class HdPackAsyncLoader {
     return true;
   }
 
+  bool TryLoadSync(uint64_t hash64, const std::filesystem::path& dds_path,
+                   const std::filesystem::path& extra_dds_path,
+                   id<MTLDevice> device, ReadyHdTexture& out) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (missing_hashes_.count(hash64) > 0) return false;
+      auto it = ready_textures_.find(hash64);
+      if (it != ready_textures_.end() && (__bridge void*)it->second.device == (__bridge void*)device) {
+        out = std::move(it->second);
+        ready_textures_.erase(it);
+        ready_count_.store(ready_textures_.size(), std::memory_order_relaxed);
+        return true;
+      }
+    }
+    uint32_t levels = 1;
+    bool from_extra = false;
+    id<MTLTexture> tex = nil;
+    std::error_code ec;
+    if (!dds_path.empty() && std::filesystem::exists(dds_path, ec)) {
+      tex = LoadReplacementBc7Dds(device, dds_path, levels);
+    } else if (!extra_dds_path.empty() && std::filesystem::exists(extra_dds_path, ec)) {
+      tex = LoadReplacementBc7Dds(device, extra_dds_path, levels);
+      from_extra = (tex != nil);
+    }
+    if (tex) {
+      out = ReadyHdTexture{tex, levels, (tex.pixelFormat == MTLPixelFormatBC7_RGBAUnorm_sRGB), from_extra, device};
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    missing_hashes_.insert(hash64);
+    return false;
+  }
+
+  bool IsKnownMissing(uint64_t hash64) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return missing_hashes_.count(hash64) > 0;
+  }
+
   void EnqueueIfNeeded(uint64_t hash64, const std::filesystem::path& dds_path,
+                       const std::filesystem::path& extra_dds_path,
                        id<MTLDevice> device, bool want_srgb) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_) return;
@@ -636,7 +780,7 @@ class HdPackAsyncLoader {
     if (ready_textures_.count(hash64) > 0) return;
     EnsureWorkerStartedLocked();
     pending_hashes_.insert(hash64);
-    queue_.push_back(Job{hash64, dds_path, device, want_srgb, generation_});
+    queue_.push_back(Job{hash64, dds_path, extra_dds_path, device, want_srgb, generation_});
     cv_.notify_one();
   }
 
@@ -661,6 +805,7 @@ class HdPackAsyncLoader {
   struct Job {
     uint64_t hash64 = 0;
     std::filesystem::path dds_path;
+    std::filesystem::path extra_dds_path;
     id<MTLDevice> device = nil;
     bool want_srgb = false;
     uint64_t generation = 0;
@@ -685,10 +830,14 @@ class HdPackAsyncLoader {
       }
       @autoreleasepool {
         uint32_t levels = 1;
+        bool from_extra = false;
         id<MTLTexture> tex = nil;
         std::error_code ec;
-        if (std::filesystem::exists(job.dds_path, ec)) {
+        if (!job.dds_path.empty() && std::filesystem::exists(job.dds_path, ec)) {
           tex = LoadReplacementBc7Dds(job.device, job.dds_path, levels);
+        } else if (!job.extra_dds_path.empty() && std::filesystem::exists(job.extra_dds_path, ec)) {
+          tex = LoadReplacementBc7Dds(job.device, job.extra_dds_path, levels);
+          from_extra = (tex != nil);
         }
         bool became_ready = false;
         {
@@ -699,7 +848,7 @@ class HdPackAsyncLoader {
           pending_hashes_.erase(job.hash64);
           if (tex) {
             const bool is_srgb = (tex.pixelFormat == MTLPixelFormatBC7_RGBAUnorm_sRGB);
-            ready_textures_[job.hash64] = ReadyHdTexture{tex, levels, is_srgb, job.device};
+            ready_textures_[job.hash64] = ReadyHdTexture{tex, levels, is_srgb, from_extra, job.device};
             ready_count_.store(ready_textures_.size(), std::memory_order_relaxed);
             became_ready = true;
           } else {
@@ -724,6 +873,7 @@ class HdPackAsyncLoader {
   bool worker_started_ = false;
   bool stopping_ = false;
   std::string pack_dir_;
+  std::string extra_pack_dir_;
   uint64_t generation_ = 1;
   std::deque<Job> queue_;
   std::unordered_set<uint64_t> pending_hashes_;
@@ -771,6 +921,122 @@ id<MTLTexture> UploadTextureToPrivate(id<MTLDevice> d, id<MTLCommandQueue> uploa
   return private_texture;
 }
 
+id<MTLTexture> UpscaleR8UiTexture4x(id<MTLDevice> d, id<MTLCommandQueue> q,
+                                     id<MTLTexture> src_tex, uint32_t levels,
+                                     bool private_dst, std::string& e) {
+  static std::mutex s_pso_mutex;
+  static std::map<void*, id<MTLComputePipelineState>> s_pso_cache;
+  id<MTLComputePipelineState> pso = nil;
+  {
+    std::lock_guard<std::mutex> lock(s_pso_mutex);
+    auto it = s_pso_cache.find((__bridge void*)d);
+    if (it != s_pso_cache.end()) {
+      pso = it->second;
+    } else {
+      static NSString* const kUpscaleR8Source =
+          @"#include <metal_stdlib>\n"
+           "using namespace metal;\n"
+           "inline float cr_weight(float t) {\n"
+           "  const float a = -0.5f;\n"
+           "  const float x = abs(t);\n"
+           "  if (x < 1.0f) return ((a + 2.0f) * x - (a + 3.0f)) * x * x + 1.0f;\n"
+           "  if (x < 2.0f) return ((a * x - 5.0f * a) * x + 8.0f * a) * x - 4.0f * a;\n"
+           "  return 0.0f;\n"
+           "}\n"
+           "inline float sample_clamped(texture2d<float, access::read> tex, int2 coord, int2 dims) {\n"
+           "  coord = clamp(coord, int2(0), dims - 1);\n"
+           "  return tex.read(uint2(coord), 0).r;\n"
+           "}\n"
+           "kernel void upscale_r8_4x(\n"
+           "    texture2d<float, access::read> src [[texture(0)]],\n"
+           "    texture2d<float, access::write> dst [[texture(1)]],\n"
+           "    uint2 gid [[thread_position_in_grid]]) {\n"
+           "  const int2 dst_dims(int(dst.get_width()), int(dst.get_height()));\n"
+           "  if (int(gid.x) >= dst_dims.x || int(gid.y) >= dst_dims.y) return;\n"
+           "  const int2 src_dims(int(src.get_width()), int(src.get_height()));\n"
+           "  const float2 p = (float2(gid) + 0.5f) * 0.25f - 0.5f;\n"
+           "  const int2 base_i = int2(floor(p));\n"
+           "  const float2 f = p - float2(base_i);\n"
+           "  float c = 0.0f;\n"
+           "  for (int dy = -1; dy <= 2; ++dy) {\n"
+           "    const float wy = cr_weight(f.y - float(dy));\n"
+           "    for (int dx = -1; dx <= 2; ++dx) {\n"
+           "      const float wx = cr_weight(f.x - float(dx));\n"
+           "      c += sample_clamped(src, base_i + int2(dx, dy), src_dims) * (wx * wy);\n"
+           "    }\n"
+           "  }\n"
+           "  const float s00 = sample_clamped(src, base_i + int2(0, 0), src_dims);\n"
+           "  const float s10 = sample_clamped(src, base_i + int2(1, 0), src_dims);\n"
+           "  const float s01 = sample_clamped(src, base_i + int2(0, 1), src_dims);\n"
+           "  const float s11 = sample_clamped(src, base_i + int2(1, 1), src_dims);\n"
+           "  const float min2 = min(min(s00, s10), min(s01, s11));\n"
+           "  const float max2 = max(max(s00, s10), max(s01, s11));\n"
+           "  c = clamp(c, min2, max2);\n"
+           "  const float span = max2 - min2;\n"
+           "  if (span > 0.08f) {\n"
+           "    const float u = clamp((c - min2) / span, 0.0f, 1.0f);\n"
+           "    const float sharp_u = clamp((u - 0.5f) * 1.85f + 0.5f, 0.0f, 1.0f);\n"
+           "    const float weight = 0.78f * smoothstep(0.08f, 0.30f, span);\n"
+           "    c = min2 + mix(u, sharp_u, weight) * span;\n"
+           "  }\n"
+           "  dst.write(float4(c, 0.0f, 0.0f, 1.0f), gid);\n"
+           "}\n";
+      NSError* err = nil;
+      id<MTLLibrary> lib = [d newLibraryWithSource:kUpscaleR8Source options:nil error:&err];
+      id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"upscale_r8_4x"] : nil;
+      pso = fn ? [d newComputePipelineStateWithFunction:fn error:&err] : nil;
+      if (!pso) {
+        e = err && err.localizedDescription
+                ? std::string("R8 upscale shader failed: ") + err.localizedDescription.UTF8String
+                : "R8 upscale shader compilation failed";
+        return nil;
+      }
+      s_pso_cache[(__bridge void*)d] = pso;
+    }
+  }
+  const uint32_t dst_w = uint32_t(src_tex.width) * 4u;
+  const uint32_t dst_h = uint32_t(src_tex.height) * 4u;
+  auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                               width:dst_w
+                                                              height:dst_h
+                                                           mipmapped:levels > 1];
+  td.mipmapLevelCount = levels;
+  td.storageMode = private_dst ? MTLStorageModePrivate : MTLStorageModeShared;
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+  id<MTLTexture> dst = [d newTextureWithDescriptor:td];
+  if (!dst) {
+    e = "R8 4x upscale texture allocation failed";
+    return nil;
+  }
+  auto cmd = BatchCommand(q);
+  auto comp = cmd ? [cmd computeCommandEncoder] : nil;
+  if (!comp) {
+    e = "R8 4x upscale compute encoder failed";
+    return nil;
+  }
+  comp.label = @"GuestTexture.UpscaleR8_4x";
+  [comp setComputePipelineState:pso];
+  [comp setTexture:src_tex atIndex:0];
+  [comp setTexture:dst atIndex:1];
+  [comp dispatchThreadgroups:MTLSizeMake((dst_w + 15u) / 16u, (dst_h + 15u) / 16u, 1)
+       threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1)];
+  [comp endEncoding];
+  if (levels > 1) {
+    auto blit = [cmd blitCommandEncoder];
+    if (!blit) {
+      e = "R8 4x upscale mipmap blit encoder failed";
+      return nil;
+    }
+    blit.label = @"GuestTexture.UpscaleR8_Mips";
+    [blit generateMipmapsForTexture:dst];
+    [blit endEncoding];
+  }
+  if (!FinishBatchCommand(cmd, e, active_submission != nullptr)) {
+    return nil;
+  }
+  return dst;
+}
+
 bool TryUpgradeCachedEntryToHd(id<MTLDevice> d, id<MTLCommandQueue> upload_queue,
                                CachedGuestTex& entry, std::string& e) {
   ReadyHdTexture ready;
@@ -787,12 +1053,28 @@ bool TryUpgradeCachedEntryToHd(id<MTLDevice> d, id<MTLCommandQueue> upload_queue
   entry.texture = upgraded;
   entry.levels = ready.levels;
   entry.hd_replaced = true;
+  entry.hd_from_extra = ready.from_extra;
   s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  if (UpscaleAuditState::Enabled()) {
+    auto& audit = UpscaleAuditState::Get();
+    if (ready.from_extra) {
+      audit.hd_extra_hits.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> alock(audit.mutex);
+      audit.extra_hits_info[FormatHash16(entry.hd_hash)] = {
+          0, 0, 0, uint32_t(upgraded.width), uint32_t(upgraded.height), ready.levels};
+    } else {
+      audit.hd_primary_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   RegisterHdTextureSummaryOnce();
   const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
   if (count == 1) {
     const std::string& pack_dir = GetNativeMetalSettings().texture_pack_dir.Get();
-    std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
+    const std::string& extra_pack_dir = GetNativeMetalSettings().texture_extra_pack_dir.Get();
+    std::fprintf(stderr, "[native_metal] HD texture pack active: %s%s%s\n",
+                 pack_dir.empty() ? "(none)" : pack_dir.c_str(),
+                 extra_pack_dir.empty() ? "" : " + extra: ",
+                 extra_pack_dir.empty() ? "" : extra_pack_dir.c_str());
   }
   return true;
 }
@@ -802,7 +1084,8 @@ bool TryUpgradeCachedEntryToHd(id<MTLDevice> d, id<MTLCommandQueue> upload_queue
 bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& fetch,
     const std::vector<ResolvedTexture>& /*resolved*/,const std::filesystem::path& dir,__strong id<MTLTexture>& out,
     uint32_t& levels,nlohmann::json& evidence,std::string& e,bool debug_evidence,
-    id<MTLCommandQueue> upload_queue = nil){
+    id<MTLCommandQueue> upload_queue = nil,id<MTLCommandQueue> compute_queue = nil,
+    bool upscale_r8 = false,bool* out_hd_replaced = nullptr){
  namespace tu=x;
  const bool dxt1=fetch.format==x::TextureFormat::k_DXT1;
  const bool dxt4_5=fetch.format==x::TextureFormat::k_DXT4_5;
@@ -874,7 +1157,8 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  TexKey tkey{(__bridge void*)d, memory, fetch.base_address, fetch.mip_address, fetch.size_2d.width, fetch.size_2d.height,
              uint32_t(fetch.pitch), uint32_t(fetch.format), uint32_t(fetch.endianness),
              uint32_t(fetch.dimension), uint8_t(fetch.tiled), uint8_t(fetch.packed_mips),
-             uint8_t(fetch.mip_min_level), uint8_t(fetch.mip_max_level), upload_queue != nil};
+             uint8_t(fetch.mip_min_level), uint8_t(fetch.mip_max_level), upload_queue != nil,
+             (r8 && upscale_r8 && GetNativeMetalSettings().r8_upscale.Get() && !debug_evidence)};
 
  std::unique_lock<std::mutex> lock(s_tex_cache_mutex);
  auto it = s_tex_cache.find(tkey);
@@ -890,6 +1174,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
      timing::CountTextureVerificationHit();
      timing::CountTextureHit();
      timing::RecordTextureIdentity(uint32_t(fetch.base_address << 12), uint32_t(fetch.format), w, h);
+     if (out_hd_replaced) *out_hd_replaced = it->second.hd_replaced;
      out = it->second.texture;
      levels = it->second.levels;
      return true;
@@ -936,6 +1221,7 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
    it->second.watch_covers_writes = watch_covers_writes;
    timing::CountTextureHit();
    timing::RecordTextureIdentity(uint32_t(fetch.base_address << 12), uint32_t(fetch.format), w, h);
+   if (out_hd_replaced) *out_hd_replaced = it->second.hd_replaced;
    out = it->second.texture;
    levels = it->second.levels;
    return true;
@@ -951,17 +1237,22 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
  // Already encoded draws can still read the old texture.
  const std::string& dump_dir = GetNativeMetalSettings().texture_dump_dir.Get();
  const std::string& pack_dir = GetNativeMetalSettings().texture_pack_dir.Get();
+ const std::string& extra_pack_dir = GetNativeMetalSettings().texture_extra_pack_dir.Get();
+ const bool min_size_ok =
+     (w >= 32 && h >= 32) ||
+     (w >= 8 && h >= 8 && (!extra_pack_dir.empty() || !dump_dir.empty()));
  const bool hd_eligible = !debug_evidence &&
-                          (!dump_dir.empty() || !pack_dir.empty()) &&
+                          (!dump_dir.empty() || !pack_dir.empty() || !extra_pack_dir.empty()) &&
                           (dxt1 || dxt4_5 || rgba8) &&
                           fetch.dimension == x::DataDimension::k2DOrStacked &&
                           !fetch.stacked &&
-                          w >= 32 && h >= 32;
+                          min_size_ok;
  auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:host width:w height:h mipmapped:levels>1];
  td.mipmapLevelCount=levels;td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
  out=nil;
  uint64_t hd_content_hash = 0;
  bool hd_replaced = false;
+ bool hd_from_extra = false;
 
  const uint32_t bw=fmt->block_width;
  const uint32_t bh=fmt->block_height;
@@ -1028,24 +1319,83 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
         }
       }
     }
-    if (!pack_dir.empty()) {
+    if (!pack_dir.empty() || !extra_pack_dir.empty()) {
       auto& loader = GetHdPackAsyncLoader();
-      loader.SetPackDir(pack_dir);
+      loader.SetPackDirs(pack_dir, extra_pack_dir);
+      const std::filesystem::path dds_path =
+          pack_dir.empty() ? std::filesystem::path{} : std::filesystem::path(pack_dir) / (hash_hex + ".dds");
+      const std::filesystem::path extra_dds_path =
+          extra_pack_dir.empty() ? std::filesystem::path{}
+                                 : std::filesystem::path(extra_pack_dir) / (hash_hex + ".dds");
       ReadyHdTexture ready;
-      if (loader.TryPopReady(content_hash, d, ready)) {
+      const bool got_hd = GetNativeMetalSettings().hd_pack_sync.Get()
+                              ? loader.TryLoadSync(content_hash, dds_path, extra_dds_path, d, ready)
+                              : loader.TryPopReady(content_hash, d, ready);
+      if (got_hd) {
         out = ready.texture;
         levels = ready.levels;
         hd_replaced = true;
+        hd_from_extra = ready.from_extra;
         timing::CountAllocation();
+        if (UpscaleAuditState::Enabled()) {
+          auto& audit = UpscaleAuditState::Get();
+          if (ready.from_extra) {
+            audit.hd_extra_hits.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> alock(audit.mutex);
+            audit.extra_hits_info[hash_hex] = {
+                w, h, uint32_t(fetch.format), uint32_t(out.width), uint32_t(out.height), levels};
+          } else {
+            audit.hd_primary_hits.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
         RegisterHdTextureSummaryOnce();
         const uint64_t count = s_hd_textures_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
         if (count == 1) {
-          std::fprintf(stderr, "[native_metal] HD texture pack active: %s\n", pack_dir.c_str());
+          std::fprintf(stderr, "[native_metal] HD texture pack active: %s%s%s\n",
+                       pack_dir.empty() ? "(none)" : pack_dir.c_str(),
+                       extra_pack_dir.empty() ? "" : " + extra: ",
+                       extra_pack_dir.empty() ? "" : extra_pack_dir.c_str());
         }
         break;
       }
-      const std::filesystem::path dds_path = std::filesystem::path(pack_dir) / (hash_hex + ".dds");
-      loader.EnqueueIfNeeded(content_hash, dds_path, d, /*want_srgb=*/false);
+      if (!GetNativeMetalSettings().hd_pack_sync.Get()) {
+        loader.EnqueueIfNeeded(content_hash, dds_path, extra_dds_path, d, /*want_srgb=*/false);
+      }
+      if (UpscaleAuditState::Enabled()) {
+        auto& audit = UpscaleAuditState::Get();
+        if (GetNativeMetalSettings().hd_pack_sync.Get() || loader.IsKnownMissing(content_hash)) {
+          audit.hd_hash_misses.fetch_add(1, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> alock(audit.mutex);
+          if (audit.missed_hashes_info.size() < UpscaleAuditState::kMaxUniqueMissedHashes) {
+            audit.missed_hashes_info.emplace(hash_hex, UpscaleAuditState::HashTextureInfo{
+                                                           w, h, uint32_t(fetch.format), w, h, levels});
+          }
+        } else {
+          audit.hd_async_pending.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    if (!out && !debug_evidence && hd_eligible && GetNativeMetalSettings().debug_unreplaced_magenta.Get()) {
+      auto mtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:w
+                                                                  height:h
+                                                               mipmapped:(levels > 1)];
+      mtd.mipmapLevelCount = levels;
+      mtd.storageMode = MTLStorageModeShared;
+      mtd.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+      out = [d newTextureWithDescriptor:mtd];
+      if (!out) { e = "debug magenta texture allocation failed"; return false; }
+      timing::CountAllocation();
+      for (uint32_t m = 0; m < levels; ++m) {
+        const uint32_t lw = std::max(w >> m, 1u);
+        const uint32_t lh = std::max(h >> m, 1u);
+        std::vector<uint32_t> mag(size_t(lw) * lh, 0xFFFF00FFu);
+        [out replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+               mipmapLevel:m
+                 withBytes:mag.data()
+               bytesPerRow:lw * 4u];
+      }
+      break;
     }
   }
   if (!out) {
@@ -1083,10 +1433,28 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   {"endian",uint32_t(fetch.endianness)},{"tiled",bool(fetch.tiled)},{"base_page",base_page},{"mip_page",mip_page},{"packed_mips",bool(fetch.packed_mips)},
   {"packed_level",layout.packed_level},{"mip_max_level",mip_max},{"levels",level_json},{"file",file_name},
   {"cpu_write_provenance_verified",true}};
- if (upload_queue) {
-   id<MTLTexture> private_texture = UploadTextureToPrivate(d, upload_queue, out, levels, e);
-   if (!private_texture) return false;
-   out = private_texture;
+ const bool should_upscale_r8 = !debug_evidence && r8 && upscale_r8 &&
+                                GetNativeMetalSettings().r8_upscale.Get() &&
+                                compute_queue != nil &&
+                                w >= 8 && h >= 8 && w <= 2048 && h <= 2048;
+ if (should_upscale_r8) {
+   id<MTLTexture> upscaled = UpscaleR8UiTexture4x(
+       d, compute_queue, out, levels, /*private_dst=*/(upload_queue != nil), e);
+   if (!upscaled) return false;
+   out = upscaled;
+   timing::CountAllocation();
+   if (UpscaleAuditState::Enabled()) {
+     UpscaleAuditState::Get().r8_upscaled_hits.fetch_add(1, std::memory_order_relaxed);
+   }
+ } else {
+   if (r8 && UpscaleAuditState::Enabled()) {
+     UpscaleAuditState::Get().r8_skipped_hits.fetch_add(1, std::memory_order_relaxed);
+   }
+   if (upload_queue) {
+     id<MTLTexture> private_texture = UploadTextureToPrivate(d, upload_queue, out, levels, e);
+     if (!private_texture) return false;
+     out = private_texture;
+   }
  }
   if (it != s_tex_cache.end()) {
     RemoveTextureViews(it->second.texture);
@@ -1101,7 +1469,8 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   s_tex_cache.insert_or_assign(tkey, CachedGuestTex{
       out, levels, mem_hash, current_batch, session, ++s_texture_access,
       uint32_t(base_origin), base_extent, uint32_t(mip_origin), mip_extent,
-      watch_covers_writes, hd_content_hash, hd_replaced});
+      watch_covers_writes, hd_content_hash, hd_replaced, hd_from_extra});
+  if (out_hd_replaced) *out_hd_replaced = hd_replaced;
   MarkTexCachePages(uint32_t(base_origin), base_extent);
   if (mip_extent) MarkTexCachePages(uint32_t(mip_origin), mip_extent);
  timing::RecordTextureResourceEvent(conversion);
@@ -1329,8 +1698,10 @@ void* PrepareResolvedSampling(void* dp,void* qp,const ResolvedTexture& producer,
 }
 bool LoadGuestTexture(void* device, const uint8_t* memory, const x::TextureFetch& fetch,
     const std::vector<ResolvedTexture>& resolved, const std::filesystem::path& dir, void*& out_texture,
-    uint32_t& levels, std::string& error, bool debug_evidence) {
+    uint32_t& levels, std::string& error, bool debug_evidence,
+    void* compute_queue, bool upscale_r8) {
   id<MTLDevice> d = (__bridge id<MTLDevice>)device;
+  id<MTLCommandQueue> cq = (__bridge id<MTLCommandQueue>)compute_queue;
   id<MTLTexture> out = nil;
   nlohmann::json evidence;
   uint32_t wm1, hm1, dm1, base_page, mip_page, mip_min, mip_max;
@@ -1339,7 +1710,7 @@ bool LoadGuestTexture(void* device, const uint8_t* memory, const x::TextureFetch
     auto layout = x::GetGuestTextureLayout(fetch.dimension, fetch.pitch, wm1 + 1, hm1 + 1, 1, fetch.tiled, fetch.format, fetch.packed_mips, true, mip_max);
     RegisterGuestMemoryRange(uint32_t(base_page) << 12, layout.base.level_data_extent_bytes);
   }
-  bool ok = GuestTexture(d, memory, fetch, resolved, dir, out, levels, evidence, error, debug_evidence);
+  bool ok = GuestTexture(d, memory, fetch, resolved, dir, out, levels, evidence, error, debug_evidence, nil, cq, upscale_r8);
   if (ok && out) {
     out_texture = (__bridge_retained void*)out;
   }
@@ -1771,6 +2142,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
 
  uint32_t scaled_texture_mask=0;
  uint32_t bilinear_upsample_mask=0;
+ uint32_t hd_replaced_mask=0;
  bool samples_resolved_rt = false;
  const auto upload_queue = defer_draw && GetNativeMetalSettings().private_guest_textures.Get() ? q : nil;
  auto load_texture_fetch = [&](uint32_t fetch_idx, id<MTLTexture> __strong& out_base, id<MTLTexture> __strong& out_view) -> bool {
@@ -1793,6 +2165,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      std::array<uint32_t, 6> raw{};
      id<MTLTexture> base = nil;
      id<MTLTexture> view = nil;
+     bool hd_replaced = false;
    };
    static std::array<DxtFastSlot, 512> s_dxt_fast{};
    const bool can_dxt_fast = !debug_evidence && !planar && active_submission &&
@@ -1813,6 +2186,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
          ds.dev == (__bridge void*)d && ds.raw == raw_fetch) {
        timing::CountTextureVerificationHit();
        timing::CountTextureHit();
+       if (ds.hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
        out_base = ds.base;
        out_view = ds.view;
        return true;
@@ -1847,7 +2221,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    producer_event.tiled=fetch.tiled;producer_event.rejection=rejection;
    producer_event.producer_sequence=producer_sequence;producer_event.calls=1;
    if(producer_sequence)timing::RecordTextureResourceEvent(producer_event);
-   id<MTLTexture> guest_texture=nil;MTLPixelFormat view_format=MTLPixelFormatRGBA8Unorm;uint32_t view_levels=1;
+   id<MTLTexture> guest_texture=nil;MTLPixelFormat view_format=MTLPixelFormatRGBA8Unorm;uint32_t view_levels=1;bool this_hd_replaced=false;
    if(planar){
      timing::Scope upload_timing(timing::TextureUpload);
      const uint32_t pitch=uint32_t(fetch.pitch)<<5;
@@ -1873,11 +2247,11 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      }
      view_format=MTLPixelFormatR8Unorm;
    } else if(fetch.format==x::TextureFormat::k_8){
-     if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
+     if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue,q,render_scale > 1))return false;
      view_format=MTLPixelFormatR8Unorm;
    } else if(fetch.format==x::TextureFormat::k_8_8_8_8){
      if(!source){
-       if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
+       if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue,nil,false,&this_hd_replaced))return false;
        view_format=guest_texture.pixelFormat;
        // One-time lazy seed: if a GPU-resident partial RGBA8 resolve was rejected only
        // for incomplete coverage, seed its backing from the already-decoded guest texture
@@ -1905,10 +2279,15 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      }
    } else if(fetch.format==x::TextureFormat::k_DXT4_5||fetch.format==x::TextureFormat::k_DXT1){
      for(auto& r:resolved)if(r.address==addr&&!r.dirty_by_cpu){e="DXT fetch aliases a resolved RGBA8 texture; reinterpretation unsupported";return false;}
-     if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue))return false;
+     if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue,nil,false,&this_hd_replaced))return false;
      view_format=guest_texture.pixelFormat;
    } else {
      e="texture format "+std::to_string(uint32_t(fetch.format))+" unsupported (RGBA8, guest DXT1/DXT4_5, R8, or D24S8 only)";return false;
+   }
+   if (this_hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
+   if (source && UpscaleAuditState::Enabled()) {
+     if (source->render_scale > 1) UpscaleAuditState::Get().resolved_samples_scaled.fetch_add(1, std::memory_order_relaxed);
+     else UpscaleAuditState::Get().resolved_samples_1x.fetch_add(1, std::memory_order_relaxed);
    }
    if(source&&source->render_scale>1)scaled_texture_mask|=1u<<fetch_idx;
    if (source && source->half_res_light && render_scale > 1 && fetch_idx < 32) {
@@ -1940,12 +2319,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    if (can_dxt_fast) {
      s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
                                  (__bridge void*)d, raw_fetch,
-                                 base, cached.view};
+                                 base, cached.view, this_hd_replaced};
    }
    return true;
  };
 
- auto create_sampler = [&](const rg::DXBCShader::SamplerBinding& sb, bool& clamp_neg_lod) -> id<MTLSamplerState> {
+ auto create_sampler = [&](const rg::DXBCShader::SamplerBinding& sb, bool& clamp_neg_lod, uint32_t* out_max_aniso = nullptr) -> id<MTLSamplerState> {
    clamp_neg_lod = false;
    auto fetch=regs.GetTextureFetch(sb.fetch_constant);
    x::TextureFilter mag=sb.mag_filter==x::TextureFilter::kUseFetchConst?fetch.mag_filter:sb.mag_filter;
@@ -2034,6 +2413,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      samp=[d newSamplerStateWithDescriptor:sd];
      if(samp)s_sampler_cache.emplace(map_key, samp);
    }
+   if (out_max_aniso) *out_max_aniso = uint32_t(max_aniso);
    if (samp) s_sampler_fast[s_idx] = {(__bridge void*)d, skey_bits, (__bridge void*)samp};
    return samp;
  };
@@ -2061,11 +2441,38 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  }
  for(const auto& sb:pixel_samplers){
    bool clamp_neg_lod = false;
-   auto samp=create_sampler(sb, clamp_neg_lod);
+   uint32_t max_aniso_used = 1;
+   auto samp=create_sampler(sb, clamp_neg_lod, &max_aniso_used);
    if(!samp){e="pixel sampler creation failed";return false;}
    uint32_t s_slot=uint32_t(descriptor_samplers.size());
-   float bias=float(regs.GetTextureFetch(sb.fetch_constant).lod_bias)/32.0f;
+   const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
+   float bias=float(s_fetch.lod_bias)/32.0f;
    if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
+   if (UpscaleAuditState::Enabled()) {
+     auto& audit = UpscaleAuditState::Get();
+     const bool is_hd = (sb.fetch_constant < 32 && ((hd_replaced_mask & (1u << sb.fetch_constant)) != 0));
+     if (is_hd) {
+       audit.hd_sampled_draws.fetch_add(1, std::memory_order_relaxed);
+       if (s_fetch.mip_min_level == 0) audit.hd_mip0_allowed_draws.fetch_add(1, std::memory_order_relaxed);
+       else audit.hd_lod_min_nonzero_draws.fetch_add(1, std::memory_order_relaxed);
+     }
+     const x::TextureFilter mip_f = sb.mip_filter == x::TextureFilter::kUseFetchConst ? s_fetch.mip_filter : sb.mip_filter;
+     const bool base_map = (mip_f == x::TextureFilter::kBaseMap);
+     std::lock_guard<std::mutex> alock(audit.mutex);
+     if (!audit.has_lod_bias) {
+       audit.min_lod_bias = double(bias);
+       audit.max_lod_bias = double(bias);
+       audit.has_lod_bias = true;
+     } else {
+       audit.min_lod_bias = std::min(audit.min_lod_bias, double(bias));
+       audit.max_lod_bias = std::max(audit.max_lod_bias, double(bias));
+     }
+     if (audit.samplers.size() < UpscaleAuditState::kMaxUniqueSamplers) {
+       audit.samplers.insert(UpscaleAuditState::SamplerRecord{
+           uint32_t(s_fetch.mip_min_level), uint32_t(s_fetch.mip_max_level), bias,
+           max_aniso_used, base_map, is_hd});
+     }
+   }
    descriptor_samplers.emplace_back(samp,bias);
    if(sb.bindless_descriptor_index>=pind_values.size())pind_values.resize(sb.bindless_descriptor_index+1,0);
    pind_values[sb.bindless_descriptor_index]=s_slot;
@@ -2209,6 +2616,14 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  uint32_t bound_w=target?uint32_t(target.width):uint32_t(depth_target.width);
  uint32_t bound_h=target?uint32_t(target.height):uint32_t(depth_target.height);
  if(!vp.xy_extent[0]||!vp.xy_extent[1]||!sc.extent[0]||!sc.extent[1]||sc.offset[0]+sc.extent[0]>bound_w||sc.offset[1]+sc.extent[1]>bound_h){e="viewport/scissor outside target";return false;}
+ if (UpscaleAuditState::Enabled()) {
+   auto& audit = UpscaleAuditState::Get();
+   std::lock_guard<std::mutex> alock(audit.mutex);
+   audit.viewports.insert(UpscaleAuditState::ViewportScissorRecord{
+       double(vp.xy_extent[0]), double(vp.xy_extent[1]),
+       sc.offset[0], sc.offset[1], sc.extent[0], sc.extent[1],
+       bound_w, bound_h});
+ }
  sys_vp_timing.Stop();
  auto pack=[&](const rg::Shader::ConstantRegisterMap& m,uint32_t base,void* destination){auto* p=static_cast<uint8_t*>(destination);std::memset(p,0,16*std::max(1u,m.float_count));for(int b=0;b<4;++b){uint64_t bits=m.float_bitmap[b];while(bits){int i=__builtin_ctzll(bits);bits&=bits-1;std::memcpy(p,&regs[base+(b<<8)+(i<<2)],16);p+=16;}}};
  const size_t vfloat_size=16*std::max(1u,shaders.vertex_constants.float_count),pfloat_size=16*std::max(1u,shaders.pixel_constants.float_count);
@@ -3525,5 +3940,156 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
   if(!save("target-before.packed",before.data(),before.size()*4)||!save("target-after.packed",after.data(),after.size()*4)||!save("draw.json",metadata.data(),metadata.size())){e="stencil draw evidence write failed";return false;}}
   return true;
  }
+}
+
+void RecordRenderTargetAudit(const char* kind, uint32_t guest_addr, uint32_t guest_w,
+                             uint32_t guest_h, uint32_t host_w, uint32_t host_h,
+                             uint32_t scale, uint32_t sample_count,
+                             const char* pixel_format, const char* note) {
+  if (!UpscaleAuditState::Enabled()) return;
+  auto& audit = UpscaleAuditState::Get();
+  std::lock_guard<std::mutex> lock(audit.mutex);
+  audit.targets.insert(UpscaleAuditState::TargetRecord{
+      kind ? kind : "", guest_addr, guest_w, guest_h, host_w, host_h, scale, sample_count,
+      pixel_format ? pixel_format : "", note ? note : ""});
+}
+
+void RecordPresentAudit(uint32_t src_w, uint32_t src_h, uint32_t sample_w,
+                        uint32_t sample_h, uint32_t out_w, uint32_t out_h,
+                        const char* upscaler, bool nearest) {
+  if (!UpscaleAuditState::Enabled()) return;
+  auto& audit = UpscaleAuditState::Get();
+  UpscaleAuditState::PresentRecord rec{
+      src_w, src_h, sample_w, sample_h, out_w, out_h, upscaler ? upscaler : "none", nearest};
+  std::lock_guard<std::mutex> lock(audit.mutex);
+  audit.presents.insert(rec);
+  audit.latest_present = std::move(rec);
+  audit.has_latest_present = true;
+}
+
+void FlushUpscaleAuditIfConfigured() {
+  const std::string& path_str = GetNativeMetalSettings().upscale_audit_path.Get();
+  if (path_str.empty()) return;
+  auto& audit = UpscaleAuditState::Get();
+  nlohmann::json j;
+  {
+    std::lock_guard<std::mutex> lock(audit.mutex);
+    nlohmann::json targets = nlohmann::json::array();
+    nlohmann::json unscaled = nlohmann::json::array();
+    for (const auto& t : audit.targets) {
+      nlohmann::json entry = {
+          {"kind", t.kind},
+          {"guest_addr", t.guest_addr},
+          {"guest_w", t.guest_w},
+          {"guest_h", t.guest_h},
+          {"host_w", t.host_w},
+          {"host_h", t.host_h},
+          {"scale", t.scale},
+          {"sample_count", t.sample_count},
+          {"pixel_format", t.pixel_format},
+          {"note", t.note},
+      };
+      targets.push_back(entry);
+      if (t.host_w == t.guest_w && t.host_h == t.guest_h) {
+        unscaled.push_back(entry);
+      }
+    }
+    nlohmann::json presents = nlohmann::json::array();
+    for (const auto& p : audit.presents) {
+      presents.push_back({
+          {"src_w", p.src_w},
+          {"src_h", p.src_h},
+          {"sample_w", p.sample_w},
+          {"sample_h", p.sample_h},
+          {"out_w", p.out_w},
+          {"out_h", p.out_h},
+          {"upscaler", p.upscaler},
+          {"nearest", p.nearest},
+      });
+    }
+    nlohmann::json viewports = nlohmann::json::array();
+    for (const auto& v : audit.viewports) {
+      viewports.push_back({
+          {"vp_w", v.vp_w},
+          {"vp_h", v.vp_h},
+          {"sc_x", v.sc_x},
+          {"sc_y", v.sc_y},
+          {"sc_w", v.sc_w},
+          {"sc_h", v.sc_h},
+          {"bound_w", v.bound_w},
+          {"bound_h", v.bound_h},
+      });
+    }
+    nlohmann::json samplers = nlohmann::json::array();
+    for (const auto& s : audit.samplers) {
+      samplers.push_back({
+          {"mip_min_level", s.mip_min_level},
+          {"mip_max_level", s.mip_max_level},
+          {"lod_bias", s.lod_bias},
+          {"max_aniso", s.max_aniso},
+          {"base_map", s.base_map},
+          {"hd_replaced", s.hd_replaced},
+      });
+    }
+    nlohmann::json extra_hits = nlohmann::json::object();
+    for (const auto& [h, info] : audit.extra_hits_info) {
+      extra_hits[h] = {{"guest_w", info.w}, {"guest_h", info.h}, {"format", info.format},
+                       {"host_w", info.host_w}, {"host_h", info.host_h}, {"mips", info.mips}};
+    }
+    nlohmann::json missed = nlohmann::json::object();
+    for (const auto& [h, info] : audit.missed_hashes_info) {
+      missed[h] = {{"guest_w", info.w}, {"guest_h", info.h}, {"format", info.format}};
+    }
+    j = {
+        {"render_targets", targets},
+        {"unscaled_targets", unscaled},
+        {"presents", presents},
+        {"latest_present", audit.has_latest_present
+                               ? nlohmann::json{{"src_w", audit.latest_present.src_w},
+                                                {"src_h", audit.latest_present.src_h},
+                                                {"sample_w", audit.latest_present.sample_w},
+                                                {"sample_h", audit.latest_present.sample_h},
+                                                {"out_w", audit.latest_present.out_w},
+                                                {"out_h", audit.latest_present.out_h},
+                                                {"upscaler", audit.latest_present.upscaler},
+                                                {"nearest", audit.latest_present.nearest}}
+                               : nlohmann::json(nullptr)},
+        {"viewports_scissors", viewports},
+        {"textures",
+         {
+             {"hd_primary_hits", audit.hd_primary_hits.load(std::memory_order_relaxed)},
+             {"hd_extra_hits", audit.hd_extra_hits.load(std::memory_order_relaxed)},
+             {"hd_async_pending", audit.hd_async_pending.load(std::memory_order_relaxed)},
+             {"hd_hash_misses", audit.hd_hash_misses.load(std::memory_order_relaxed)},
+             {"r8_upscaled_hits", audit.r8_upscaled_hits.load(std::memory_order_relaxed)},
+             {"r8_skipped_hits", audit.r8_skipped_hits.load(std::memory_order_relaxed)},
+             {"resolved_samples_scaled", audit.resolved_samples_scaled.load(std::memory_order_relaxed)},
+             {"resolved_samples_1x", audit.resolved_samples_1x.load(std::memory_order_relaxed)},
+             {"extra_hits_hashes", extra_hits},
+             {"missed_hashes", missed},
+         }},
+        {"samplers",
+         {
+             {"hd_sampled_draws", audit.hd_sampled_draws.load(std::memory_order_relaxed)},
+             {"hd_mip0_allowed_draws", audit.hd_mip0_allowed_draws.load(std::memory_order_relaxed)},
+             {"hd_lod_min_nonzero_draws", audit.hd_lod_min_nonzero_draws.load(std::memory_order_relaxed)},
+             {"min_lod_bias", audit.has_lod_bias ? audit.min_lod_bias : 0.0},
+             {"max_lod_bias", audit.has_lod_bias ? audit.max_lod_bias : 0.0},
+             {"unique", samplers},
+         }},
+    };
+  }
+  const std::filesystem::path out_path(path_str);
+  std::error_code ec;
+  if (out_path.has_parent_path()) {
+    std::filesystem::create_directories(out_path.parent_path(), ec);
+  }
+  const std::filesystem::path tmp_path = out_path.string() + ".tmp";
+  std::ofstream out(tmp_path);
+  out << j.dump(2) << '\n';
+  out.close();
+  if (out) {
+    std::filesystem::rename(tmp_path, out_path, ec);
+  }
 }
 }

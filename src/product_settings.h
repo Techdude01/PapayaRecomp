@@ -20,7 +20,7 @@ enum class Field { RenderResolution, OutputSize, Fullscreen, Antialiasing,
                    MetalMsaa, MetalShadowScale, MetalAnisotropy, MetalCasSharpness,
                    MetalFxaa, MetalFx, MetalFxTemporal, MetalHalfResLights,
                    MetalStandalone, AudioMute,
-                   HdTextures, HdTextureDump, HdTexturePackDir };
+                   HdTextures, HdExtraTextures, HdTextureDump, HdTexturePackDir };
 enum class ApplyPolicy { RestartGame, RestartApplication, LiveCapable };
 
 struct Definition {
@@ -29,9 +29,10 @@ struct Definition {
   const char* label;
   ApplyPolicy policy;
 };
-const std::array<Definition, 22>& Definitions();
+const std::array<Definition, 23>& Definitions();
 
 std::filesystem::path DefaultHdTexturePackDir();
+std::filesystem::path DefaultHdExtraTexturePackDir();
 std::filesystem::path DefaultHdTextureDumpDir();
 
 // These value initializers are not applied to the app. Construction requires the
@@ -56,6 +57,7 @@ struct Values {
   bool metal_standalone = true;
   bool audio_mute = false;
   bool hd_textures = false;
+  bool hd_extra_textures = true;
   bool hd_texture_dump = false;
   std::string hd_texture_pack_dir;
   bool operator==(const Values&) const = default;

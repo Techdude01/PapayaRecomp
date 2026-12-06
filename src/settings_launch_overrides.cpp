@@ -34,6 +34,7 @@ std::vector<Field> ExplicitLaunchLocks() {
       {Field::MetalStandalone, "native_metal.standalone"}, {Field::MetalStandalone, "gpu.driver"},
       {Field::AudioMute, "apu.mute"},
       {Field::HdTextures, "native_metal.texture_pack_dir"},
+      {Field::HdExtraTextures, "native_metal.texture_extra_pack_dir"},
       {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
       {Field::HdTextureDump, "native_metal.texture_dump_dir"},
   };

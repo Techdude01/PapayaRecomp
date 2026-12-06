@@ -120,6 +120,12 @@ if(APPLE)
     target_link_libraries(native_metal_rgba8_guest_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
     set_target_properties(native_metal_rgba8_guest_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
         BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(native_metal_hd_ui_test EXCLUDE_FROM_ALL tools/native-metal-hd-ui-test.mm)
+    target_compile_options(native_metal_hd_ui_test PRIVATE -fobjc-arc)
+    target_include_directories(native_metal_hd_ui_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(native_metal_hd_ui_test PRIVATE cosmic_native_metal cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(native_metal_hd_ui_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
     add_executable(native_metal_state_test EXCLUDE_FROM_ALL tools/native-metal-state-test.mm)
     target_compile_options(native_metal_state_test PRIVATE -fobjc-arc)
     target_include_directories(native_metal_state_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")

@@ -767,15 +767,19 @@ bool FillRectAttachments(void* dp, void* qp,
       if (color_tex) {
         pass.colorAttachments[0].texture = color_tex;
         pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].storeAction = active_submission ? MTLStoreActionUnknown : MTLStoreActionStore;
       }
       if (depth_tex) {
         pass.depthAttachment.texture = depth_tex;
         pass.depthAttachment.loadAction = MTLLoadActionLoad;
-        pass.depthAttachment.storeAction = clear_depth ? MTLStoreActionStore : MTLStoreActionDontCare;
+        pass.depthAttachment.storeAction = active_submission
+            ? MTLStoreActionUnknown
+            : (clear_depth ? MTLStoreActionStore : MTLStoreActionDontCare);
         pass.stencilAttachment.texture = depth_tex;
         pass.stencilAttachment.loadAction = MTLLoadActionLoad;
-        pass.stencilAttachment.storeAction = clear_stencil ? MTLStoreActionStore : MTLStoreActionDontCare;
+        pass.stencilAttachment.storeAction = active_submission
+            ? MTLStoreActionUnknown
+            : (clear_stencil ? MTLStoreActionStore : MTLStoreActionDontCare);
       }
       cmd = BatchCommand(q, /*keep_render=*/true);
       enc = [cmd renderCommandEncoderWithDescriptor:pass];

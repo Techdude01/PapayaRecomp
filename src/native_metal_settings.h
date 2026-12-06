@@ -22,6 +22,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
   // --- [App-Override: Visual / Asset] (changes app/renderer output on top of the game) ---
   REX_SETTING(std::string, texture_pack_dir, "",
               "[App-Override] Directory containing HD replacement <hash16>.dds (DX10 BC7) textures");
+  REX_SETTING(std::string, texture_extra_pack_dir, "",
+              "[App-Override] Optional secondary directory for extra HD replacement <hash16>.dds textures");
   REX_SETTING(std::string, texture_dump_dir, "",
               "[App-Override] Directory to dump unique decoded 2D guest textures as <hash16>.png");
   REX_SETTING(bool, half_res_lights, true,
@@ -42,6 +44,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[App-Override] Use Apple MetalFX Temporal Scaler (MTLFXTemporalScaler) with depth, Halton jitter, and camera motion vectors when MetalFX is enabled");
   REX_SETTING(rex::u32, cas_sharpness, 0,
               "[App-Override] Contrast Adaptive Sharpening strength in PresentQuad (0=off, 1..100)");
+  REX_SETTING(bool, r8_upscale, true,
+              "[App-Override] Upscale eligible k_8 (R8) UI/font textures 4x on GPU when render_scale > 1");
 
   // --- [App / Host] (architecture & disk cache) ---
   REX_SETTING(bool, standalone, false,
@@ -80,8 +84,18 @@ class NativeMetalSettings final : public rex::SettingOwner {
   // --- [Diagnostic / Capture / Probe] (traces, probes, telemetry) ---
   REX_SETTING(bool, capture_gameplay_frame, false,
               "[Diag] Capture a GPU frame trace on the first gameplay frame");
+  REX_SETTING(rex::u32, capture_gpu_frame_index, 0,
+              "[Diag] Specific present frame index to capture into gameplay.gputrace (0=auto steady gameplay >=200 draws)");
   REX_SETTING(bool, capture_device, false,
               "[Diag] Capture at MTLDevice scope instead of MTLCommandQueue scope");
+  REX_SETTING(bool, present_nearest, false,
+              "[Diag] Use nearest-neighbor sampling in PresentQuad to expose upstream 720p fallbacks");
+  REX_SETTING(bool, debug_unreplaced_magenta, false,
+              "[Diag] Replace un-replaced HD-eligible 2D guest textures with solid magenta to verify replacement coverage");
+  REX_SETTING(bool, hd_pack_sync, false,
+              "[Diag] Synchronously load HD replacement textures on first encounter for deterministic verification");
+  REX_SETTING(std::string, upscale_audit_path, "",
+              "[Diag] Write JSON audit of render targets, resolves, present pass, texture hits/misses, viewports/scissors, and sampler LOD");
   REX_SETTING(rex::u32, scene_probe_frame, UINT32_MAX,
               "[Diag] Frame index to start scene probe capture");
   REX_SETTING(bool, scene_probe_require_depth, true,

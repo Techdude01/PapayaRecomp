@@ -1,5 +1,5 @@
-// Offline Vicious Engine (.xbx / vaps) texture extractor for Ben 10: Cosmic Destruction.
-// Extracts all HD-eligible (>=32x32 DXT1/DXT5/RGBA8) textures from game/.xbx archives
+// Offline Vicious Engine (.xbx / vaps / streaming *_s.xbx) texture extractor for Ben 10: Cosmic Destruction.
+// Extracts all HD-eligible (>=min-dim DXT1/DXT5/RGBA8) textures from game/.xbx archives
 // using the exact Xbox 360 untiling, endian swap, BC1/BC3 decode, and FNV-1a content hash
 // used by Native Metal at runtime (src/native_metal_draw.mm).
 
@@ -195,7 +195,88 @@ struct ExtractedTex {
   std::vector<uint8_t> linear;
 };
 
-void ScanVapsBuffer(const uint8_t* buf, size_t len, int depth,
+inline uint32_t CeilLog2(uint32_t v) {
+  uint32_t k = 0;
+  while ((1u << k) < v) ++k;
+  return k;
+}
+
+bool ExtractTextureAtOffset(const uint8_t* buf, size_t len, size_t pos, uint32_t min_dim,
+                            bool require_log2_match,
+                            std::unordered_set<uint64_t>& seen_hashes,
+                            const std::unordered_set<std::string>& existing_hashes,
+                            std::vector<ExtractedTex>& out_list) {
+  if (pos + 0x80 > len) return false;
+  const uint32_t w0 = ReadBe32(buf + pos);
+  uint32_t fmt_id = 0, bw = 0, kblock = 0, klog2 = 0;
+  bool swap32 = false;
+  if (w0 == 0x90434000u) {
+    fmt_id = 18;  // k_DXT1
+    bw = 4;
+    kblock = 8;
+    klog2 = 3;
+  } else if (w0 == 0xA0848000u) {
+    fmt_id = 20;  // k_DXT4_5
+    bw = 4;
+    kblock = 16;
+    klog2 = 4;
+  } else if (w0 == 0x52048888u) {
+    fmt_id = 6;  // k_8_8_8_8
+    bw = 1;
+    kblock = 4;
+    klog2 = 2;
+    swap32 = true;
+  } else {
+    return false;
+  }
+
+  const uint32_t w1 = ReadBe32(buf + pos + 4);
+  const uint32_t w2 = ReadBe32(buf + pos + 8);
+  const uint32_t w = w1 & 0xFFFFu;
+  const uint32_t h = (w2 >> 16) & 0xFFFFu;
+  if (w < min_dim || h < min_dim || w > 4096 || h > 4096) return false;
+  if (require_log2_match) {
+    const uint32_t lw = (w2 >> 8) & 0xFFu;
+    const uint32_t lh = w2 & 0xFFu;
+    if (lw != CeilLog2(w) || lh != CeilLog2(h)) return false;
+  }
+
+  const uint32_t bx = (w + bw - 1u) / bw;
+  const uint32_t by = (h + bw - 1u) / bw;
+  const uint32_t pitch_blocks = std::max<uint32_t>(bx, 32u);
+  const uint8_t* src = buf + pos + 0x80;
+  const size_t avail = len - (pos + 0x80);
+
+  std::vector<uint8_t> linear(size_t(bx) * by * kblock);
+  for (uint32_t y = 0; y < by; ++y) {
+    for (uint32_t x = 0; x < bx; ++x) {
+      const uint32_t tiled_off =
+          static_cast<uint32_t>(GetTiledOffset2D(int32_t(x), int32_t(y), pitch_blocks, klog2));
+      if (size_t(tiled_off) + kblock > avail) return false;
+      const uint8_t* s = src + tiled_off;
+      uint8_t* d = linear.data() + (size_t(y) * bx + x) * kblock;
+      if (swap32) {
+        d[0] = s[3];
+        d[1] = s[2];
+        d[2] = s[1];
+        d[3] = s[0];
+      } else {
+        for (uint32_t b = 0; b < kblock; b += 2) {
+          d[b] = s[b + 1];
+          d[b + 1] = s[b];
+        }
+      }
+    }
+  }
+
+  const uint64_t hash = HashGuestTextureContentFnv1a(w, h, fmt_id, linear.data(), linear.size());
+  if (!seen_hashes.insert(hash).second) return true;
+  if (existing_hashes.count(FormatHash16(hash))) return true;
+  out_list.push_back({hash, w, h, fmt_id, std::move(linear)});
+  return true;
+}
+
+void ScanVapsBuffer(const uint8_t* buf, size_t len, int depth, uint32_t min_dim,
                     std::unordered_set<uint64_t>& seen_hashes,
                     const std::unordered_set<std::string>& existing_hashes,
                     std::vector<ExtractedTex>& out_list) {
@@ -216,76 +297,26 @@ void ScanVapsBuffer(const uint8_t* buf, size_t len, int depth,
     const uint32_t w0 = ReadBe32(buf + pos);
     if (w0 == 0x76617073u) {
       const size_t sub_len = std::min<size_t>(sz, len - pos);
-      ScanVapsBuffer(buf + pos, sub_len, depth + 1, seen_hashes, existing_hashes, out_list);
+      ScanVapsBuffer(buf + pos, sub_len, depth + 1, min_dim, seen_hashes, existing_hashes, out_list);
       continue;
     }
+    ExtractTextureAtOffset(buf, len, pos, min_dim, /*require_log2_match=*/false,
+                           seen_hashes, existing_hashes, out_list);
+  }
+}
 
-    uint32_t fmt_id = 0, bw = 0, kblock = 0, klog2 = 0;
-    bool swap32 = false;
-    if (w0 == 0x90434000u) {
-      fmt_id = 18;  // k_DXT1
-      bw = 4;
-      kblock = 8;
-      klog2 = 3;
-    } else if (w0 == 0xA0848000u) {
-      fmt_id = 20;  // k_DXT4_5
-      bw = 4;
-      kblock = 16;
-      klog2 = 4;
-    } else if (w0 == 0x52048888u) {
-      fmt_id = 6;  // k_8_8_8_8
-      bw = 1;
-      kblock = 4;
-      klog2 = 2;
-      swap32 = true;
-    } else {
-      continue;
+void ScanStreamingBuffer(const uint8_t* buf, size_t len, uint32_t min_dim,
+                         std::unordered_set<uint64_t>& seen_hashes,
+                         const std::unordered_set<std::string>& existing_hashes,
+                         std::vector<ExtractedTex>& out_list) {
+  if (len < 0x80) return;
+  for (size_t pos = 0; pos + 0x80 <= len; pos += 4) {
+    const uint32_t w0 = ReadBe32(buf + pos);
+    if (w0 != 0x90434000u && w0 != 0xA0848000u && w0 != 0x52048888u) continue;
+    if (ExtractTextureAtOffset(buf, len, pos, min_dim, /*require_log2_match=*/true,
+                               seen_hashes, existing_hashes, out_list)) {
+      pos += 0x7C;  // loop adds +4 -> +0x80 past this header
     }
-
-    const uint32_t w1 = ReadBe32(buf + pos + 4);
-    const uint32_t w2 = ReadBe32(buf + pos + 8);
-    const uint32_t w = w1 & 0xFFFFu;
-    const uint32_t h = (w2 >> 16) & 0xFFFFu;
-    if (w < 32 || h < 32 || w > 4096 || h > 4096) continue;
-    if (pos + 0x80 > len) continue;
-
-    const uint32_t bx = (w + bw - 1u) / bw;
-    const uint32_t by = (h + bw - 1u) / bw;
-    const uint32_t pitch_blocks = std::max<uint32_t>(bx, 32u);
-    const uint8_t* src = buf + pos + 0x80;
-    const size_t avail = len - (pos + 0x80);
-
-    std::vector<uint8_t> linear(size_t(bx) * by * kblock);
-    bool valid = true;
-    for (uint32_t y = 0; y < by && valid; ++y) {
-      for (uint32_t x = 0; x < bx; ++x) {
-        const uint32_t tiled_off =
-            static_cast<uint32_t>(GetTiledOffset2D(int32_t(x), int32_t(y), pitch_blocks, klog2));
-        if (size_t(tiled_off) + kblock > avail) {
-          valid = false;
-          break;
-        }
-        const uint8_t* s = src + tiled_off;
-        uint8_t* d = linear.data() + (size_t(y) * bx + x) * kblock;
-        if (swap32) {
-          d[0] = s[3];
-          d[1] = s[2];
-          d[2] = s[1];
-          d[3] = s[0];
-        } else {
-          for (uint32_t b = 0; b < kblock; b += 2) {
-            d[b] = s[b + 1];
-            d[b + 1] = s[b];
-          }
-        }
-      }
-    }
-    if (!valid) continue;
-
-    const uint64_t hash = HashGuestTextureContentFnv1a(w, h, fmt_id, linear.data(), linear.size());
-    if (!seen_hashes.insert(hash).second) continue;
-    if (existing_hashes.count(FormatHash16(hash))) continue;
-    out_list.push_back({hash, w, h, fmt_id, std::move(linear)});
   }
 }
 
@@ -294,7 +325,8 @@ void ScanVapsBuffer(const uint8_t* buf, size_t len, int depth,
 int main(int argc, char** argv) {
   std::filesystem::path game_root;
   std::filesystem::path output_dir;
-  std::filesystem::path pack_dir;
+  std::vector<std::filesystem::path> pack_dirs;
+  uint32_t min_dim = 8;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -303,11 +335,15 @@ int main(int argc, char** argv) {
     } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
       output_dir = argv[++i];
     } else if ((arg == "--pack-dir" || arg == "-p") && i + 1 < argc) {
-      pack_dir = argv[++i];
+      pack_dirs.emplace_back(argv[++i]);
+    } else if (arg == "--min-dim" && i + 1 < argc) {
+      min_dim = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
     }
   }
   if (game_root.empty() || output_dir.empty()) {
-    std::fprintf(stderr, "Usage: %s --game-root <game_dir> --output <dump_dir> [--pack-dir <dds_dir>]\n", argv[0]);
+    std::fprintf(stderr,
+                 "Usage: %s --game-root <game_dir> --output <dump_dir> [--pack-dir <dds_dir>...] [--min-dim <n>]\n",
+                 argv[0]);
     return 1;
   }
 
@@ -325,7 +361,9 @@ int main(int argc, char** argv) {
     }
   };
   collect_stems(output_dir, ".png");
-  collect_stems(pack_dir, ".dds");
+  for (const auto& pack_dir : pack_dirs) {
+    collect_stems(pack_dir, ".dds");
+  }
 
   std::vector<std::filesystem::path> xbx_files;
   for (const auto& entry : std::filesystem::recursive_directory_iterator(game_root, ec)) {
@@ -348,7 +386,11 @@ int main(int argc, char** argv) {
     in.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) continue;
-    ScanVapsBuffer(buf.data(), buf.size(), 0, seen_hashes, existing_hashes, todo);
+    if (buf.size() >= 4 && std::memcmp(buf.data(), "vaps", 4) == 0) {
+      ScanVapsBuffer(buf.data(), buf.size(), 0, min_dim, seen_hashes, existing_hashes, todo);
+    } else {
+      ScanStreamingBuffer(buf.data(), buf.size(), min_dim, seen_hashes, existing_hashes, todo);
+    }
   }
 
   const size_t total = todo.size();

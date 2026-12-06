@@ -115,6 +115,7 @@ bool Host::Configure(const std::filesystem::path& executable, std::string& error
       {Field::MetalFx, "native_metal.metalfx"}, {Field::MetalFxTemporal, "native_metal.metalfx_temporal"},
       {Field::MetalStandalone, "native_metal.standalone"},
       {Field::AudioMute, "apu.mute"}, {Field::HdTextures, "native_metal.texture_pack_dir"},
+      {Field::HdExtraTextures, "native_metal.texture_extra_pack_dir"},
       {Field::HdTexturePackDir, "native_metal.texture_pack_dir"},
       {Field::HdTextureDump, "native_metal.texture_dump_dir"}};
     for (const auto& [field, key] : keys) descriptions[field] = GetSettingText(key);

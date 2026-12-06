@@ -207,8 +207,9 @@ int main() {
     Check(!Validate(bad_msaa).ok(), "invalid Metal MSAA accepted");
     auto relative = baseline; relative.game_data_root = "relative/game";
     Check(!Validate(relative).ok(), "cwd-dependent game root accepted");
-    Check(Definitions().size() == 22, "product allowlist changed unexpectedly");
+    Check(Definitions().size() == 23, "product allowlist changed unexpectedly");
     Check(baseline.metal_half_res_lights == true, "lighting quality should default to balanced (half_res_lights=true)");
+    Check(baseline.hd_extra_textures == true, "extra HD textures should default to enabled");
     auto metal_mode = baseline; metal_mode.graphics_backend = GraphicsBackend::Metal;
     metal_mode.render_resolution = RenderResolution::Native4K;
     metal_mode.metal_fx = true;
@@ -217,6 +218,8 @@ int main() {
     metal_mode.metal_msaa = MetalMsaa::Msaa4x;
     metal_mode.metal_fxaa = true;
     metal_mode.metal_half_res_lights = false;
+    metal_mode.hd_textures = true;
+    metal_mode.hd_extra_textures = false;
     Store metal_store(temp.path / "metal.toml", baseline);
     Check(metal_store.Apply(metal_mode).ok() && metal_store.Save().ok(), "metal backend was not supported");
     Store metal_reload(temp.path / "metal.toml", baseline);
@@ -228,7 +231,9 @@ int main() {
           metal_reload.Read().desired.metal_msaa == MetalMsaa::Msaa4x &&
           metal_reload.Read().desired.metal_fxaa == true &&
           metal_reload.Read().desired.metal_half_res_lights == false &&
-          metal_reload.Read().desired.metal_standalone == true,
+          metal_reload.Read().desired.metal_standalone == true &&
+          metal_reload.Read().desired.hd_textures == true &&
+          metal_reload.Read().desired.hd_extra_textures == false,
           "metal backend / 4K / MetalFX / anisotropy / CAS / AA / lighting quality was lost on reload");
     const auto metal_plan = metal_reload.BuildLaunchPlan();
     std::map<std::string, std::string> metal_map;
@@ -240,8 +245,32 @@ int main() {
           metal_map.at("native_metal.msaa") == "4" &&
           metal_map.at("native_metal.fxaa") == "true" &&
           metal_map.at("native_metal.half_res_lights") == "false" &&
-          metal_map.at("native_metal.standalone") == "true",
+          metal_map.at("native_metal.standalone") == "true" &&
+          metal_map.at("native_metal.texture_extra_pack_dir").empty(),
           "metal launch plan did not configure native Metal 4K + MetalFX + anisotropy + CAS + 4x MSAA + FXAA + full lighting + standalone");
+
+    // Verify separated extra HD texture directory resolves when enabled and exists.
+    {
+      const fs::path fake_home = temp.path / "home";
+      const fs::path base_dir = fake_home / "Library/Application Support/cosmicR/textures";
+      const fs::path extra_dir = fake_home / "Library/Application Support/cosmicR/textures-extra";
+      fs::create_directories(base_dir);
+      fs::create_directories(extra_dir);
+      const char* old_home = std::getenv("HOME");
+      const std::optional<std::string> saved_home = old_home ? std::optional<std::string>(old_home) : std::nullopt;
+      setenv("HOME", fake_home.c_str(), 1);
+      auto extra_on = metal_mode;
+      extra_on.hd_textures = true;
+      extra_on.hd_extra_textures = true;
+      Store extra_store(temp.path / "extra-on.toml", baseline);
+      Check(extra_store.Apply(extra_on).ok(), "extra HD apply failed");
+      const auto extra_plan = extra_store.BuildLaunchPlan();
+      std::map<std::string, std::string> extra_map;
+      for (const auto& item : extra_plan.cvars) extra_map[item.name] = item.value;
+      Check(extra_map.at("native_metal.texture_pack_dir") == base_dir.string(), "base HD dir mismatch");
+      Check(extra_map.at("native_metal.texture_extra_pack_dir") == extra_dir.string(), "separated extra HD dir mismatch");
+      if (saved_home) setenv("HOME", saved_home->c_str(), 1); else unsetenv("HOME");
+    }
     auto automatic = baseline; automatic.render_resolution = RenderResolution::Automatic;
     Store automatic_store(temp.path / "automatic.toml", baseline);
     Check(automatic_store.Apply(automatic).ok() && automatic_store.Save().ok(), "automatic scale was not supported");

@@ -18,7 +18,7 @@
 
 namespace cosmic::settings {
 namespace {
-constexpr std::array<Definition, 22> kDefinitions{{
+constexpr std::array<Definition, 23> kDefinitions{{
     {Field::RenderResolution, "render_resolution", "Internal resolution", ApplyPolicy::RestartGame},
     {Field::OutputSize, "output_size", "Output size", ApplyPolicy::RestartGame},
     {Field::Fullscreen, "fullscreen", "Fullscreen", ApplyPolicy::RestartGame},
@@ -39,6 +39,7 @@ constexpr std::array<Definition, 22> kDefinitions{{
     {Field::MetalStandalone, "metal_standalone", "Direct Metal (No Xenos)", ApplyPolicy::RestartApplication},
     {Field::AudioMute, "audio_mute", "Mute audio", ApplyPolicy::RestartGame},
     {Field::HdTextures, "hd_textures", "HD Texture Pack", ApplyPolicy::RestartGame},
+    {Field::HdExtraTextures, "hd_extra_textures", "Extra HD Textures", ApplyPolicy::RestartGame},
     {Field::HdTextureDump, "hd_texture_dump", "Dump new textures", ApplyPolicy::RestartGame},
     {Field::HdTexturePackDir, "hd_texture_pack_dir", "HD Texture Pack folder", ApplyPolicy::RestartGame},
 }};
@@ -65,6 +66,7 @@ bool Equal(Field field, const Values& a, const Values& b) {
     case Field::MetalStandalone: return a.metal_standalone == b.metal_standalone;
     case Field::AudioMute: return a.audio_mute == b.audio_mute;
     case Field::HdTextures: return a.hd_textures == b.hd_textures;
+    case Field::HdExtraTextures: return a.hd_extra_textures == b.hd_extra_textures;
     case Field::HdTextureDump: return a.hd_texture_dump == b.hd_texture_dump;
     case Field::HdTexturePackDir: return a.hd_texture_pack_dir == b.hd_texture_pack_dir;
   }
@@ -197,6 +199,7 @@ std::string Serialize(const Values& v) {
                    {"metal_standalone", v.metal_standalone},
                    {"audio_mute", v.audio_mute},
                    {"hd_textures", v.hd_textures},
+                   {"hd_extra_textures", v.hd_extra_textures},
                    {"hd_texture_dump", v.hd_texture_dump},
                    {"hd_texture_pack_dir", v.hd_texture_pack_dir}};
   toml::table root{{"schema_version", 1}, {"video", std::move(video)},
@@ -289,6 +292,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   get(video, "metal_standalone", candidate.metal_standalone, Field::MetalStandalone);
   get(video, "audio_mute", candidate.audio_mute, Field::AudioMute);
   get(video, "hd_textures", candidate.hd_textures, Field::HdTextures);
+  get(video, "hd_extra_textures", candidate.hd_extra_textures, Field::HdExtraTextures);
   get(video, "hd_texture_dump", candidate.hd_texture_dump, Field::HdTextureDump);
   get(video, "hd_texture_pack_dir", candidate.hd_texture_pack_dir, Field::HdTexturePackDir);
   std::string path = candidate.game_data_root.string();
@@ -303,7 +307,7 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   const std::vector<std::string_view> video_keys{"render_resolution", "output_width", "output_height",
       "fullscreen", "antialiasing", "frame_rate_mode", "vsync", "metal_hud", "graphics_backend",
       "metal_msaa", "metal_shadow_scale", "metal_anisotropy", "metal_cas_sharpness",
-      "metal_fxaa", "metal_fx", "metal_fx_temporal", "metal_half_res_lights", "metal_standalone", "audio_mute", "hd_textures", "hd_texture_dump", "hd_texture_pack_dir"};
+      "metal_fxaa", "metal_fx", "metal_fx_temporal", "metal_half_res_lights", "metal_standalone", "audio_mute", "hd_textures", "hd_extra_textures", "hd_texture_dump", "hd_texture_pack_dir"};
   if (video) for (const auto& [key, value] : *video)
     if (std::find(video_keys.begin(), video_keys.end(), key.str()) == video_keys.end())
       result.warnings.push_back("Ignoring unknown video key: " + std::string(key.str()));
@@ -314,12 +318,18 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
 }
 }  // namespace
 
-const std::array<Definition, 22>& Definitions() { return kDefinitions; }
+const std::array<Definition, 23>& Definitions() { return kDefinitions; }
 
 std::filesystem::path DefaultHdTexturePackDir() {
   const char* home = std::getenv("HOME");
   if (!home || !*home) return {};
   return std::filesystem::path(home) / "Library/Application Support/cosmicR/textures";
+}
+
+std::filesystem::path DefaultHdExtraTexturePackDir() {
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  return std::filesystem::path(home) / "Library/Application Support/cosmicR/textures-extra";
 }
 
 std::filesystem::path DefaultHdTextureDumpDir() {
@@ -481,8 +491,19 @@ LaunchPlan Store::BuildLaunchPlan() const {
       } else {
         add(Field::HdTextures, "native_metal.texture_pack_dir", "");
       }
+      if (v.hd_extra_textures) {
+        const auto extra_dir = DefaultHdExtraTexturePackDir();
+        if (!extra_dir.empty() && std::filesystem::exists(extra_dir, ec)) {
+          add(Field::HdExtraTextures, "native_metal.texture_extra_pack_dir", extra_dir.string());
+        } else {
+          add(Field::HdExtraTextures, "native_metal.texture_extra_pack_dir", "");
+        }
+      } else {
+        add(Field::HdExtraTextures, "native_metal.texture_extra_pack_dir", "");
+      }
     } else {
       add(Field::HdTextures, "native_metal.texture_pack_dir", "");
+      add(Field::HdExtraTextures, "native_metal.texture_extra_pack_dir", "");
     }
     if (v.hd_texture_dump) {
       const auto dump_dir = DefaultHdTextureDumpDir();

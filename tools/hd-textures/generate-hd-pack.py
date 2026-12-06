@@ -100,11 +100,20 @@ def build_dx10_bc7_header(width: int, height: int, mip_count: int, srgb: bool = 
     return out
 
 
+def _resize_pil_premultiplied(rgba: "Image.Image", width: int, height: int) -> "Image.Image":
+    """Resize RGBA PIL image using premultiplied-alpha Lanczos when alpha is non-opaque."""
+    if rgba.mode != "RGBA":
+        rgba = rgba.convert("RGBA")
+    if rgba.getextrema()[3][0] < 255:
+        return rgba.convert("RGBa").resize((width, height), Image.Resampling.LANCZOS).convert("RGBA")
+    return rgba.resize((width, height), Image.Resampling.LANCZOS)
+
+
 def resize_png(src: Path, dst: Path, width: int, height: int) -> None:
     """Resize PNG to (width, height) using PIL if available, else macOS sips."""
     if HAS_PIL:
         with Image.open(src) as im:
-            im.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS).save(
+            _resize_pil_premultiplied(im.convert("RGBA"), width, height).save(
                 dst, format="PNG", compress_level=1
             )
         return
@@ -153,11 +162,16 @@ def pack_mipmapped_bc7_from_png(
     if HAS_PIL:
         with Image.open(base_png) as im:
             rgba = im.convert("RGBA")
+            has_alpha = rgba.getextrema()[3][0] < 255
+            premult = rgba.convert("RGBa") if has_alpha else rgba
             for level in range(1, mip_count):
                 lw = max(1, w >> level)
                 lh = max(1, h >> level)
                 mp = tmp_dir / f"mip_{level}.png"
-                rgba.resize((lw, lh), Image.Resampling.LANCZOS).save(mp, format="PNG", compress_level=1)
+                down = premult.resize((lw, lh), Image.Resampling.LANCZOS)
+                if has_alpha:
+                    down = down.convert("RGBA")
+                down.save(mp, format="PNG", compress_level=1)
                 mip_specs.append((level, mp, lw, lh))
     else:
         for level in range(1, mip_count):
@@ -269,6 +283,8 @@ def main() -> int:
     parser.add_argument("--srgb", action="store_true", help="Tag DDS as DXGI_FORMAT_BC7_UNORM_SRGB")
     parser.add_argument("--workers", type=int, default=min(10, os.cpu_count() or 8), help="Parallel CPU threads for mipmap/BC7 packing")
     parser.add_argument("--batch-size", type=int, default=32, help="Textures per realesrgan-ncnn-vulkan GPU batch (default: 32)")
+    parser.add_argument("--existing-pack-dir", type=Path, action="append", default=[], help="Skip hashes already packed in these directories (repeatable)")
+    parser.add_argument("--min-dim", type=int, default=8, help="Minimum extracted texture dimension (default: 8)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing .dds files")
     args = parser.parse_args()
 
@@ -280,16 +296,21 @@ def main() -> int:
         extractor = find_tool(script_dir, "extract_game_textures")
         if extractor:
             emit_progress(0, 0, "Extracting all textures from game archives...")
+            ext_cmd = [
+                str(extractor),
+                "--game-root",
+                str(args.game_root),
+                "--output",
+                str(args.input),
+                "--pack-dir",
+                str(args.output),
+                "--min-dim",
+                str(args.min_dim),
+            ]
+            for existing_dir in args.existing_pack_dir:
+                ext_cmd.extend(["--pack-dir", str(existing_dir)])
             ext_proc = subprocess.Popen(
-                [
-                    str(extractor),
-                    "--game-root",
-                    str(args.game_root),
-                    "--output",
-                    str(args.input),
-                    "--pack-dir",
-                    str(args.output),
-                ],
+                ext_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -320,8 +341,16 @@ def main() -> int:
         return 1
 
     args.output.mkdir(parents=True, exist_ok=True)
+    existing_stems: set[str] = set()
+    for extra_dir in args.existing_pack_dir:
+        if extra_dir.is_dir():
+            existing_stems.update(p.stem for p in extra_dir.glob("*.dds"))
     all_pngs = sorted(args.input.glob("*.png"))
-    todo = [p for p in all_pngs if args.force or not (args.output / f"{p.stem}.dds").is_file()]
+    todo = [
+        p
+        for p in all_pngs
+        if (args.force or (not (args.output / f"{p.stem}.dds").is_file() and p.stem not in existing_stems))
+    ]
     total = len(todo)
     if total == 0:
         emit_progress(0, 0, "All dumped textures are already upscaled.")
