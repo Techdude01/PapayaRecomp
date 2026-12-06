@@ -24,6 +24,16 @@
 #error "native_metal_backend.mm requires target-local ARC"
 #endif
 
+@interface CosmicMetalChildView : NSView
+@end
+
+@implementation CosmicMetalChildView
+- (NSView*)hitTest:(NSPoint)point {
+  (void)point;
+  return nil;
+}
+@end
+
 namespace cosmic::metal {
 namespace {
 
@@ -173,10 +183,10 @@ struct Backend::Impl {
   std::array<id<MTLTexture>, kSlotCount> present_sources{};
   std::array<id<MTLBuffer>, kSlotCount> present_raw{};
   std::array<id<MTLBuffer>, kSlotCount> readbacks{};
-  std::array<uint32_t,256> last_gamma{};
-  id<MTLTexture> gamma_tex = nil;
-  bool gamma_valid = false;
-  bool gamma_identity = false;
+  std::array<std::array<uint32_t, 256>, kSlotCount> slot_last_gamma{};
+  std::array<id<MTLTexture>, kSlotCount> gamma_textures{};
+  std::array<bool, kSlotCount> slot_gamma_valid{};
+  std::array<bool, kSlotCount> slot_gamma_identity{};
   id<MTLFXSpatialScaler> metalfx_scaler = nil;
   id<MTLTexture> metalfx_output = nil;
   uint32_t metalfx_in_w = 0, metalfx_in_h = 0;
@@ -356,7 +366,7 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
       error = "Native Metal could not allocate a command queue";
       return false;
     }
-    NSView* child = [[NSView alloc] initWithFrame:parent.bounds];
+    NSView* child = [[CosmicMetalChildView alloc] initWithFrame:parent.bounds];
     CAMetalLayer* layer = [CAMetalLayer layer];
     if (!child || !layer) {
       error = "Native Metal could not allocate its child NSView/CAMetalLayer";
@@ -1015,7 +1025,7 @@ kernel void build_temporal_inputs_ms(
     [enc setRenderPipelineState:s_quad_pso];
     [enc setViewport:{vp[0], vp[1], vp[2], vp[3], 0.0, 1.0}];
     [enc setFragmentTexture:sample_tex atIndex:0];
-    if (!impl_->gamma_valid || impl_->last_gamma != gamma || !impl_->gamma_tex) {
+    if (!impl_->slot_gamma_valid[index] || impl_->slot_last_gamma[index] != gamma || !impl_->gamma_textures[index]) {
       std::array<uint8_t, 256 * 4> lut_bytes{};
       bool is_identity = true;
       for (unsigned v = 0; v < 256; ++v) {
@@ -1027,26 +1037,26 @@ kernel void build_temporal_inputs_ms(
         }
         lut_bytes[v * 4 + 3] = 255;
       }
-      if (!impl_->gamma_tex) {
+      if (!impl_->gamma_textures[index]) {
         auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                      width:256 height:1 mipmapped:NO];
         td.storageMode = MTLStorageModeShared;
         td.usage = MTLTextureUsageShaderRead;
-        impl_->gamma_tex = [impl_->device newTextureWithDescriptor:td];
-        if (!impl_->gamma_tex) {
+        impl_->gamma_textures[index] = [impl_->device newTextureWithDescriptor:td];
+        if (!impl_->gamma_textures[index]) {
           error = "Native Metal gamma LUT texture allocation failed";
           return SubmitResult::error;
         }
       }
-      [impl_->gamma_tex replaceRegion:MTLRegionMake2D(0, 0, 256, 1)
-                           mipmapLevel:0
-                             withBytes:lut_bytes.data()
-                           bytesPerRow:256 * 4];
-      impl_->last_gamma = gamma;
-      impl_->gamma_identity = is_identity;
-      impl_->gamma_valid = true;
+      [impl_->gamma_textures[index] replaceRegion:MTLRegionMake2D(0, 0, 256, 1)
+                                       mipmapLevel:0
+                                         withBytes:lut_bytes.data()
+                                       bytesPerRow:256 * 4];
+      impl_->slot_last_gamma[index] = gamma;
+      impl_->slot_gamma_identity[index] = is_identity;
+      impl_->slot_gamma_valid[index] = true;
     }
-    [enc setFragmentTexture:impl_->gamma_tex atIndex:1];
+    [enc setFragmentTexture:impl_->gamma_textures[index] atIndex:1];
     struct PresentParams {
       uint32_t swizzle;
       uint32_t gamma_identity;
@@ -1064,7 +1074,7 @@ kernel void build_temporal_inputs_ms(
         (!nearest_present && (capture.empty() || expected_bgra.empty()) && GetNativeMetalSettings().fxaa.Get())
             ? 1u
             : 0u;
-    PresentParams present_params{swizzle, impl_->gamma_identity ? 1u : 0u, cas_sharpness,
+    PresentParams present_params{swizzle, impl_->slot_gamma_identity[index] ? 1u : 0u, cas_sharpness,
                                fxaa_enabled, nearest_present ? 1u : 0u};
     const char* upscaler_kind = used_temporal_fx ? "metalfx_temporal"
                                                  : (sample_tex == impl_->metalfx_output ? "metalfx_spatial" : "none");
@@ -1526,9 +1536,9 @@ bool Backend::Shutdown(std::string& error) {
     [impl_->child removeFromSuperview];
     impl_->child.layer = nil;
     impl_->layer.device = nil;
-    impl_->gamma_tex = nil;
-    impl_->gamma_valid = false;
-    impl_->gamma_identity = false;
+    impl_->gamma_textures.fill(nil);
+    impl_->slot_gamma_valid.fill(false);
+    impl_->slot_gamma_identity.fill(false);
     impl_->metalfx_scaler = nil;
     impl_->metalfx_output = nil;
     impl_->metalfx_in_w = impl_->metalfx_in_h = 0;

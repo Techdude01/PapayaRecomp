@@ -21,6 +21,7 @@
 #include <rex/xenos/state.h>
 #include "gpu/xenos/draw_state.h"
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <fstream>
 #include <map>
 #include <unordered_set>
@@ -155,6 +156,89 @@ struct GuestExecutor::Impl {
   id<MTLRenderPipelineState> half_res_depth_copy_pso = nil;
   id<MTLDepthStencilState> half_res_depth_copy_dss = nil;
   id<MTLTexture> half_res_light_source_color = nil;
+  id<MTLTexture> light_scene_depth = nil;
+  id<MTLRenderPipelineState> light_upsample_pso = nil;
+  MTLPixelFormat light_upsample_format = MTLPixelFormatInvalid;
+  struct LightAudit {
+    unsigned draws = 0, stencil_tests = 0, depth_writes = 0, groups = 0;
+    unsigned interrupted = 0, resolves = 0, reconstructed = 0;
+  } light_audit;
+
+  bool UpsampleLighting(id<MTLTexture> destination, std::string& error) {
+    if (!light_upsample_pso || light_upsample_format != destination.pixelFormat) {
+      static const char* shader = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 light_vertex(uint id [[vertex_id]]) {
+  return float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0, 1);
+}
+fragment half4 light_fragment(float4 position [[position]],
+                              texture2d<half, access::read> light [[texture(0)]],
+                              depth2d<float, access::read> coarse [[texture(1)]],
+                              depth2d<float, access::read> scene [[texture(2)]]) {
+  int2 size(light.get_width(), light.get_height());
+  int2 sp = int2(position.xy);
+  int2 smax = int2(scene.get_width() - 1, scene.get_height() - 1);
+  float z = scene.read(uint2(sp));
+  float zL = scene.read(uint2(clamp(sp + int2(-1, 0), int2(0), smax)));
+  float zR = scene.read(uint2(clamp(sp + int2( 1, 0), int2(0), smax)));
+  float zU = scene.read(uint2(clamp(sp + int2( 0,-1), int2(0), smax)));
+  float zD = scene.read(uint2(clamp(sp + int2( 0, 1), int2(0), smax)));
+  float slope = min(abs(z - zL), abs(z - zR)) + min(abs(z - zU), abs(z - zD));
+  float sigma = max(slope * 3.5, 1.5e-4);
+  float inv_sigma = 1.0 / sigma;
+  float2 p = position.xy * float2(size) / float2(scene.get_width(), scene.get_height()) - 0.5;
+  int2 origin = int2(floor(p));
+  float2 f = fract(p);
+  float delta[4];
+  uint2 xy[4];
+  uint best_i = 0;
+  for (uint i = 0; i < 4; ++i) {
+    xy[i] = uint2(clamp(origin + int2(i & 1, i >> 1), int2(0), size - 1));
+    delta[i] = abs(coarse.read(xy[i]) - z);
+    if (delta[i] < delta[best_i]) best_i = i;
+  }
+  float4 color = 0;
+  float sum = 0;
+  for (uint i = 0; i < 4; ++i) {
+    float spatial = ((i & 1) ? f.x : 1.0 - f.x) * ((i & 2) ? f.y : 1.0 - f.y);
+    float r = delta[i] * inv_sigma;
+    float r2 = r * r;
+    float similarity = 1.0 / (1.0 + r2 * r2);
+    float weight = spatial * similarity;
+    color += weight * float4(light.read(xy[i]));
+    sum += weight;
+  }
+  return (sum > 1e-5) ? half4(color / sum) : light.read(xy[best_i]);
+}
+)metal";
+      NSError* ns_error = nil;
+      auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
+                                     options:nil error:&ns_error];
+      if (!lib) { error = ns_error.localizedDescription.UTF8String; return false; }
+      auto desc = [MTLRenderPipelineDescriptor new];
+      desc.vertexFunction = [lib newFunctionWithName:@"light_vertex"];
+      desc.fragmentFunction = [lib newFunctionWithName:@"light_fragment"];
+      desc.colorAttachments[0].pixelFormat = destination.pixelFormat;
+      light_upsample_pso = [device newRenderPipelineStateWithDescriptor:desc error:&ns_error];
+      if (!light_upsample_pso) { error = ns_error.localizedDescription.UTF8String; return false; }
+      light_upsample_format = destination.pixelFormat;
+    }
+    auto cmd = BatchCommand(queue);  // End the light pass and store its depth for sampling.
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = destination;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) { error = "depth-aware light encoder unavailable"; return false; }
+    [enc setRenderPipelineState:light_upsample_pso];
+    [enc setFragmentTexture:half_res_light_color atIndex:0];
+    [enc setFragmentTexture:half_res_light_depth atIndex:1];
+    [enc setFragmentTexture:light_scene_depth atIndex:2];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return FinishBatchCommand(cmd, error, true);
+  }
   bool PrepareHalfResLightPass(id<MTLTexture> src_color, id<MTLTexture> src_depth,
                                uint32_t guest_w, uint32_t guest_h, std::string& error) {
     if (!half_res_light_color || half_res_light_color.width != guest_w || half_res_light_color.height != guest_h) {
@@ -237,6 +321,7 @@ struct GuestExecutor::Impl {
       if (!FillRect((__bridge void*)device, (__bridge void*)queue, (__bridge void*)half_res_light_color,
                     {0, 0, guest_w, guest_h}, clear_rgba, false, 0, false, 0, error)) return false;
     }
+    light_scene_depth = src_depth;
     half_res_light_source_color = src_color;
     return true;
   }
@@ -421,6 +506,9 @@ struct GuestExecutor::Impl {
     { std::lock_guard<std::mutex> lock(stats_mutex); live_snapshot=live_stats; }
     timing_buffer+=nlohmann::json({{"metric_schema",3},{"render_scale",render_scale},{"resource_events",resources},
       {"edram_work_schema",2},{"edram_work",edram_deltas},{"edram_work_totals",edram_totals},
+      {"balanced_lights",{{"draws",light_audit.draws},{"stencil_tests",light_audit.stencil_tests},
+        {"depth_writes",light_audit.depth_writes},{"groups",light_audit.groups},{"interrupted",light_audit.interrupted},
+        {"resolves",light_audit.resolves},{"reconstructed",light_audit.reconstructed}}},
       {"depth_producer_traces",depth_traces},{"depth_producer_traces_dropped",frame_timing.depth_producer_traces_dropped},
       {"edram_skipped_unknown_updates",skipped_delta},{"edram_span_words_touched",touched_delta},
       {"edram_skipped_unknown_updates_total",skipped},{"edram_span_words_touched_total",touched},
@@ -524,6 +612,7 @@ struct GuestExecutor::Impl {
     }
     last_timing_serialization_ms = timing::Milliseconds(timing::Clock::now() - ser_start);
     gap_tracker.ResetFrame();
+    light_audit={};
     frame_timing={};frame_start=timing::Clock::now();
   }
   uint64_t sequence = 0;
@@ -547,7 +636,40 @@ struct GuestExecutor::Impl {
   GuestWriter writer;
   DirectWriter direct_writer;
   const uint8_t* guest_memory=nullptr;
-  std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,id<MTLBuffer>> gpu_resolve_offsets;
+  using OffsetKey = std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
+  struct ColorOffsets {
+    std::vector<uint32_t> words;
+    uint32_t maximum = 0;
+    id<MTLBuffer> gpu = nil;
+    uint64_t last_use = 0;
+  };
+  std::map<OffsetKey, ColorOffsets> color_offsets;
+  std::map<OffsetKey, ColorOffsets> unbounded_color_offsets;
+  size_t cached_offset_bytes = 0;
+  uint64_t offset_use = 0;
+
+  ColorOffsets& ResolveOffsetEntry(const OffsetKey& key, size_t words, ColorOffsets& temporary) {
+    if (!GetNativeMetalSettings().memory_optimizations.Get()) return unbounded_color_offsets[key];
+    // Budget both the CPU table and its optional shared Metal buffer.
+    constexpr size_t budget = 32 * 1024 * 1024;
+    const size_t bytes = words * 2 * sizeof(uint32_t);
+    if (bytes > budget) return temporary;
+    auto hit = color_offsets.find(key);
+    if (hit != color_offsets.end()) {
+      hit->second.last_use = ++offset_use;
+      return hit->second;
+    }
+    while (cached_offset_bytes + bytes > budget) {
+      auto oldest = std::min_element(color_offsets.begin(), color_offsets.end(),
+          [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
+      cached_offset_bytes -= oldest->second.words.size() * 2 * sizeof(uint32_t);
+      color_offsets.erase(oldest);
+    }
+    auto& entry = color_offsets[key];
+    entry.last_use = ++offset_use;
+    cached_offset_bytes += bytes;
+    return entry;
+  }
   std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,bool> resolved_write_coverage;
   rex::xenos::RegisterFile registers{};
   std::vector<ResolvedTexture> resolved;
@@ -1000,6 +1122,13 @@ struct GuestExecutor::Impl {
         (ps_hash == 0xcb6752c391db721fULL || ps_hash == 0x3cc2a52f0a5cb063ULL) &&
         s0.width >= 640 && s0.height >= 360 && target.sampleCount == 1;
     if (is_deferred_point_light) {
+      if (timing::active) {
+        const auto control = rg::draw_state::GetNormalizedDepthControl(registers);
+        ++light_audit.draws;
+        light_audit.stencil_tests += bool(control.stencil_enable);
+        light_audit.depth_writes += bool(control.z_write_enable && control.z_enable);
+        light_audit.groups += half_res_light_source_color != target;
+      }
       if (half_res_light_source_color != target) {
         if (!PrepareHalfResLightPass(target, depth_tex, s0.width, s0.height, error)) return false;
       }
@@ -1007,11 +1136,12 @@ struct GuestExecutor::Impl {
       exec_depth = half_res_light_depth;
       exec_scale = 1;
     } else if (half_res_light_source_color != nil) {
+      if (timing::active) ++light_audit.interrupted;
       half_res_light_source_color = nil;
     }
     setup.Stop();
     if(!ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)exec_target,guest_memory,registers,
-        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)exec_depth,probe,exec_scale))return false;
+        c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)exec_depth,probe,exec_scale,is_deferred_point_light))return false;
     timing::Scope attachment_tracking(timing::DrawAttachmentTracking);
     if(probe){
       std::vector<uint32_t> pixels;
@@ -1103,7 +1233,13 @@ struct GuestExecutor::Impl {
     auto source = orig_source;
     const bool from_half_res_light =
         half_res_light_source_color && orig_source == half_res_light_source_color && half_res_light_color;
-    if (from_half_res_light) {
+    const bool reconstruct_lights = from_half_res_light && GetNativeMetalSettings().depth_aware_lights.Get() &&
+        light_scene_depth.sampleCount == 1 && light_scene_depth.width == orig_source.width &&
+        light_scene_depth.height == orig_source.height;
+    if (from_half_res_light && timing::active) ++light_audit.resolves;
+    if (reconstruct_lights) {
+      half_res_light_source_color = nil;
+    } else if (from_half_res_light) {
       source = half_res_light_color;
       color_scale = 1;
       half_res_light_source_color = nil;
@@ -1135,7 +1271,7 @@ struct GuestExecutor::Impl {
     }
     Rect rect{uint32_t(x),uint32_t(y),uint32_t(w),uint32_t(h)};
     if (from_half_res_light && submission.current_depth_target == half_res_light_depth) {
-      submission.EndRender(true, true);
+      submission.EndRender(!reconstruct_lights, true);
     }
     if (depth && fast_path && !retain_all && GetNativeMetalSettings().discard_before_full_clear.Get() &&
         submission.current_depth_target == depth && x == 0 && y == 0 &&
@@ -1147,8 +1283,11 @@ struct GuestExecutor::Impl {
     val_timing.Stop();
 
     timing::Scope offset_timing(timing::ResolveOffsetHandling);
-    static std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>, std::pair<std::vector<uint32_t>, uint32_t>> s_color_offsets;
-    auto& [offsets, max_offset] = s_color_offsets[{uint32_t(dx),uint32_t(dy),pitch,uint32_t(w),uint32_t(h)}];
+    const OffsetKey offset_key{uint32_t(dx), uint32_t(dy), pitch, uint32_t(w), uint32_t(h)};
+    ColorOffsets temporary;
+    auto& entry = ResolveOffsetEntry(offset_key, size_t(w) * h, temporary);
+    auto& offsets = entry.words;
+    auto& max_offset = entry.maximum;
     if (offsets.empty()) {
       offsets.resize(size_t(w)*h);
       uint32_t m = 0;
@@ -1218,11 +1357,10 @@ struct GuestExecutor::Impl {
         target->last_resolve_sequence = sequence;
         target->dirty_by_cpu = false;
       }
-      target->half_res_light = from_half_res_light;
+      target->half_res_light = from_half_res_light && !reconstruct_lights;
       auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
       if(!resolve_guest_buffer){error="GPU resolve guest-memory mapping failed";return false;}
-      auto offset_key=std::make_tuple(uint32_t(dx),uint32_t(dy),pitch,uint32_t(w),uint32_t(h));
-      auto& gpu_offsets=gpu_resolve_offsets[offset_key];
+      auto& gpu_offsets = entry.gpu;
       if(!gpu_offsets)gpu_offsets=[device newBufferWithBytes:offsets.data() length:offsets.size()*4 options:MTLResourceStorageModeShared];
       if(!gpu_offsets){error="GPU resolve offset allocation failed";return false;}
       const bool defer_resolve = defer_color_resolve;
@@ -1239,23 +1377,38 @@ struct GuestExecutor::Impl {
           (GetNativeMetalSettings().defer_tiled_ram_scatter.Get()
                ? !can_defer_scatter
                : (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh));
-      if (can_hw_resolve) {
-        if (!HardwareResolveColorPrivate((__bridge void*)device, (__bridge void*)queue,
-                                         (__bridge void*)source, (__bridge void*)target_tex,
-                                         error, defer_resolve)) return false;
+      Rect host_rect{};
+      color_rs.Rectangle({uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h)}, host_rect);
+      const uint32_t host_dx = color_rs.HostCoord(uint32_t(dx));
+      const uint32_t host_dy = color_rs.HostCoord(uint32_t(dy));
+      const bool can_single_resolve = (source.sampleCount == 1) && (sample <= 0) &&
+          target_tex && (source.pixelFormat == target_tex.pixelFormat) &&
+          (host_rect.x + host_rect.width <= source.width) && (host_rect.y + host_rect.height <= source.height) &&
+          (host_dx + host_rect.width <= target_tex.width) && (host_dy + host_rect.height <= target_tex.height);
+      const bool direct_reconstruct_to_target =
+          reconstruct_lights && can_single_resolve && !swap_rb && !needs_immediate_ram &&
+          ((flags & 0x100) != 0) &&
+          host_rect.x == 0 && host_rect.y == 0 && host_dx == 0 && host_dy == 0 &&
+          host_rect.width == target_tex.width && host_rect.height == target_tex.height;
+      if (direct_reconstruct_to_target) {
+        if (!UpsampleLighting(target_tex, error)) return false;
+        if (timing::active) ++light_audit.reconstructed;
         target->swap_rb = false;
         target->ram_scatter_pending = true;
         target->ram_scatter_bytes = max_offset + 4;
       } else {
-        Rect host_rect{};
-        color_rs.Rectangle({uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h)}, host_rect);
-        const uint32_t host_dx = color_rs.HostCoord(uint32_t(dx));
-        const uint32_t host_dy = color_rs.HostCoord(uint32_t(dy));
-        const bool can_single_resolve = (source.sampleCount == 1) && (sample <= 0) &&
-            target_tex && (source.pixelFormat == target_tex.pixelFormat) &&
-            (host_rect.x + host_rect.width <= source.width) && (host_rect.y + host_rect.height <= source.height) &&
-            (host_dx + host_rect.width <= target_tex.width) && (host_dy + host_rect.height <= target_tex.height);
-        if (can_single_resolve) {
+        if (reconstruct_lights) {
+          if (!UpsampleLighting(orig_source, error)) return false;
+          if (timing::active) ++light_audit.reconstructed;
+        }
+        if (can_hw_resolve) {
+          if (!HardwareResolveColorPrivate((__bridge void*)device, (__bridge void*)queue,
+                                           (__bridge void*)source, (__bridge void*)target_tex,
+                                           error, defer_resolve)) return false;
+          target->swap_rb = false;
+          target->ram_scatter_pending = true;
+          target->ram_scatter_bytes = max_offset + 4;
+        } else if (can_single_resolve) {
           const bool use_swizzle_blit =
               swap_rb && GetNativeMetalSettings().swizzle_rb_resolves.Get() && !needs_immediate_ram;
           if (!swap_rb || use_swizzle_blit) {
@@ -1305,6 +1458,10 @@ struct GuestExecutor::Impl {
       ArmResolvedWriteWatch(*target, max_offset + 4);
     }else{
     encode_timing.Stop();
+    if (reconstruct_lights) {
+      if (!UpsampleLighting(orig_source, error)) return false;
+      if (timing::active) ++light_audit.reconstructed;
+    }
     if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,rect,sample,(c.dest_info>>24)&1,words,error))return false;
     if(!RetainResolved(c,words,dx,dy,w,h,error))return false;
     timing::Scope writeback_timing(timing::ResolveWriteback);

@@ -156,7 +156,7 @@ struct DrawResult {
 bool ExecuteDraw(void* device,void* queue,void* target,const uint8_t* memory,
   const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
   uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,
-  const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,bool verify_pixels=true,void* depth=nullptr,uint32_t diagnostic_mode=0,uint32_t render_scale=1);
+  const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,bool verify_pixels=true,void* depth=nullptr,uint32_t diagnostic_mode=0,uint32_t render_scale=1,bool downsample_gbuffer_linear=false);
 // Observed depth-only EDRAM mode: no PS, depth test off, stencil Always/Replace.
 bool ExecuteStencilDraw(void* device,void* queue,void* depth,const uint8_t* memory,
   const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,

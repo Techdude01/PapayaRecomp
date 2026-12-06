@@ -134,6 +134,8 @@ struct TextureViewSlot {
   id<MTLTexture> view = nil;
 };
 static std::array<TextureViewSlot, 4096> s_texture_views;
+using PlanarTexKey = std::tuple<void*, uint32_t, uint32_t, uint32_t, uint32_t>;
+static std::array<std::map<PlanarTexKey, id<MTLTexture>>, SubmissionBatch::kFrames> s_planar_texture_banks;
 static uint64_t s_texture_access = 0;
 static std::mutex s_tex_cache_mutex;
 
@@ -251,6 +253,30 @@ void UnregisterGuestMemoryRange(uint32_t address, uint32_t size) {
   if (end64 > (512ull << 20)) end64 = (512ull << 20);
   uint32_t end = uint32_t(end64);
 
+  if (GetNativeMetalSettings().memory_optimizations.Get()) {
+    auto& ranges = s_initialized_ranges;
+    auto first = std::lower_bound(ranges.begin(), ranges.end(), address,
+        [](const MemoryRange& r, uint32_t addr) { return r.end <= addr; });
+    if (first != ranges.end() && first->start < end) {
+      if (first->start < address) {
+        const uint32_t old_end = first->end;
+        first->end = address;
+        ++first;
+        if (old_end > end) {
+          ranges.insert(first, {end, old_end});
+          timing::RecordOwnership(ranges.size());
+          return;
+        }
+      }
+      auto last = first;
+      while (last != ranges.end() && last->end <= end) ++last;
+      if (last != ranges.end() && last->start < end) last->start = end;
+      ranges.erase(first, last);
+    }
+    timing::RecordOwnership(ranges.size());
+    return;
+  }
+
   std::vector<MemoryRange> next;
   next.reserve(s_initialized_ranges.size() + 2);
   for (const auto& r : s_initialized_ranges) {
@@ -275,6 +301,11 @@ bool HasGuestMemoryOwnership(uint32_t address, uint32_t size) {
   uint64_t end64 = uint64_t(address) + size;
   if (end64 > (512ull << 20)) return false;
   uint32_t end = uint32_t(end64);
+  if (GetNativeMetalSettings().memory_optimizations.Get()) {
+    auto it = std::upper_bound(s_initialized_ranges.begin(), s_initialized_ranges.end(), address,
+        [](uint32_t addr, const MemoryRange& r) { return addr < r.start; });
+    return it != s_initialized_ranges.begin() && std::prev(it)->end >= end;
+  }
   for (const auto& r : s_initialized_ranges) {
     if (r.start <= address && r.end >= end) return true;
     if (r.start > address) break;
@@ -347,6 +378,7 @@ void ClearTextureCache() {
   std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
   s_tex_cache.clear();
   s_texture_views.fill({});
+  for (auto& bank : s_planar_texture_banks) bank.clear();
   for (auto& w : s_tex_page_bitmap) w.store(0, std::memory_order_relaxed);
 }
 
@@ -1266,7 +1298,8 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
   const uint32_t lw=std::max(w>>level,1u),lh=std::max(h>>level,1u);
   const uint32_t bx=(lw+bw-1)/bw,by=(lh+bh-1)/bh;
   const uint32_t pitch_blocks=L.row_pitch_bytes/kBlock;
-  std::vector<uint8_t> linear(size_t(bx)*by*kBlock);
+  const bool depth_only = (d24s8 || d24fs8) && GetNativeMetalSettings().memory_optimizations.Get();
+  std::vector<uint8_t> linear(depth_only ? 0 : size_t(bx)*by*kBlock);
   std::vector<float> linear_floats((d24s8||d24fs8)?size_t(bx)*by:0);
   uint32_t zero_blocks=0;
   {
@@ -1567,7 +1600,6 @@ struct DrawResourceSlot {
   id<MTLBuffer> root = nil;
   id<MTLBuffer> visibility = nil;
   id<MTLBuffer> dma_indices = nil;
-  std::map<std::tuple<uint32_t, uint32_t, uint32_t>, id<MTLTexture>> planar_textures;
 
   std::vector<__unsafe_unretained id<MTLTexture>> descriptor_views;
   std::vector<std::pair<__unsafe_unretained id<MTLSamplerState>,float>> descriptor_samplers;
@@ -1794,7 +1826,7 @@ id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::
   }
   return buf;
 }
-bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale){
+bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
  if(!RenderScale{render_scale}.Supported()){e="unsupported draw render scale";return false;}
  @autoreleasepool{
   const bool measure_samples=diagnostic_mode!=0,coverage_only=diagnostic_mode==2;
@@ -2055,6 +2087,22 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  }
  if(active_submission && !defer_draw && !active_submission->Flush(e))return false;
  if(active_submission && !active_submission->Prepare(e))return false;
+ const size_t planar_bank = active_submission ? (active_submission->batch_id % SubmissionBatch::kFrames) : 0;
+ static uint64_t s_last_planar_batch_id = UINT64_MAX;
+ static uint32_t s_planar_draw_index = 0;
+ uint32_t planar_draw_idx = 0;
+ if (planar) {
+   if (!defer_draw || !active_submission) {
+     planar_draw_idx = 0;
+   } else {
+     const uint64_t current_batch_id = active_submission->batch_id;
+     if (current_batch_id != s_last_planar_batch_id) {
+       s_last_planar_batch_id = current_batch_id;
+       s_planar_draw_index = 0;
+     }
+     planar_draw_idx = s_planar_draw_index++;
+   }
+ }
  static std::array<std::vector<DrawResourceSlot>,SubmissionBatch::kFrames> s_draw_pools;
  auto& s_draw_pool=s_draw_pools[active_submission?active_submission->batch_id%SubmissionBatch::kFrames:0];
  static uint64_t s_last_batch_id = UINT64_MAX;
@@ -2228,13 +2276,22 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      if(fetch.format!=x::TextureFormat::k_8||fetch.tiled||fetch.endianness!=x::Endian::kNone||fetch.num_format||fetch.exp_adjust||fetch.mip_min_level||fetch.mip_max_level||fetch.mip_address||pitch<w||!addr||uint64_t(addr)+uint64_t(h-1)*pitch+w>(512ull<<20)){
        e="planar texture outside linear unsigned R8 base-level bounds contract";return false;
      }
-     auto pkey=std::make_tuple(fetch_idx,w,h);
-     guest_texture=pool_slot.planar_textures[pkey];
+     const PlanarTexKey pkey{(__bridge void*)d, planar_draw_idx, fetch_idx, w, h};
+     {
+       std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
+       auto it_p = s_planar_texture_banks[planar_bank].find(pkey);
+       if (it_p != s_planar_texture_banks[planar_bank].end()) {
+         guest_texture = it_p->second;
+       }
+     }
      if(!guest_texture){
        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:NO];
        td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
-       guest_texture=[d newTextureWithDescriptor:td];if(!guest_texture){e="R8 plane allocation failed";return false;}
-       pool_slot.planar_textures[pkey]=guest_texture;
+       id<MTLTexture> created=[d newTextureWithDescriptor:td];
+       if(!created){e="R8 plane allocation failed";return false;}
+       std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
+       auto [it_p, inserted] = s_planar_texture_banks[planar_bank].emplace(pkey, created);
+       guest_texture = it_p->second;
      }
      [guest_texture replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:memory+addr bytesPerRow:pitch];
      if(debug_evidence){
@@ -2291,6 +2348,10 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
    if(source&&source->render_scale>1)scaled_texture_mask|=1u<<fetch_idx;
    if (source && source->half_res_light && render_scale > 1 && fetch_idx < 32) {
+     bilinear_upsample_mask |= 1u << fetch_idx;
+   }
+   if (downsample_gbuffer_linear && source && source->render_scale > 1 &&
+       fetch.format == x::TextureFormat::k_8_8_8_8 && fetch_idx < 32) {
      bilinear_upsample_mask |= 1u << fetch_idx;
    }
    uint8_t signs=x::SwizzleSigns(fetch);if(signs!=0){e="texture signs/gamma unsupported";return false;}

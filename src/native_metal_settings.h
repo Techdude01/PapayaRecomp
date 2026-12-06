@@ -28,6 +28,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[App-Override] Directory to dump unique decoded 2D guest textures as <hash16>.png");
   REX_SETTING(bool, half_res_lights, true,
               "[App-Override] Render deferred point-light accumulation pass at native 1x resolution when upscaling");
+  REX_SETTING(bool, depth_aware_lights, true,
+              "[App-Override] Reconstruct Balanced point lighting using full-resolution scene depth");
   REX_SETTING(bool, native_small_targets, false,
               "[App-Override] Keep small offscreen render targets (320x180) at native 1x resolution");
   REX_SETTING(rex::u32, shadow_scale, 0,
@@ -60,6 +62,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
   REX_SETTING(bool, trust_dxt_write_watch, true,
               "[Perf] Trust physical memory write-watch invalidation for DXT textures");
+  REX_SETTING(bool, memory_optimizations, false,
+              "[Perf] Test bounded resolve offset caching, indexed memory ownership, and lean depth uploads");
   REX_SETTING(bool, compact_resolves, true,
               "[Perf] Use compact resolve regions when possible");
   REX_SETTING(bool, discard_before_full_clear, true,
