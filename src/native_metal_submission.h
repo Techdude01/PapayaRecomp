@@ -489,6 +489,7 @@ inline bool FinishBatchCommand(id<MTLCommandBuffer> command,std::string& error,b
   }
   timing::Scope wait(timing::GpuWait);
   if(timing::active)++timing::active->flushes_sync;
+  if(active_submission)active_submission->CommitPrePassUploads(false);
   [command commit];[command waitUntilCompleted];wait.Stop();
   if(command.status!=MTLCommandBufferStatusCompleted){error="Metal command failed";return false;}
   timing::Gpu(command.GPUStartTime,command.GPUEndTime);return true;
