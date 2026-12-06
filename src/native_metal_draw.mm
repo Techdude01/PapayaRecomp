@@ -54,6 +54,75 @@ id<MTLFunction> Function(id<MTLDevice> d,const std::vector<uint8_t>& lib,MTLFunc
  id<MTLFunction> found=nil;for(NSString* name in library.functionNames){auto f=[library newFunctionWithName:name];if(f.functionType==type){if(found){e="ambiguous translated Metal library";return nil;}found=f;}}
  if(!found)e="translated library missing expected stage";return found;
 }
+struct PsoBinaryArchiveCache {
+  std::mutex mutex;
+  id<MTLDevice> device = nil;
+  id<MTLBinaryArchive> archive = nil;
+  std::filesystem::path cache_path;
+  uint32_t pending_adds = 0;
+  uint32_t total_adds = 0;
+  bool atexit_registered = false;
+
+  static PsoBinaryArchiveCache& Instance() {
+    static PsoBinaryArchiveCache instance;
+    return instance;
+  }
+
+  void FlushLocked() {
+    if (!archive || pending_adds == 0 || cache_path.empty()) return;
+    @autoreleasepool {
+      std::error_code ec;
+      std::filesystem::create_directories(cache_path.parent_path(), ec);
+      const auto tmp = cache_path.string() + ".tmp";
+      NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+      NSError* err = nil;
+      if ([archive serializeToURL:tmp_url error:&err]) {
+        std::filesystem::rename(tmp, cache_path, ec);
+        pending_adds = 0;
+      } else {
+        std::filesystem::remove(tmp, ec);
+      }
+    }
+  }
+
+  id<MTLBinaryArchive> EnsureArchive(id<MTLDevice> d) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (archive && device == d) return archive;
+    if (!d) return nil;
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return nil;
+    cache_path = std::filesystem::path(home) / "Library/Caches/Papaya/pso_cache.metallib";
+    auto desc = [MTLBinaryArchiveDescriptor new];
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(cache_path, ec)) {
+      desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:cache_path.c_str()]];
+    }
+    NSError* err = nil;
+    archive = [d newBinaryArchiveWithDescriptor:desc error:&err];
+    if (!archive && desc.url != nil) {
+      desc.url = nil;
+      err = nil;
+      archive = [d newBinaryArchiveWithDescriptor:desc error:&err];
+    }
+    device = d;
+    pending_adds = 0;
+    return archive;
+  }
+
+  void RecordPipeline(id<MTLDevice> d, MTLRenderPipelineDescriptor* pd) {
+    if (!d || !pd) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!archive || device != d) return;
+    NSError* err = nil;
+    if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:&err]) {
+      ++pending_adds;
+      ++total_adds;
+      if (total_adds <= 4 || pending_adds >= 16) {
+        FlushLocked();
+      }
+    }
+  }
+};
 MTLBlendFactor Factor(x::BlendFactor f,bool is_alpha,std::string& e){
  switch(uint32_t(f)){case 0:return MTLBlendFactorZero;case 1:return MTLBlendFactorOne;
  case 4:return is_alpha?MTLBlendFactorSourceAlpha:MTLBlendFactorSourceColor;case 5:return is_alpha?MTLBlendFactorOneMinusSourceAlpha:MTLBlendFactorOneMinusSourceColor;
@@ -3054,9 +3123,13 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
    pd.rasterSampleCount=sample_count;
    pd.alphaToCoverageEnabled=color_control.alpha_to_mask_enable?YES:NO;
+   if (id<MTLBinaryArchive> bin_arch = PsoBinaryArchiveCache::Instance().EnsureArchive(d)) {
+     pd.binaryArchives = @[bin_arch];
+   }
    timing::Scope pipeline_timing(timing::PipelineCreate);
    NSError* n=nil; pipeline=[d newRenderPipelineStateWithDescriptor:pd error:&n]; pipeline_timing.Stop();
    if(!pipeline){e=std::string("Metal pipeline creation error: ")+(n.localizedDescription.UTF8String?:"unknown");return false;}
+   PsoBinaryArchiveCache::Instance().RecordPipeline(d, pd);
    std::lock_guard<std::mutex> lock(s_pso_mutex);
    s_pipeline_cache.emplace(pso_key, pipeline);
    tls_slot = {pso_hash, pso_key, (__bridge void*)pipeline};
@@ -3764,9 +3837,13 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
     auto vf=Function(d,shaders.vertex_metallib,MTLFunctionTypeVertex,e);if(!vf)return false;
     auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=vf;pd.depthAttachmentPixelFormat=target.pixelFormat;pd.stencilAttachmentPixelFormat=target.pixelFormat;
     pd.rasterSampleCount=target.sampleCount;
+    if (id<MTLBinaryArchive> bin_arch = PsoBinaryArchiveCache::Instance().EnsureArchive(d)) {
+      pd.binaryArchives = @[bin_arch];
+    }
     timing::Scope pipeline_timing(timing::PipelineCreate);
     NSError* n=nil; pipeline=[d newRenderPipelineStateWithDescriptor:pd error:&n]; pipeline_timing.Stop();
     if(!pipeline){e="stencil pipeline creation failed: "+std::string(n.localizedDescription.UTF8String?:"unknown");return false;}
+    PsoBinaryArchiveCache::Instance().RecordPipeline(d, pd);
     s_stencil_pipelines[key] = pipeline;
   }
   static constexpr MTLStencilOperation ops[]={MTLStencilOperationKeep,MTLStencilOperationZero,MTLStencilOperationReplace,MTLStencilOperationIncrementClamp,MTLStencilOperationDecrementClamp,MTLStencilOperationInvert,MTLStencilOperationIncrementWrap,MTLStencilOperationDecrementWrap};

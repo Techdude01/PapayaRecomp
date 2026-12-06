@@ -127,6 +127,15 @@ class MetalDeferredClearTracker {
   bool MaterializeTarget(id<MTLTexture> texture, ClearMaterializeReason reason, std::string& error);
 
   bool MaterializeEdramRange(uint32_t base_tile, uint32_t tile_count, ClearMaterializeReason reason, std::string& error);
+
+  bool HasPendingColorClear(id<MTLTexture> texture) const noexcept {
+    if (!enabled_ || !texture) return false;
+    void* ptr = (__bridge void*)texture;
+    for (const auto& entry : entries_) {
+      if (entry.active && entry.texture_ptr == ptr && entry.color_pending) return true;
+    }
+    return false;
+  }
 #endif
 
   bool MaterializeAll(ClearMaterializeReason reason, std::string& error);

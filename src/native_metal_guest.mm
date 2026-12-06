@@ -1116,11 +1116,36 @@ fragment half4 light_fragment(float4 position [[position]],
     id<MTLTexture> exec_depth = depth_tex;
     uint32_t exec_scale = draw_scale;
     const uint64_t ps_hash = c.programs[1]->hash;
-    const bool is_deferred_point_light =
-        fast_path && !retain_all && draw_scale > 1 && depth_tex &&
+    bool is_deferred_point_light = false;
+    if (fast_path && !retain_all && draw_scale > 1 && depth_tex &&
         GetNativeMetalSettings().half_res_lights.Get() &&
-        (ps_hash == 0xcb6752c391db721fULL || ps_hash == 0x3cc2a52f0a5cb063ULL) &&
-        s0.width >= 640 && s0.height >= 360 && target.sampleCount == 1;
+        s0.width >= 640 && s0.height >= 360 && target.sampleCount == 1) {
+      if (ps_hash == 0xcb6752c391db721fULL || ps_hash == 0x3cc2a52f0a5cb063ULL) {
+        is_deferred_point_light = true;
+      } else if (half_res_light_source_color == target ||
+                 deferred_clears.HasPendingColorClear(target)) {
+        // Generic Papaya Engine V8 deferred point-light pass: additive blend,
+        // depth-write off, sampling a resolved D24S8 depth texture into a
+        // freshly cleared single-sample light-accumulation target.
+        const auto dc = rg::draw_state::GetNormalizedDepthControl(registers);
+        const auto bc = registers.Get<xenos::reg::RB_BLENDCONTROL>(0);
+        const bool additive =
+            bc.color_comb_fcn == xenos::BlendOp::kAdd &&
+            bc.color_destblend == xenos::BlendFactor::kOne;
+        if (additive && !dc.z_write_enable) {
+          bool samples_depth = false;
+          for (uint32_t slot = 0; slot < 16 && !samples_depth; ++slot) {
+            const auto fetch = registers.GetTextureFetch(slot);
+            if (fetch.type == xenos::FetchConstantType::kTexture &&
+                (fetch.format == xenos::TextureFormat::k_24_8 ||
+                 fetch.format == xenos::TextureFormat::k_24_8_FLOAT)) {
+              samples_depth = true;
+            }
+          }
+          is_deferred_point_light = samples_depth;
+        }
+      }
+    }
     if (is_deferred_point_light) {
       if (timing::active) {
         const auto control = rg::draw_state::GetNormalizedDepthControl(registers);
