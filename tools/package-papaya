@@ -25,7 +25,7 @@ if [[ ! -f "$RES/PapayaIcon.icns" || ! -f "$RES/PapayaInfo.plist" ]]; then
 fi
 
 rm -rf "$APP"
-mkdir -p "$MACOS" "$RESOURCES" "$MACOS/vulkan/lib" "$MACOS/logs"
+mkdir -p "$MACOS" "$RESOURCES" "$MACOS/logs"
 
 # Main launcher + game executables
 cp "$BUILD/papaya" "$MACOS/papaya"
@@ -36,17 +36,18 @@ if [[ -x "$BUILD/vilgax_attacks" ]]; then
   chmod +x "$MACOS/vilgax_attacks"
 fi
 
-# ReXGlue & Vulkan runtime dylibs
+# Release ReXGlue & SDL3 runtime dylibs (Native Metal only — no debug/stock/Vulkan/MoltenVK bloat)
 for dylib in "$ROOT/external/rexglue-sdk/out/mac-arm64"/lib*.dylib "$BUILD"/lib*.dylib; do
   if [[ -f "$dylib" ]]; then
-    cp "$dylib" "$MACOS/$(basename "$dylib")"
+    name="$(basename "$dylib")"
+    case "$name" in
+      librexruntimed.dylib|librexruntimerd.dylib|librexruntime*.dylib|librexgpu-xenos*.dylib|*.v0.10.0-stock.dylib|libvulkan*.dylib|libMoltenVK*.dylib|libTracyClient*.dylib)
+        continue
+        ;;
+    esac
+    cp -a "$dylib" "$MACOS/$name"
   fi
 done
-if [[ -f "$BUILD/vulkan/lib/libvulkan.1.dylib" ]]; then
-  cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
-  cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
-fi
-cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
 
 # Metal shader converter dylibs
 cache_file="$BUILD/CMakeCache.txt"

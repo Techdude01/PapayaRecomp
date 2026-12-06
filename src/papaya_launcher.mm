@@ -123,21 +123,9 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
         @"--cosmic.launcher=false",
         [NSString stringWithFormat:@"--title.game_root=%s", root.c_str()],
       ]];
-      const auto saved = store->Read().desired;
-      const bool use_metal =
-          (saved.graphics_backend == cosmic::settings::GraphicsBackend::Metal);
       for (const auto& cvar : plan.cvars) {
         if (cvar.name == "title.game_root") continue;
         [args addObject:[NSString stringWithFormat:@"--%s=%s", cvar.name.c_str(), cvar.value.c_str()]];
-      }
-      if (!use_metal) {
-        [args addObjectsFromArray:@[
-          @"--gpu.driver=vulkan",
-          @"--cosmic.backend=vulkan",
-          @"--cosmic.metal_guest=false",
-          @"--nxr.enabled=false",
-          @"--native_metal.standalone=false",
-        ]];
       }
       task.arguments = args;
 

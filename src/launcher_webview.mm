@@ -743,19 +743,12 @@ function render() {
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">HD Texture Pack</div></div>
       <div class="card" style="margin-bottom:0">
-        ${!isMetal ? `
-        <div class="row">
-          <div>
-            <div class="row-title">Native Metal Required</div>
-            <div class="row-sub">Switch Graphics Backend to Metal in Video &amp; Metal to use 4× BC7 HD textures in-game</div>
-          </div>
-        </div>` : ''}
         <div class="row">
           <div>
             <div class="row-title">Enable HD Texture Pack (4× BC7)</div>
             <div class="row-sub">${st.hdInstalledCount} installed${st.hdReadyToUpscaleCount > 0 ? ` · ${st.hdReadyToUpscaleCount} ready to upscale` : ''}</div>
           </div>
-          ${sw('hdTextures', !!st.hdTextures, lk.hdTextures || !isMetal)}
+          ${sw('hdTextures', !!st.hdTextures, lk.hdTextures)}
         </div>
         <div class="row" style="flex-direction:column;align-items:stretch;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
@@ -855,23 +848,17 @@ function render() {
       <div class="pane-header"><div class="pane-title">Graphics &amp; Engine</div></div>
       <div class="card">
         <div class="row">
-          <div><div class="row-title">Graphics Backend</div>${isMetal ? '<div class="row-sub">Direct Native Metal (No Xenos)</div>' : ''}</div>
-          ${seg('backend', st.backend, ['Metal', 'Vulkan'], lk.backend)}
-        </div>
-        <div class="row">
           <div class="row-title">Resolution</div>
-          ${seg('res', st.res, isMetal ? ['720p', '1080p', '1440p', '4K'] : ['720p', '1080p', '1440p', '4K', 'auto'], lk.res)}
+          ${seg('res', st.res, ['720p', '1080p', '1440p', '4K'], lk.res)}
         </div>
-        ${isMetal ? `
         <div class="row">
           <div><div class="row-title">Apple MetalFX</div>${mfxSub ? `<div class="row-sub">${mfxSub}</div>` : ''}</div>
           ${sw('metalfx', mfxActive, lk.metalfx || is720)}
-        </div>` : ''}
+        </div>
         <div class="row">
           <div><div class="row-title">Frame Rate Target</div>${fpsSub ? `<div class="row-sub">${fpsSub}</div>` : ''}</div>
           ${seg('fps', st.fps, fpsOpts, lk.fps, fpsDisabled)}
         </div>
-        ${isMetal ? `
         <div class="row">
           <div><div class="row-title">Anti-Aliasing</div><div class="row-sub">${aaSub}</div></div>
           ${seg('metalAa', activeMetalAa, ['Off', 'FXAA', '2x MSAA', '4x MSAA'], lk.msaa || lk.metalFxaa, aaDisabled)}
@@ -891,11 +878,7 @@ function render() {
         <div class="row">
           <div><div class="row-title">CAS Sharpening</div><div class="row-sub">Contrast Adaptive Sharpening (0% = Off)</div></div>
           <div class="slider-wrap ${lk.casSharpness?'disabled':''}"><input type="range" class="slider" min="0" max="100" step="5" value="${st.casSharpness}" oninput="document.getElementById('casVal').textContent=this.value==0?'Off':this.value+'%'" onchange="setField('casSharpness',Number(this.value))" /><span class="slider-val" id="casVal">${st.casSharpness===0?'Off':st.casSharpness+'%'}</span></div>
-        </div>` : `
-        <div class="row">
-          <div class="row-title">Antialiasing</div>
-          ${seg('aa', st.aa, ['Off', 'FXAA', 'SMAA'], lk.aa)}
-        </div>`}
+        </div>
       </div>
 
       <div class="pane-header"><div class="pane-title">Display &amp; Audio</div></div>
@@ -926,8 +909,8 @@ function render() {
     fm.textContent = st.error;
   } else {
     fm.className = 'footer-meta';
-    const resTag = isMetal && st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
-    fm.innerHTML = `<span>${esc(st.backend)}</span> · ${resTag} · ${esc(st.fps)} Hz · ${isMetal ? esc(st.metalAa || '2x MSAA') : esc(st.aa)} · HUD ${st.hud?'On':'Off'}`;
+    const resTag = st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
+    fm.innerHTML = `<span>Metal</span> · ${resTag} · ${esc(st.fps)} Hz · ${esc(st.metalAa || '2x MSAA')} · HUD ${st.hud?'On':'Off'}`;
   }
   document.getElementById('btnSave').disabled = st.busy || !!st.error || !st.unsaved;
   document.getElementById('btnReset').disabled = st.busy;
