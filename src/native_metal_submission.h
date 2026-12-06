@@ -30,7 +30,41 @@ struct SubmissionBatch {
   }
   id<MTLCommandBuffer> command=nil;
   id<MTLCommandQueue> queue=nil;
+  id<MTLCommandBuffer> upload_command=nil;
+  id<MTLBlitCommandEncoder> upload_blit=nil;
   uint64_t batch_id=1;
+
+  id<MTLBlitCommandEncoder> EnsurePrePassUploadBlit(id<MTLCommandQueue> q) {
+    if (!q) return nil;
+    if (queue && queue != q) return nil;
+    if (!upload_command) {
+      upload_command = [q commandBuffer];
+      if (!upload_command) return nil;
+      if ([upload_command respondsToSelector:@selector(setLabel:)]) {
+        upload_command.label = @"GuestTexture.PrePassUpload";
+      }
+      upload_blit = [upload_command blitCommandEncoder];
+      if (!upload_blit) {
+        upload_command = nil;
+        return nil;
+      }
+      upload_blit.label = @"GuestTexture.UploadPrivate";
+    }
+    return upload_blit;
+  }
+
+  void CommitPrePassUploads(bool wait_for_completion = false) {
+    if (upload_blit) {
+      [upload_blit endEncoding];
+      upload_blit = nil;
+    }
+    if (upload_command) {
+      id<MTLCommandBuffer> uc = upload_command;
+      upload_command = nil;
+      [uc commit];
+      if (wait_for_completion) [uc waitUntilCompleted];
+    }
+  }
   id<MTLRenderCommandEncoder> render_encoder=nil;
   id<MTLComputeCommandEncoder> compute_encoder=nil;
   id<MTLTexture> current_render_target=nil;
@@ -338,6 +372,7 @@ struct SubmissionBatch {
     const uint32_t flushed_seq = retirement_seq ? retirement_seq : pending_max_retirement_seq;
     pending_max_retirement_seq = 0;
     if(!command){
+      CommitPrePassUploads(!async);
       auto pending_list = std::move(pending_completions);
       pending_completions.clear();
       if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
@@ -387,12 +422,14 @@ struct SubmissionBatch {
         }
         dispatch_semaphore_signal(semaphore);
       }];
+      CommitPrePassUploads(false);
       pending[batch_id%kFrames]=submitted;[submitted commit];
       if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
       ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;return true;
     }
     if(timing::active)++timing::active->flushes_sync;
     timing::Scope wait(timing::GpuWait);
+    CommitPrePassUploads(false);
     [submitted commit];
     if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
     [submitted waitUntilCompleted];wait.Stop();

@@ -1006,7 +1006,22 @@ id<MTLTexture> UploadTextureToPrivate(id<MTLDevice> d, id<MTLCommandQueue> uploa
   td.storageMode = MTLStorageModePrivate;
   td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
   id<MTLTexture> private_texture = [d newTextureWithDescriptor:td];
-  auto command = private_texture ? BatchCommand(upload_queue) : nil;
+  if (!private_texture) {
+    e = "private guest texture allocation failed";
+    return nil;
+  }
+  if (active_submission) {
+    id<MTLBlitCommandEncoder> pre_blit = active_submission->EnsurePrePassUploadBlit(upload_queue);
+    if (pre_blit) {
+      [pre_blit copyFromTexture:shared_tex sourceSlice:0 sourceLevel:0
+                      toTexture:private_texture destinationSlice:0 destinationLevel:0
+                     sliceCount:1 levelCount:levels];
+      timing::CountAllocation();
+      if (timing::active) ++timing::active->counters.guest_texture_private_uploads;
+      return private_texture;
+    }
+  }
+  auto command = BatchCommand(upload_queue);
   auto blit = [command blitCommandEncoder];
   if (!blit) {
     e = "private guest texture upload allocation failed";
