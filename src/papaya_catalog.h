@@ -35,6 +35,7 @@ inline constexpr std::array<std::string_view, 10> kVilgaxRequiredDirs = {
     "l_null", "l_terr", "l_titl",
 };
 
+#if defined(PAPAYA_ENABLE_BETA_GAMES) && PAPAYA_ENABLE_BETA_GAMES
 inline constexpr std::array<CatalogEntry, 2> kCatalog = {{
     {
         .id = "cosmic_destruct",
@@ -51,7 +52,7 @@ inline constexpr std::array<CatalogEntry, 2> kCatalog = {{
     {
         .id = "vilgax_attacks",
         .title = "Ben 10: Alien Force",
-        .subtitle = "Vilgax Attacks",
+        .subtitle = "Vilgax Attacks (Beta)",
         .year = 2009,
         .title_id = "445007F1",
         .executable_name = "vilgax_attacks",
@@ -61,6 +62,22 @@ inline constexpr std::array<CatalogEntry, 2> kCatalog = {{
         .accent_hex = "#38bdf8",
     },
 }};
+#else
+inline constexpr std::array<CatalogEntry, 1> kCatalog = {{
+    {
+        .id = "cosmic_destruct",
+        .title = "Ben 10: Ultimate Alien",
+        .subtitle = "Cosmic Destruction",
+        .year = 2010,
+        .title_id = "445007F7",
+        .executable_name = "cosmic_destruct",
+        .default_game_dir = "game",
+        .expected_xex_sha256 = "4e8c3b121081ce26fd3ec61f28e935951a755d7015ae42e23a2c7899b730dd89",
+        .required_dirs = kCosmicRequiredDirs,
+        .accent_hex = "#34d399",
+    },
+}};
+#endif
 
 struct VerifyResult {
   bool ok = false;

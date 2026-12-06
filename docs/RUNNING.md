@@ -1,28 +1,29 @@
-# Running cosmicR
+# Running Papaya
 
-Use **`cosmicR.app`** for normal play, or **`tools/run-game`** from Terminal for replays, benchmarking, and diagnostics.
+Use **`Papaya.app`** for normal play, or **`tools/run-game`** from Terminal for replays, benchmarking, and diagnostics.
 
-## 1. Running the App (`cosmicR.app`)
+## 1. Running the App (`Papaya.app`)
 
 1. **Prepare your game copy** (one-time):
    ```sh
    tools/verify-game "/path/to/your/game"
    ```
-   Copy the verified folder to `~/Library/Application Support/cosmicR/game/` (or keep it anywhere and select it in the launcher). See [GAME-FILES.md](GAME-FILES.md) for the exact folder layout.
+   Keep your extracted game folder anywhere and select it in the launcher. See [GAME-FILES.md](GAME-FILES.md) for the exact folder layout.
 2. **Build & package** (if running from source):
    ```sh
-   cmake --preset mac-arm64-release && cmake --build --preset mac-arm64-release
-   tools/package-app   # outputs out/build/mac-arm64-release/cosmicR.app
+   cmake --preset mac-arm64-release
+   cmake --build out/build/mac-arm64-release --target papaya cosmic_destruct -j8
+   tools/package-papaya   # outputs out/build/mac-arm64-release/Papaya.app (Release: verified titles only)
    ```
-3. **Launch:** Double-click `cosmicR.app` (or run `open out/build/mac-arm64-release/cosmicR.app`).
-   - The pre-launch settings window opens with **Play**, **Video**, and **Game Files** tabs.
-   - Select your game folder if not already detected, choose your resolution/refresh/backend (**Native Metal** recommended on Apple Silicon), and click **Play**.
-   - Settings and Xbox 360 saves are stored under `~/Library/Application Support/cosmicR/`.
+   *(For Dev builds including beta titles such as Vilgax Attacks, see [VILGAX-ATTACKS-BETA.md](VILGAX-ATTACKS-BETA.md).)*
+3. **Launch:** Double-click `Papaya.app` (or run `./tools/run-papaya`).
+   - Select your game folder if not already detected, choose your resolution, frame-rate target, and anti-aliasing in **Video**, and click **Launch Game**.
+   - Launcher profiles are stored under `~/Library/Application Support/Papaya/`; Xbox 360 saves live under `~/.local/share/cosmic_destruct/`.
 
 ### Optional: Metal Performance HUD
 To display Apple's native FPS / GPU frame-time overlay during play:
 ```sh
-MTL_HUD_ENABLED=1 open out/build/mac-arm64-release/cosmicR.app
+MTL_HUD_ENABLED=1 open /Applications/Papaya.app
 ```
 
 ## 2. Running from Terminal

@@ -1379,7 +1379,7 @@ void WebViewWindow::Show() {
     NSWindow* win = [[NSWindow alloc] initWithContentRect:frame styleMask:mask backing:NSBackingStoreBuffered defer:NO];
     win.title = impl_->multi_game
                     ? [NSString stringWithUTF8String:impl_->multi_game->window_title.c_str()]
-                    : @"cosmicR";
+                    : @"Papaya";
     win.titleVisibility = NSWindowTitleHidden;
     win.titlebarAppearsTransparent = YES;
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];

@@ -27,11 +27,11 @@ fi
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES" "$MACOS/logs"
 
-# Main launcher + game executables
+# Main launcher + verified game executable (beta games bundled only when PAPAYA_DEV=1)
 cp "$BUILD/papaya" "$MACOS/papaya"
 cp "$BUILD/cosmic_destruct" "$MACOS/cosmic_destruct"
 chmod +x "$MACOS/papaya" "$MACOS/cosmic_destruct"
-if [[ -x "$BUILD/vilgax_attacks" ]]; then
+if [[ "${PAPAYA_DEV:-0}" == "1" && -x "$BUILD/vilgax_attacks" ]]; then
   cp "$BUILD/vilgax_attacks" "$MACOS/vilgax_attacks"
   chmod +x "$MACOS/vilgax_attacks"
 fi

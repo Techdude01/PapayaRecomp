@@ -23,7 +23,7 @@ const native_x_renderer::Profile* GetCosmicNativeXProfile() {
 constexpr papaya::GameDescriptor kCosmicDestructGame{
     .id = "cosmic_destruct",
     .display_name = "Ben 10: Ultimate Alien — Cosmic Destruction",
-    .window_prefix = "cosmicR",
+    .window_prefix = "Papaya — Cosmic Destruction",
     .save_dir_name = "cosmic_destruct",
     .game_dir_name = "game",
     .supports_launcher = true,

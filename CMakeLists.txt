@@ -384,15 +384,15 @@ if(APPLE)
     target_link_options(ben10_guest_read_test PRIVATE -Wl,-dead_strip)
 endif()
 
-# Optional Papaya multi-game target: Ben 10: Alien Force — Vilgax Attacks.
-# Activates automatically when user-supplied game_vilgax/default.xex is present,
-# reusing the entire Native Metal, settings, save-history, and ReXGlue stack
-# without modifying cosmic_destruct or the cosmicR launcher.
+# Optional dev/beta Papaya targets (disabled in Release builds by default).
+# Pass -DPAPAYA_ENABLE_BETA_GAMES=ON to build and expose beta titles (e.g. Vilgax Attacks).
+option(PAPAYA_ENABLE_BETA_GAMES "Build and expose experimental/beta games in Papaya (dev builds only)" OFF)
 set(PAPAYA_VILGAX_GAME_DIR "${CMAKE_CURRENT_LIST_DIR}/game_vilgax" CACHE PATH
     "Optional folder containing Vilgax Attacks default.xex and asset folders")
-if(EXISTS "${PAPAYA_VILGAX_GAME_DIR}/default.xex" AND
+if(PAPAYA_ENABLE_BETA_GAMES AND
+   EXISTS "${PAPAYA_VILGAX_GAME_DIR}/default.xex" AND
    EXISTS "${CMAKE_CURRENT_LIST_DIR}/codegen/vilgax_attacks_manifest.toml")
-    message(STATUS "Papaya: enabling optional target vilgax_attacks (${PAPAYA_VILGAX_GAME_DIR})")
+    message(STATUS "Papaya (dev): enabling beta target vilgax_attacks (${PAPAYA_VILGAX_GAME_DIR})")
     unset(REXGLUE_ENTRYPOINT_GENERATED_SOURCES)
     unset(REXGLUE_ENTRYPOINT_PREFIX)
     unset(REXGLUE_ENTRYPOINT_INCLUDE_DIR)
@@ -428,12 +428,15 @@ if(EXISTS "${PAPAYA_VILGAX_GAME_DIR}/default.xex" AND
         "${REXSDK_DIR}/thirdparty/imgui"
         "${REXSDK_DIR}/thirdparty/imgui/backends")
 else()
-    message(STATUS "Papaya: vilgax_attacks target skipped (place extracted files in ${PAPAYA_VILGAX_GAME_DIR}/default.xex to enable)")
+    message(STATUS "Papaya: vilgax_attacks target disabled (release build; pass -DPAPAYA_ENABLE_BETA_GAMES=ON with ${PAPAYA_VILGAX_GAME_DIR}/default.xex to enable)")
 endif()
 
 if(APPLE)
     add_executable(papaya src/papaya_launcher.mm)
     target_compile_options(papaya PRIVATE -fobjc-arc)
+    if(PAPAYA_ENABLE_BETA_GAMES)
+        target_compile_definitions(papaya PRIVATE PAPAYA_ENABLE_BETA_GAMES=1)
+    endif()
     target_include_directories(papaya PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}/src"
         "${REXSDK_DIR}/thirdparty/inja/third_party/include")

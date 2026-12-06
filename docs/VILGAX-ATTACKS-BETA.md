@@ -1,6 +1,6 @@
 # Ben 10: Alien Force — Vilgax Attacks (Beta)
 
-> **Status: Experimental / Beta** — *Cosmic Destruction* (`cosmicR`) remains the primary, default supported title in this repository. *Vilgax Attacks* support and the **Papaya** multi-game launcher are playable in beta while a full playthrough and bug verification pass are in progress. Once verified end-to-end, Papaya will become the default multi-game app.
+> **Status: Dev / Beta Only** — Standard **Release** builds (`PAPAYA_ENABLE_BETA_GAMES=OFF`) of `Papaya.app` only expose verified titles (*Cosmic Destruction*). *Vilgax Attacks* is available in **Dev builds** while a full playthrough and bug verification pass are in progress. Once verified end-to-end, it will be promoted to Release builds.
 
 *Ben 10: Alien Force — Vilgax Attacks* (Xbox 360, Title ID `445007F1`) shares the Papaya Studio Engine V8 lineage with *Cosmic Destruction*, allowing it to reuse cosmicR's ReXGlue `v0.11.0` + Native Metal renderer stack through a thin per-game target (`vilgax_attacks`).
 
@@ -22,14 +22,16 @@ You must supply your own extracted Xbox 360 copy of *Ben 10: Alien Force — Vil
 
 1. Extract your Xbox 360 copy into `game_vilgax/` (gitignored) so `game_vilgax/default.xex` sits at the top level alongside the asset folders.
    - Tested `default.xex` SHA-256: `8c86dbc955bbc735152f791c53ccf385cca0cf83c1c938d3f3b76dce3098da06`
-2. Configure and build (CMake automatically detects `game_vilgax/default.xex` and enables `vilgax_attacks`):
+2. Reconfigure with beta games enabled and build:
    ```bash
+   cmake -B out/build/mac-arm64-release -DPAPAYA_ENABLE_BETA_GAMES=ON
    cmake --build out/build/mac-arm64-release --target cosmic_destruct vilgax_attacks papaya -j8
    ```
-3. Package and launch the beta multi-game bundle:
+3. Package and launch the **Dev** multi-game bundle:
    ```bash
-   ./tools/package-papaya
+   PAPAYA_DEV=1 ./tools/package-papaya
    ./tools/run-papaya
    ```
+   *(To return to a clean Release build exposing verified titles only, reconfigure with `-DPAPAYA_ENABLE_BETA_GAMES=OFF` and run `./tools/package-papaya` without `PAPAYA_DEV=1`.)*
 
 For shared architecture and multi-game design details, see [docs/PAPAYA-MULTI-GAME.md](PAPAYA-MULTI-GAME.md).
