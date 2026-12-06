@@ -52,6 +52,10 @@ flowchart LR
 
 [Architecture and renderer backends](docs/ARCHITECTURE.md)
 
+## Experimental / Beta: *Vilgax Attacks* & Papaya Launcher
+
+Early beta support for *Ben 10: Alien Force — Vilgax Attacks* (Xbox 360) and an optional **Papaya** multi-game launcher is also being developed on the same Native Metal stack. *Cosmic Destruction* (`cosmicR`) remains the primary default target while *Vilgax Attacks* undergoes full playthrough testing. See [Vilgax Attacks beta progress & opt-in guide](docs/VILGAX-ATTACKS-BETA.md).
+
 ## Reporting a bug
 
 Verify your copy in **Game Files** first. Include your Mac model, macOS version, cosmicR revision, renderer and video settings, and the level or menu where the problem occurs. A screenshot and the run log help with rendering issues. [Debugging guide](docs/DEBUGGING.md)

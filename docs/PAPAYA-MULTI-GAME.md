@@ -24,15 +24,11 @@ Instead, Papaya shares **one** runtime/renderer/tooling core across **one execut
 - Parameterize `CosmicDestructApp` and `ResolveGameDataRoot` by game descriptor without changing `cosmic_destruct` behavior or touching `cosmic_launcher`.
 - Add optional `vilgax_attacks` CMake target (`codegen/vilgax_attacks_manifest.toml`, `src/vilgax_main.cpp`, gitignored `/game_vilgax/`).
 
-### Phase 2 — *Vilgax Attacks* bring-up (Once ISO is extracted)
-1. Extract the Xbox 360 ISO into `game_vilgax/` so `game_vilgax/default.xex` sits at the top level alongside the asset folders (e.g. `extract-xiso -d game_vilgax <vilgax.iso>`).
-2. Reconfigure CMake (`vilgax_attacks` activates automatically) and run `vilgax_attacks_codegen` to generate `generated/vilgax_attacks/`.
-3. Build `vilgax_attacks` and launch directly with standalone Native Metal (`--cosmic.backend=metal --cosmic.metal_guest=true --nxr.enabled=true`).
-4. Iterate on any missing jump-table/thunk entry points in `codegen/vilgax_attacks_*.toml` and any render-pass classification differences in `native_metal_classifier.mm`.
-5. Record the verified `default.xex` SHA-1/SHA-256 and required asset folders for game validation.
+### Phase 2 — *Vilgax Attacks* bring-up (Beta — playable, full playthrough in progress)
+- `game_vilgax/default.xex` (`445007F1`, SHA-256 `8c86dbc955bbc735152f791c53ccf385cca0cf83c1c938d3f3b76dce3098da06`) recompiles cleanly via `vilgax_attacks_codegen`.
+- All 27 XDK D3D hooks matched (`src/native_x_renderer_vilgax.{h,cpp}`), overlapped save-read compatibility hook added (`src/vilgax_main.cpp`), native macOS keyboard prompt wired (`src/macos_keyboard_ui.mm`), and Papaya V8 HD texture extraction updated.
+- See [VILGAX-ATTACKS-BETA.md](VILGAX-ATTACKS-BETA.md) for current beta status, known gaps, and opt-in build steps.
 
-### Phase 3 — Papaya multi-game launcher & `Papaya.app`
-Once both games boot and render cleanly:
-- Add a clean game selector to the launcher UI (Cosmic Destruction / Vilgax Attacks) backed by per-game folder verification and per-game settings profiles.
-- Package a single `Papaya.app` bundle containing the launcher host and both game executables (`cosmic_destruct` and `vilgax_attacks`), launching the selected title seamlessly.
-- Keep `cosmicR` save paths (`~/.local/share/cosmic_destruct`) and existing user configs intact.
+### Phase 3 — Papaya multi-game launcher & `Papaya.app` (Beta — opt-in)
+- Unified dark launcher UI with game switcher and per-game profiles (`src/papaya_launcher.mm`, `src/papaya_catalog.h`, `tools/package-papaya`).
+- Keeps `cosmicR` save paths (`~/.local/share/cosmic_destruct`) and existing user configs intact; will remain opt-in beta until full *Vilgax Attacks* playthrough verification is complete.
