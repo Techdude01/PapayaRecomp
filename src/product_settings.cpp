@@ -91,6 +91,7 @@ int Rate(FrameRateMode mode) {
     case FrameRateMode::Fps120: return 120;
     case FrameRateMode::Fps180: return 180;
     case FrameRateMode::Uncapped240: return 240;
+    case FrameRateMode::Uncapped: return 0;
   }
   throw std::invalid_argument("unsupported frame-rate mode");
 }
@@ -273,7 +274,8 @@ Result Parse(const std::string& text, const Values& baseline, Values& output) {
   else if (rate == 120) candidate.frame_rate_mode = FrameRateMode::Fps120;
   else if (rate == 180) candidate.frame_rate_mode = FrameRateMode::Fps180;
   else if (rate == 240) candidate.frame_rate_mode = FrameRateMode::Uncapped240;
-  else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 30, 60, 120, 180 or 240"});
+  else if (rate == 0) candidate.frame_rate_mode = FrameRateMode::Uncapped;
+  else result.errors.push_back({Field::FrameRateMode, "frame_rate_mode must be 0, 30, 60, 120, 180 or 240"});
   get(video, "vsync", candidate.vsync, Field::Vsync);
   get(video, "metal_hud", candidate.metal_hud, Field::MetalHud);
   std::string backend_str = BackendName(candidate.graphics_backend);
@@ -368,7 +370,7 @@ Result Validate(const Values& v) {
     invalid(Field::Antialiasing, "unsupported antialiasing mode");
   if (v.frame_rate_mode != FrameRateMode::Fps30 && v.frame_rate_mode != FrameRateMode::Fps60 &&
       v.frame_rate_mode != FrameRateMode::Fps120 && v.frame_rate_mode != FrameRateMode::Fps180 &&
-      v.frame_rate_mode != FrameRateMode::Uncapped240) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
+      v.frame_rate_mode != FrameRateMode::Uncapped240 && v.frame_rate_mode != FrameRateMode::Uncapped) invalid(Field::FrameRateMode, "unsupported frame-rate mode");
   if (v.graphics_backend != GraphicsBackend::Diligent && v.graphics_backend != GraphicsBackend::Metal)
     invalid(Field::GraphicsBackend, "unsupported graphics backend");
   if (v.metal_msaa != MetalMsaa::Auto && v.metal_msaa != MetalMsaa::Msaa1x &&
@@ -480,9 +482,12 @@ LaunchPlan Store::BuildLaunchPlan() const {
   add(Field::OutputSize, "ui.window_height", std::to_string(v.output_height));
   add(Field::Fullscreen, "ui.fullscreen", v.fullscreen ? "true" : "false");
   add(Field::Antialiasing, "nxr.antialiasing", v.antialiasing == Antialiasing::Smaa ? "smaa" : v.antialiasing == Antialiasing::Fxaa ? "fxaa" : "off");
-  add(Field::FrameRateMode, "ui.video_mode_refresh_rate", std::to_string(Rate(v.frame_rate_mode)));
-  add(Field::Vsync, "nxr.present_mode", v.vsync ? "vsync" : "mailbox");
-  add(Field::Vsync, "gpu.vsync", v.vsync ? "true" : "false");
+  const bool uncapped = (v.frame_rate_mode == FrameRateMode::Uncapped);
+  add(Field::FrameRateMode, "ui.video_mode_refresh_rate",
+      uncapped ? "240" : std::to_string(Rate(v.frame_rate_mode)));
+  const bool effective_vsync = uncapped ? false : v.vsync;
+  add(Field::Vsync, "nxr.present_mode", effective_vsync ? "vsync" : "mailbox");
+  add(Field::Vsync, "gpu.vsync", effective_vsync ? "true" : "false");
   if (v.graphics_backend == GraphicsBackend::Metal) {
     add(Field::GraphicsBackend, "nxr.enabled", "true");
     add(Field::GraphicsBackend, "cosmic.backend", "metal");

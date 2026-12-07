@@ -283,6 +283,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
                 (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_refresh_rate", "60.0");
               } else if (line.find("30") != std::string::npos) {
                 (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_refresh_rate", "30.0");
+              } else if (line.find("= 0") != std::string::npos || line.find("=0") != std::string::npos) {
+                (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_refresh_rate", "240.0");
+                (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.vsync", "false");
               }
             } else if (line.find("graphics_backend") != std::string::npos) {
               if (line.find("diligent") != std::string::npos || line.find("vulkan") != std::string::npos) {

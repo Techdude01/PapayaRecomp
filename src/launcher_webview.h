@@ -15,6 +15,7 @@ struct GameChoice {
   std::string title;
   std::string subtitle;
   std::string title_id;
+  std::string accent_hex = "#34d399";
   bool available = true;
 };
 

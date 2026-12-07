@@ -11,7 +11,7 @@ namespace cosmic::settings {
 
 enum class RenderResolution { Native720, Native1080, Native1440, Native4K, Automatic };
 enum class Antialiasing { Off, Fxaa, Smaa };
-enum class FrameRateMode { Fps30, Fps60, Fps120, Fps180, Uncapped240 };
+enum class FrameRateMode { Fps30, Fps60, Fps120, Fps180, Uncapped240, Uncapped };
 enum class GraphicsBackend { Diligent, Metal };
 enum class MetalMsaa { Auto = 0, Msaa1x = 1, Msaa2x = 2, Msaa4x = 4 };
 enum class MetalShadowScale { Auto = 0, Scale1x = 1, Scale2x = 2, Scale3x = 3 };

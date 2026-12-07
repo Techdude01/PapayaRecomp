@@ -30,8 +30,13 @@ int RateToInt(FrameRateMode m) {
     case FrameRateMode::Fps120: return 120;
     case FrameRateMode::Fps180: return 180;
     case FrameRateMode::Uncapped240: return 240;
+    case FrameRateMode::Uncapped: return 0;
   }
   return 180;
+}
+
+std::string RateToStr(FrameRateMode m) {
+  return m == FrameRateMode::Uncapped ? "Uncapped" : std::to_string(RateToInt(m));
 }
 
 std::string MsaaToStr(MetalMsaa m) {
@@ -127,11 +132,12 @@ std::string BuildStateJson(Model& model, const HdUiState& hd,
   const auto& d = model.Draft();
   const auto pack_dir = EffectiveHdPackDir(d, mg);
   nlohmann::json games_json = nlohmann::json::array();
-  std::string brand_name = "COSMICR";
-  std::string brand_sub = "ULTIMATE ALIEN";
+  std::string brand_name = "PAPAYA";
+  std::string brand_sub;
   std::string title_id = "445007F7";
   std::string selected_game_id;
   std::string selected_game_title;
+  std::string selected_accent = "#34d399";
   if (mg) {
     brand_name = mg->brand_name;
     brand_sub = mg->brand_sub;
@@ -140,12 +146,14 @@ std::string BuildStateJson(Model& model, const HdUiState& hd,
       if (g.id == mg->selected_id) {
         title_id = g.title_id;
         selected_game_title = g.title;
+        if (!g.accent_hex.empty()) selected_accent = g.accent_hex;
       }
       games_json.push_back({
           {"id", g.id},
           {"title", g.title},
           {"subtitle", g.subtitle},
           {"titleId", g.title_id},
+          {"accentHex", g.accent_hex},
           {"available", g.available},
       });
     }
@@ -154,12 +162,13 @@ std::string BuildStateJson(Model& model, const HdUiState& hd,
       {"brandName", brand_name},
       {"brandSub", brand_sub},
       {"titleId", title_id},
+      {"selectedAccent", selected_accent},
       {"games", games_json},
       {"selectedGameId", selected_game_id},
       {"selectedGameTitle", selected_game_title},
-      {"backend", d.graphics_backend == GraphicsBackend::Metal ? "Metal" : "Vulkan"},
+      {"backend", "Metal"},
       {"res", ResolutionToStr(d.render_resolution)},
-      {"fps", std::to_string(RateToInt(d.frame_rate_mode))},
+      {"fps", RateToStr(d.frame_rate_mode)},
       {"msaa", MsaaToStr(d.metal_msaa)},
       {"metalAa", MetalAaToStr(d)},
       {"metalFxaa", d.metal_fxaa},
@@ -546,8 +555,8 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
         </svg>
       </div>
       <div>
-        <div class="brand-name" id="brandName">COSMICR</div>
-        <div class="brand-sub" id="brandSub">ULTIMATE ALIEN</div>
+        <div class="brand-name" id="brandName">PAPAYA</div>
+        <div class="brand-sub" id="brandSub" style="display:none"></div>
       </div>
     </div>
 
@@ -555,7 +564,7 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
 
     <nav class="nav-list">
       <button type="button" class="nav-btn active" id="nav-video" onclick="setTab('video')">
-        <span>Video &amp; Metal</span>
+        <span>Video</span>
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
       </button>
       <button type="button" class="nav-btn" id="nav-controls" onclick="setTab('controls')">
@@ -571,20 +580,15 @@ static NSString* const kLauncherHtml = @R"HTML(<!DOCTYPE html>
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
       </button>
     </nav>
-
-    <div class="status-card" id="statusCard"></div>
   </aside>
 
   <div class="main">
-    <div class="main-topbar" onmousedown="if(event.button===0)send({action:'drag'})">
-      <span class="tb-title" id="tbTitle">COSMICR · NATIVE METAL</span>
-    </div>
+    <div style="height:14px;flex-shrink:0;-webkit-app-region:drag" onmousedown="if(event.button===0)send({action:'drag'})"></div>
     <div class="content" id="content"></div>
     <div class="footer">
       <div class="footer-meta" id="footerMeta"></div>
       <div class="footer-btns">
         <button type="button" class="btn-sec" id="btnReset" onclick="send({action:'reset'})">Reset</button>
-        <button type="button" class="btn-sec" id="btnSave" onclick="send({action:'save'})">Save</button>
         <button type="button" class="btn-play" id="btnPlay" onclick="send({action:'play'})">
           <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1.8v8.4l7.5-4.2z"/></svg>
           <span id="btnPlayLabel">Launch Game</span>
@@ -640,15 +644,30 @@ function sw(field, on, locked) {
 }
 function esc(s) { return String(s||'').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
+function applyAccent(hex) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
+  const r = m ? parseInt(m[1], 16) : 52;
+  const g = m ? parseInt(m[2], 16) : 211;
+  const b = m ? parseInt(m[3], 16) : 153;
+  const root = document.documentElement.style;
+  root.setProperty('--accent', m ? `#${m[1]}${m[2]}${m[3]}` : '#34d399');
+  root.setProperty('--accent-dim', `rgba(${r}, ${g}, ${b}, 0.45)`);
+  root.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, 0.12)`);
+}
+
 function render() {
-  const isMetal = st.backend === 'Metal';
+  const isMetal = true;
   const lk = st.locked || {};
-  const brand = st.brandName || 'COSMICR';
-  const brandSub = st.brandSub || 'ULTIMATE ALIEN';
+  applyAccent(st.selectedAccent || '#34d399');
+  const brand = st.brandName || 'PAPAYA';
   document.getElementById('brandName').textContent = brand;
-  document.getElementById('brandSub').textContent = brandSub;
-  const gameTag = st.selectedGameTitle ? ` · ${st.selectedGameTitle.toUpperCase()}` : '';
-  document.getElementById('tbTitle').textContent = `${brand}${gameTag} · ${isMetal ? 'NATIVE METAL' : 'VULKAN'}`;
+  const brandSubEl = document.getElementById('brandSub');
+  if (st.brandSub) {
+    brandSubEl.textContent = st.brandSub;
+    brandSubEl.style.display = '';
+  } else {
+    brandSubEl.style.display = 'none';
+  }
 
   const gs = document.getElementById('gameSwitcher');
   if (Array.isArray(st.games) && st.games.length > 0) {
@@ -670,26 +689,16 @@ function render() {
     }
     gs.innerHTML = `<div class="game-switcher"><div class="game-switcher-label">Game</div>${st.games.map(g => {
       const act = g.id === st.selectedGameId;
+      const dot = g.accentHex || '#34d399';
       return `<button type="button" class="game-pill ${act?'active':''}" onclick="send({action:'switchGame',id:'${esc(g.id)}'})">
-        <div class="game-pill-title">${esc(g.title)}</div>
-        <div class="game-pill-sub">${esc(g.subtitle)}</div>
+        <div class="game-pill-title" style="display:flex;align-items:center;gap:7px;"><span style="width:7px;height:7px;border-radius:50%;background:${esc(dot)};flex-shrink:0;box-shadow:0 0 6px ${esc(dot)}88"></span><span>${esc(g.title)}</span></div>
       </button>`;
     }).join('')}</div>`;
   } else {
     gs.innerHTML = '';
   }
 
-  const ledClass = st.verified ? 'led-ok' : (st.gameRoot ? 'led-warn' : 'led-err');
   const ledColor = st.verified ? 'var(--accent)' : (st.gameRoot ? 'var(--warn)' : 'var(--err)');
-  const ledTitle = st.busy ? 'Verifying...' : (st.verified ? 'XEX Verified' : (st.gameRoot ? 'Ready to Verify' : 'No Game Folder'));
-  const titleLine = st.verified ? `Title ID: ${esc(st.titleId || '445007F7')}<br/>` : 'Title ID: Unverified<br/>';
-  document.getElementById('statusCard').innerHTML = `
-    <div class="status-head" style="color:${ledColor}"><span class="status-led ${ledClass}"></span><span>${ledTitle}</span></div>
-    <div class="status-meta">
-      ${titleLine}
-      Apple Silicon · ${esc(st.backend)}<br/>
-      ${st.unsaved ? 'Unsaved changes' : 'Preferences synced'}
-    </div>`;
 
   const c = document.getElementById('content');
   const prevScroll = c.scrollTop;
@@ -792,24 +801,24 @@ function render() {
           <div class="path-text">${st.gameRoot ? esc(st.gameRoot) : 'No folder selected'}</div>
         </div>
         <div class="row">
-          <div><div class="row-title">Verification Status</div><div class="row-sub">${esc(st.error || st.message)}</div></div>
-          <span style="display:inline-flex;align-items:center;gap:4px;color:${ledColor};font-size:11px;font-weight:600;letter-spacing:0.04em;">${st.verified ? ICONS.check + ' READY' : (st.gameRoot ? 'PENDING' : 'MISSING')}</span>
+          <div><div class="row-title">Verification Status</div><div class="row-sub">${st.verified ? `Title ID ${esc(st.titleId || '445007F7')} · ` : ''}${esc(st.error || st.message)}</div></div>
+          <span style="display:inline-flex;align-items:center;gap:4px;color:${ledColor};font-size:11px;font-weight:600;letter-spacing:0.04em;">${st.verified ? ICONS.check + ' XEX VERIFIED' : (st.gameRoot ? 'PENDING' : 'MISSING')}</span>
         </div>
       </div>`;
   } else {
-    const is4k = isMetal && st.res === '4K';
-    const is720 = isMetal && st.res === '720p';
-    const mfxActive = isMetal && !is720 && !!st.metalfx;
-    const p1 = isMetal && st.res==='1440p' && !st.metalfx && st.fps==='180' && st.metalAa==='FXAA';
-    const p2 = isMetal && st.res==='1440p' && !!st.metalfx && st.fps==='180';
-    const p3 = isMetal && st.res==='4K' && !!st.metalfx && st.fps==='120';
-    const p4 = isMetal && st.res==='4K' && !st.metalfx && st.fps==='60';
-    const fpsOpts = is4k ? ['30', '60', '120'] : ['30', '60', '120', '180', '240'];
-    const fpsDisabled = (is4k && !mfxActive) ? ['120'] : [];
-    const fpsSub = (is4k && !mfxActive) ? 'Enable MetalFX for 120 Hz' : '';
+    const is4k = st.res === '4K';
+    const is720 = st.res === '720p';
+    const mfxActive = !is720 && !!st.metalfx;
+    const p1 = st.res==='720p' && !st.metalfx && st.fps==='Uncapped';
+    const p2 = st.res==='1080p' && !st.metalfx && st.fps==='180';
+    const p3 = st.res==='1440p' && !st.metalfx && st.fps==='120';
+    const p4 = st.res==='4K' && !st.metalfx && st.fps==='60';
+    const fpsOpts = ['30', '60', '120', '180', '240', 'Uncapped'];
+    const fpsDisabled = [];
+    const fpsSub = st.fps === 'Uncapped' ? 'Disables VSync and frame cap' : '';
     const mfxSub = is720
       ? 'Requires 1080p or higher'
-      : (mfxActive ? (is4k ? '1080p → 4K' : `720p → ${st.res}`) : '');
+      : (mfxActive ? (is4k ? '1080p → 4K' : `720p → ${st.res}`) : 'Spatial upscaling from lower internal resolution');
     const anisoLabel = st.anisotropy === 0 ? 'Off' : `${st.anisotropy}x`;
     const lightMode = st.metalHalfResLights ? 'Balanced' : 'Full';
     const lightSub = st.metalHalfResLights
@@ -827,17 +836,17 @@ function render() {
     c.innerHTML = `
       <div class="pane-header"><div class="pane-title">Performance Presets</div></div>
       <div class="presets">
-        <button type="button" class="preset ${p1?'active':''}" onclick="send({action:'preset',name:'1440p180'})">
-          <div class="preset-name">${ICONS.bolt} 1440p · 180 Hz</div>
-          <div class="preset-desc">Native 2× · FXAA</div>
+        <button type="button" class="preset ${p1?'active':''}" onclick="send({action:'preset',name:'720pUncapped'})">
+          <div class="preset-name">${ICONS.bolt} 720p · Uncapped</div>
+          <div class="preset-desc">Native 1× · Max FPS</div>
         </button>
-        <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1440pMfx'})">
-          <div class="preset-name">${ICONS.spark} 1440p · MetalFX</div>
-          <div class="preset-desc">Apple Upscaler · 180 Hz</div>
+        <button type="button" class="preset ${p2?'active':''}" onclick="send({action:'preset',name:'1080p180'})">
+          <div class="preset-name">${ICONS.bolt} 1080p · 180 Hz</div>
+          <div class="preset-desc">Native 1.5× · FXAA</div>
         </button>
-        <button type="button" class="preset ${p3?'active':''}" onclick="send({action:'preset',name:'4k120Mfx'})">
-          <div class="preset-name">${ICONS.spark} 4K · 120 Hz</div>
-          <div class="preset-desc">MetalFX · 2160p Smooth</div>
+        <button type="button" class="preset ${p3?'active':''}" onclick="send({action:'preset',name:'1440p120'})">
+          <div class="preset-name">${ICONS.spark} 1440p · 120 Hz</div>
+          <div class="preset-desc">Native 2× · Balanced</div>
         </button>
         <button type="button" class="preset ${p4?'active':''}" onclick="send({action:'preset',name:'4k60Native'})">
           <div class="preset-name">${ICONS.diamond} 4K · 60 Hz</div>
@@ -852,7 +861,7 @@ function render() {
           ${seg('res', st.res, ['720p', '1080p', '1440p', '4K'], lk.res)}
         </div>
         <div class="row">
-          <div><div class="row-title">Apple MetalFX</div>${mfxSub ? `<div class="row-sub">${mfxSub}</div>` : ''}</div>
+          <div><div class="row-title">Apple MetalFX <span style="font-size:10px;font-weight:600;color:var(--warn);margin-left:4px;text-transform:uppercase;letter-spacing:0.05em;">Experimental</span></div><div class="row-sub">${mfxSub}</div></div>
           ${sw('metalfx', mfxActive, lk.metalfx || is720)}
         </div>
         <div class="row">
@@ -910,9 +919,9 @@ function render() {
   } else {
     fm.className = 'footer-meta';
     const resTag = st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
-    fm.innerHTML = `<span>Metal</span> · ${resTag} · ${esc(st.fps)} Hz · ${esc(st.metalAa || '2x MSAA')} · HUD ${st.hud?'On':'Off'}`;
+    const fpsTag = st.fps === 'Uncapped' ? 'Uncapped' : `${esc(st.fps)} Hz`;
+    fm.innerHTML = `<span>${resTag}</span> · ${fpsTag} · ${esc(st.metalAa || '2x MSAA')} · HUD ${st.hud?'On':'Off'}`;
   }
-  document.getElementById('btnSave').disabled = st.busy || !!st.error || !st.unsaved;
   document.getElementById('btnReset').disabled = st.busy;
   document.getElementById('btnPlay').disabled = !st.canPlay;
   document.getElementById('btnPlayLabel').textContent = st.busy ? 'Checking...' : 'Launch Game';
@@ -1078,13 +1087,18 @@ struct WebViewWindow::Impl {
       } else if ([field isEqualToString:@"metalStandalone"] && [val isKindOfClass:[NSNumber class]]) {
         d.metal_standalone = [(NSNumber*)val boolValue];
       } else if ([field isEqualToString:@"fps"] && [val isKindOfClass:[NSString class]]) {
-        int r = [(NSString*)val intValue];
-        if (r == 30) d.frame_rate_mode = FrameRateMode::Fps30;
-        else if (r == 60) d.frame_rate_mode = FrameRateMode::Fps60;
-        else if (r == 120) d.frame_rate_mode = FrameRateMode::Fps120;
-        else if (r == 180) d.frame_rate_mode = FrameRateMode::Fps180;
-        else if (r == 240) d.frame_rate_mode = FrameRateMode::Uncapped240;
-        clamp4kFps();
+        NSString* s = (NSString*)val;
+        if ([s isEqualToString:@"Uncapped"]) {
+          d.frame_rate_mode = FrameRateMode::Uncapped;
+          d.vsync = false;
+        } else {
+          int r = [s intValue];
+          if (r == 30) d.frame_rate_mode = FrameRateMode::Fps30;
+          else if (r == 60) d.frame_rate_mode = FrameRateMode::Fps60;
+          else if (r == 120) d.frame_rate_mode = FrameRateMode::Fps120;
+          else if (r == 180) d.frame_rate_mode = FrameRateMode::Fps180;
+          else if (r == 240) d.frame_rate_mode = FrameRateMode::Uncapped240;
+        }
       } else if ([field isEqualToString:@"msaa"] && [val isKindOfClass:[NSString class]]) {
         NSString* s = (NSString*)val;
         if ([s isEqualToString:@"1x"]) {
@@ -1146,38 +1160,39 @@ struct WebViewWindow::Impl {
       } else if ([field isEqualToString:@"mouseSensitivity"] && [val isKindOfClass:[NSNumber class]]) {
         d.mouse_sensitivity = std::clamp([(NSNumber*)val intValue], 10, 300);
       }
+      model->Save();
       PushState();
       return;
     }
     if ([action isEqualToString:@"preset"]) {
       NSString* name = dict[@"name"];
       auto& d = model->Draft();
-      if ([name isEqualToString:@"1440p180"]) {
+      if ([name isEqualToString:@"720pUncapped"]) {
         d.graphics_backend = GraphicsBackend::Metal;
         d.metal_standalone = true;
-        d.render_resolution = RenderResolution::Native1440;
+        d.render_resolution = RenderResolution::Native720;
+        d.metal_fx = false;
+        d.frame_rate_mode = FrameRateMode::Uncapped;
+        d.metal_msaa = MetalMsaa::Msaa1x;
+        d.metal_fxaa = true;
+        d.vsync = false;
+      } else if ([name isEqualToString:@"1080p180"]) {
+        d.graphics_backend = GraphicsBackend::Metal;
+        d.metal_standalone = true;
+        d.render_resolution = RenderResolution::Native1080;
         d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps180;
         d.metal_msaa = MetalMsaa::Msaa1x;
         d.metal_fxaa = true;
         d.vsync = false;
-      } else if ([name isEqualToString:@"1440pMfx"]) {
+      } else if ([name isEqualToString:@"1440p120"]) {
         d.graphics_backend = GraphicsBackend::Metal;
         d.metal_standalone = true;
         d.render_resolution = RenderResolution::Native1440;
-        d.metal_fx = true;
-        d.frame_rate_mode = FrameRateMode::Fps180;
-        d.metal_msaa = MetalMsaa::Msaa1x;
-        d.metal_fxaa = false;
-        d.vsync = false;
-      } else if ([name isEqualToString:@"4k120Mfx"]) {
-        d.graphics_backend = GraphicsBackend::Metal;
-        d.metal_standalone = true;
-        d.render_resolution = RenderResolution::Native4K;
-        d.metal_fx = true;
+        d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps120;
         d.metal_msaa = MetalMsaa::Msaa1x;
-        d.metal_fxaa = false;
+        d.metal_fxaa = true;
         d.vsync = false;
       } else if ([name isEqualToString:@"4k60Native"]) {
         d.graphics_backend = GraphicsBackend::Metal;
@@ -1185,9 +1200,10 @@ struct WebViewWindow::Impl {
         d.render_resolution = RenderResolution::Native4K;
         d.metal_fx = false;
         d.frame_rate_mode = FrameRateMode::Fps60;
-        d.metal_msaa = MetalMsaa::Msaa2x;
-        d.metal_fxaa = false;
+        d.metal_msaa = MetalMsaa::Msaa1x;
+        d.metal_fxaa = true;
       }
+      model->Save();
       PushState();
       return;
     }
@@ -1195,6 +1211,7 @@ struct WebViewWindow::Impl {
       auto root = model->Draft().game_data_root;
       model->Draft() = Values{};
       model->Draft().game_data_root = root;
+      model->Save();
       PushState();
       return;
     }
@@ -1215,7 +1232,7 @@ struct WebViewWindow::Impl {
     }
     if ([action isEqualToString:@"chooseFolder"]) {
       NSOpenPanel* panel = [NSOpenPanel openPanel];
-      [panel setTitle:@"Choose your Cosmic Destruction game folder"];
+      [panel setTitle:@"Choose your Xbox 360 game folder"];
       [panel setCanChooseDirectories:YES];
       [panel setCanChooseFiles:NO];
       [panel setAllowsMultipleSelection:NO];
@@ -1226,6 +1243,7 @@ struct WebViewWindow::Impl {
           if (p && *p && model) {
             model->SelectGameFolder(std::filesystem::path(p));
             model->Verify();
+            model->Save();
             PushState(true);
           }
         }

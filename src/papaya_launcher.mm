@@ -81,15 +81,29 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
   exe_dir_ = ExecutableDir();
   repo_root_ = FindRepoRoot(exe_dir_);
   const auto home = HomeDir();
-  const auto profiles_dir = PapayaAppSupportDir(exe_dir_) / "profiles";
+  const auto support_dir = PapayaAppSupportDir(exe_dir_);
+  const auto profiles_dir = support_dir / "profiles";
+  const auto last_game_file = support_dir / "last_game.txt";
   std::error_code ec;
   std::filesystem::create_directories(profiles_dir, ec);
 
   cosmic::launcher::MultiGameConfig mg;
   mg.brand_name = "PAPAYA";
-  mg.brand_sub = "BEN 10 LAUNCHER";
+  mg.brand_sub = "";
   mg.window_title = "Papaya";
   mg.selected_id = std::string(papaya::kCatalog[0].id);
+  {
+    std::ifstream in(last_game_file);
+    std::string saved_id;
+    if (std::getline(in, saved_id) && !saved_id.empty()) {
+      for (const auto& entry : papaya::kCatalog) {
+        if (entry.id == saved_id) {
+          mg.selected_id = saved_id;
+          break;
+        }
+      }
+    }
+  }
 
   for (const auto& entry : papaya::kCatalog) {
     const std::string id(entry.id);
@@ -176,15 +190,19 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
     mg.games.push_back({
         .id = id,
         .title = std::string(entry.subtitle),
-        .subtitle = std::string(entry.title) + " (" + std::to_string(entry.year) + ")",
+        .subtitle = "",
         .title_id = std::string(entry.title_id),
+        .accent_hex = std::string(entry.accent_hex),
         .available = built,
     });
   }
 
-  mg.on_switch_game = [self](const std::string& gid) -> std::shared_ptr<cosmic::launcher::Model> {
+  mg.on_switch_game = [self, last_game_file](const std::string& gid) -> std::shared_ptr<cosmic::launcher::Model> {
     auto it = self->models_.find(gid);
-    return it == self->models_.end() ? nullptr : it->second;
+    if (it == self->models_.end()) return nullptr;
+    std::ofstream out(last_game_file, std::ios::trunc);
+    if (out) out << gid;
+    return it->second;
   };
   mg.default_hd_pack_dir = [self](const std::string& gid) {
     return GameHdPackDir(self->exe_dir_, gid);
