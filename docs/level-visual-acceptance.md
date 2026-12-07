@@ -1,0 +1,47 @@
+# Visual & Performance Acceptance Log
+
+Central record of Native Metal performance baselines, trace seeds, and visual acceptance findings. Check this before running new A/B sweeps or searching historical logs.
+
+## 1. Active Native Metal Baselines (Apple M3 Pro)
+
+### Steady-State Resolution Matrix (`docs/DEVELOPMENT.md` & `README.md`)
+Measured in-game on Apple M3 Pro (`t=[60,92)s` steady gameplay window vs full replay `aggregate_guest_present_fps`):
+
+| Mode | Guest target | Recommended cap | Gameplay avg (guest / displayed) | Full replay avg | Saved run suffix |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 720p native | 240 | 240 | 250.3 / 231.4 | 193.9 | `6a54a6` |
+| 1080p native | 240 | 180 | 189.4 / 179.1 | 152.5 | `af1c42` |
+| 1440p native | 180 | 120 | 133.0 / 126.8 | 126.9 | `1b4b4b` |
+| 4K MetalFX Spatial (`1080p -> 4K`) | 120 | 120 | 123.0 / 119.5 | 101.5 | `f22de2` |
+| 4K native | 60 | 60 | 60.8 / 59.7 | 54.0 | `c776da` |
+
+### Bandwidth & Standalone Profile Baseline (`docs/BENCHMARKING.md`)
+- **Accepted 1440p @ 180 Hz profile:** `metal-native-1440p-bandwidth` (~8.13 ms mean interval / ~123 guest FPS on `heavy-scene-title-hold`).
+- **Acceptance threshold:** `>= 0.05 ms` matched mean frame-interval gain (never accept/reject sub-0.2 ms deltas from a single unmatched run due to ±0.8 ms run-to-run drift).
+
+---
+
+## 2. Recorded Traces & Visual Acceptance Notes
+
+### Paris Catacombs (Level 1) A/B Suite (`out/ab-compare/20261203T011419Z-paris-ab/`)
+- **Profile / Seed:** `B13EBABEBABEBABE`, `1440p` (`2560×1440`), `120 Hz`, replayed via `tools/compare-ab-frames` using `input.final.trace` (frame `6400`).
+- **Verified findings & defaults established from these captures:**
+  1. **Balanced Lighting (`half_res_lights=true`, `depth_aware_lights=true`):**
+     - Intercepts deferred point-light sphere accumulation (`ps_hash` `0xcb6752c391db721f` / `0x3cc2a52f0a5cb063`) at native `720p` (`1×`) when upscaling (`>= 2×`), saving ~35–38% GPU frame cost in heavy scenes.
+     - Plain nearest-neighbor upsampling introduced visible `2×2` / `3×3` stair-stepping on stone floors; bilinear + slope-aware depth reconstruction (`depth_aware_lights=true`) + linear `2×` G-buffer normal filtering eliminated the stair-stepping and gritty floor artifacts while keeping locked `120 FPS` on the `120 Hz` Paris trace.
+  2. **Anisotropic Filtering (`anisotropy=16`) & CAS (`cas_sharpness=0`):**
+     - Enabling trilinear mip promotion + clamped negative LOD bias resolved mip-aliasing shimmer on oblique stone floors (`enhanced-1440p-before-af-fix.png` vs `enhanced-1440p.png`).
+     - `cas_sharpness` defaults to `0` (`Off`) to avoid over-sharpening oblique HD textures.
+  3. **Anti-Aliasing (`Off | FXAA | 2x MSAA | 4x MSAA`):**
+     - Mutually exclusive selector in the launcher; hardware MSAA (`2×`/`4×`) and `FXAA 3.11` in `PresentQuad` verified at `1440p` (`aa-none-1440p.png`, `aa-fxaa-1440p.png`, `aa-msaa4x-1440p.png`).
+  4. **4× BC7 HD Texture Packs + `k_8` (`R8`) UI/Font Upscaling:**
+     - `4×` BC7 `.dds` packs add ~2–3% GPU cost at `1440p` on M3 Pro (`docs/ENHANCEMENTS.md`).
+     - Dynamic `k_8` (`R8`) UI/font textures are upscaled `4×` on GPU via `UpscaleR8UiTexture4x` (`r8_upscale=true` default).
+
+---
+
+## 3. Recording New Entries
+
+When accepting a performance or visual change:
+1. Run matched A/B comparisons (`tools/metal-ab` or `tools/compare-ab-frames`) and gross visual sanity checks (`tools/crop-inspect`).
+2. Append the commit/date, trace, settings, matched `interval_ms` / `displayed_fps` delta, and capture summary here.

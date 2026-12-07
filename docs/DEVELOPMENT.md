@@ -68,10 +68,10 @@ Remove `--dry-run` to execute the planned run. Before comparing, match the trace
 
 ## Documentation index
 
-- [Architecture and renderer backends](ARCHITECTURE.md)
+- [Architecture and renderer backends](ARCHITECTURE.md) · [Native Metal & settings code map](NATIVE-METAL-MAP.md)
 - [Build guide](BUILDING.md)
 - [Game files and verification](GAME-FILES.md) · [Supported hashes](supported-hashes.json)
 - [ReXGlue SDK pin](rexglue-pin.md)
 - [Dependencies and licensing](dependencies.md)
-- [Run guide](RUNNING.md) · [Benchmarking](BENCHMARKING.md) · [Debugging](DEBUGGING.md)
+- [Run guide](RUNNING.md) · [Benchmarking](BENCHMARKING.md) · [Visual & performance acceptance log](level-visual-acceptance.md) · [Debugging](DEBUGGING.md)
 - [Agent guide](../AGENTS.md)

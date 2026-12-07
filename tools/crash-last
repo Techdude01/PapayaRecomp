@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Inspect the latest cosmicR / Papaya macOS .ips crash report and runtime log."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPORTS_DIR = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+REPORT_PREFIXES = ("cosmicR-", "cosmic_destruct-", "papaya-", "Papaya-", "vilgax_attacks-")
+LOG_SEARCH_ROOTS = [
+    ROOT / "out" / "build" / "mac-arm64-release" / "cosmicR.app" / "Contents" / "MacOS" / "logs",
+    ROOT / "out" / "build" / "mac-arm64-release" / "Papaya.app" / "Contents" / "MacOS" / "logs",
+    ROOT / "out" / "build" / "mac-arm64-release" / "logs",
+]
+ISSUE_RE = re.compile(
+    r"\b(SIGABRT|SIGSEGV|EXC_BAD_ACCESS|abort\(\)|fatal|assert|unhandled|METAL_.*fail)\b"
+    r"|(?<![A-Za-z_])\b(?:error|failed)\b(?!\s*[=:]\s*0\b)",
+    re.IGNORECASE,
+)
+BENIGN_RE = re.compile(r"NtCreateFile failed .*-> 0xc0000034|failed=0\b", re.IGNORECASE)
+
+
+def find_latest_ips(reports_dir: Path) -> tuple[Path | None, str | None]:
+    try:
+        entries = [
+            p
+            for p in reports_dir.iterdir()
+            if p.is_file() and p.suffix == ".ips" and p.name.startswith(REPORT_PREFIXES)
+        ]
+    except PermissionError as exc:
+        return None, (
+            f"Permission denied reading {reports_dir} ({exc}); "
+            "run outside sandbox (BypassSandbox: true) to inspect macOS DiagnosticReports."
+        )
+    except OSError as exc:
+        return None, f"Could not scan {reports_dir}: {exc}"
+    if not entries:
+        return None, f"No matching .ips crash reports found in {reports_dir}"
+    entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return entries[0], None
+
+
+def parse_ips(path: Path, max_frames: int) -> dict:
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines:
+        raise ValueError(f"{path} is empty")
+    header = json.loads(lines[0])
+    body = json.loads("\n".join(lines[1:])) if len(lines) > 1 else {}
+    ft = body.get("faultingThread")
+    threads = body.get("threads", [])
+    images = body.get("usedImages", [])
+    frames_out = []
+    if isinstance(ft, int) and 0 <= ft < len(threads):
+        for idx, fr in enumerate(threads[ft].get("frames", [])[:max_frames]):
+            img_idx = fr.get("imageIndex")
+            img_name = (
+                images[img_idx].get("name", "?")
+                if isinstance(img_idx, int) and 0 <= img_idx < len(images)
+                else "?"
+            )
+            frames_out.append(
+                {
+                    "index": idx,
+                    "image": img_name,
+                    "imageOffset": fr.get("imageOffset"),
+                    "symbol": fr.get("symbol", ""),
+                    "symbolLocation": fr.get("symbolLocation"),
+                }
+            )
+    return {
+        "path": str(path),
+        "app_name": header.get("app_name") or header.get("name"),
+        "timestamp": header.get("timestamp"),
+        "os_version": header.get("os_version"),
+        "incident_id": header.get("incident_id"),
+        "exception": body.get("exception"),
+        "termination": body.get("termination"),
+        "asi": body.get("asi"),
+        "faultingThread": ft,
+        "frames": frames_out,
+    }
+
+
+def find_latest_log() -> Path | None:
+    candidates: list[Path] = []
+    for root in LOG_SEARCH_ROOTS:
+        if root.is_dir():
+            candidates.extend(p for p in root.glob("*.log") if p.is_file())
+    runs_dir = ROOT / "out" / "runs"
+    if runs_dir.is_dir():
+        candidates.extend(p for p in runs_dir.glob("*/diagnostics/*.log") if p.is_file())
+        candidates.extend(p for p in runs_dir.glob("*/*.log") if p.is_file())
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def inspect_log(path: Path, tail_lines: int) -> dict:
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    hits = [
+        f"L{idx}: {line}"
+        for idx, line in enumerate(lines, 1)
+        if ISSUE_RE.search(line) and not BENIGN_RE.search(line)
+    ]
+    return {
+        "path": str(path),
+        "line_count": len(lines),
+        "issue_hits": hits[-20:],
+        "tail": lines[-tail_lines:] if tail_lines > 0 else [],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ips", type=Path, help="explicit .ips crash report path")
+    parser.add_argument("--reports-dir", type=Path, default=DEFAULT_REPORTS_DIR)
+    parser.add_argument("--log", type=Path, help="explicit runtime .log path")
+    parser.add_argument("--frames", type=int, default=20, help="max faulting-thread frames")
+    parser.add_argument("--tail", type=int, default=25, help="tail lines from latest runtime log")
+    parser.add_argument("--json", action="store_true", help="emit JSON output")
+    args = parser.parse_args()
+
+    ips_note: str | None = None
+    ips_data: dict | None = None
+    if args.ips:
+        ips_path = args.ips
+    else:
+        ips_path, ips_note = find_latest_ips(args.reports_dir)
+
+    if ips_path is not None:
+        try:
+            ips_data = parse_ips(ips_path, args.frames)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            ips_note = f"Failed to parse {ips_path}: {exc}"
+
+    log_path = args.log or find_latest_log()
+    log_data: dict | None = None
+    if log_path is not None and log_path.is_file():
+        log_data = inspect_log(log_path, args.tail)
+
+    if args.json:
+        print(json.dumps({"ips": ips_data, "ips_note": ips_note, "log": log_data}, indent=2))
+        return 0 if (ips_data or log_data) else 1
+
+    print("=== Latest Crash Report (.ips) ===")
+    if ips_data:
+        print(f"File:        {ips_data['path']}")
+        print(f"App / Time:  {ips_data['app_name']} @ {ips_data['timestamp']} ({ips_data['os_version']})")
+        print(f"Exception:   {json.dumps(ips_data['exception'])}")
+        print(f"Termination: {json.dumps(ips_data['termination'])}")
+        if ips_data.get("asi"):
+            print(f"ASI:         {json.dumps(ips_data['asi'])}")
+        print(f"Faulting thread {ips_data['faultingThread']} frames:")
+        for fr in ips_data["frames"]:
+            sym = f" {fr['symbol']} + {fr['symbolLocation']}" if fr["symbol"] else ""
+            print(f"  {fr['index']:2d}: {fr['image']} + {fr['imageOffset']}{sym}")
+    else:
+        print(ips_note or "No crash report inspected.")
+
+    print("\n=== Latest Runtime Log ===")
+    if log_data:
+        print(f"File: {log_data['path']} ({log_data['line_count']} lines)")
+        if log_data["issue_hits"]:
+            print("Matched issue lines (last <=20):")
+            for hit in log_data["issue_hits"]:
+                print(f"  {hit}")
+        if log_data["tail"]:
+            print(f"Tail ({len(log_data['tail'])} lines):")
+            for line in log_data["tail"]:
+                print(f"  {line}")
+    else:
+        print("No runtime .log files found.")
+
+    return 0 if (ips_data or log_data) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

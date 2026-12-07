@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Inspect PPM/PNG captures for gross sanity (dimensions, non-black/magenta) and optional zoomed crops."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_latest_capture() -> Path:
+    candidates: list[Path] = []
+    for base in (ROOT / "out" / "ab-compare", ROOT / "out" / "runs"):
+        if base.is_dir():
+            for ext in ("*.png", "*.ppm"):
+                candidates.extend(p for p in base.rglob(ext) if p.is_file())
+    if not candidates:
+        raise SystemExit("No .png or .ppm captures found under out/ab-compare or out/runs")
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def read_ppm_p6(path: Path) -> tuple[int, int, bytes]:
+    data = path.read_bytes()
+    if not data.startswith(b"P6"):
+        raise ValueError(f"{path}: expected binary P6 PPM")
+    pos = 2
+    tokens: list[bytes] = []
+    n = len(data)
+    while len(tokens) < 3:
+        while pos < n and data[pos] in b" \t\r\n":
+            pos += 1
+        if pos < n and data[pos] == ord("#"):
+            while pos < n and data[pos] != ord("\n"):
+                pos += 1
+            continue
+        start = pos
+        while pos < n and data[pos] not in b" \t\r\n#":
+            pos += 1
+        if start == pos:
+            raise ValueError(f"{path}: truncated PPM header")
+        tokens.append(data[start:pos])
+    pos += 1  # single whitespace byte after maxval
+    width, height, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    if maxval != 255:
+        raise ValueError(f"{path}: unsupported PPM maxval {maxval}")
+    expected = width * height * 3
+    rgb = data[pos : pos + expected]
+    if len(rgb) != expected:
+        raise ValueError(f"{path}: expected {expected} RGB bytes, got {len(rgb)}")
+    return width, height, rgb
+
+
+def read_uncompressed_bmp(path: Path) -> tuple[int, int, bytes]:
+    data = path.read_bytes()
+    if len(data) < 54 or data[:2] != b"BM":
+        raise ValueError(f"{path}: invalid BMP header")
+    pixel_offset = struct.unpack_from("<I", data, 10)[0]
+    width, height_signed = struct.unpack_from("<ii", data, 18)
+    planes, bpp, compression = struct.unpack_from("<HHI", data, 26)
+    if planes != 1 or compression != 0 or bpp not in (24, 32):
+        raise ValueError(f"{path}: unsupported BMP layout (bpp={bpp}, compression={compression})")
+    top_down = height_signed < 0
+    height = abs(height_signed)
+    bytes_per_px = bpp // 8
+    row_stride = ((width * bytes_per_px + 3) // 4) * 4
+    rgb = bytearray(width * height * 3)
+    for y in range(height):
+        src_y = y if top_down else (height - 1 - y)
+        row_start = pixel_offset + src_y * row_stride
+        dst_start = y * width * 3
+        for x in range(width):
+            si = row_start + x * bytes_per_px
+            di = dst_start + x * 3
+            rgb[di] = data[si + 2]
+            rgb[di + 1] = data[si + 1]
+            rgb[di + 2] = data[si]
+    return width, height, bytes(rgb)
+
+
+def load_rgb(path: Path) -> tuple[int, int, bytes]:
+    if path.suffix.lower() == ".ppm":
+        return read_ppm_p6(path)
+    with tempfile.TemporaryDirectory() as tmp:
+        bmp_path = Path(tmp) / "frame.bmp"
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "bmp", str(path), "--out", str(bmp_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        return read_uncompressed_bmp(bmp_path)
+
+
+def compute_stats(width: int, height: int, rgb: bytes) -> dict:
+    total = width * height
+    non_black = 0
+    magenta = 0
+    sum_r = sum_g = sum_b = 0
+    for i in range(0, len(rgb), 3):
+        r, g, b = rgb[i], rgb[i + 1], rgb[i + 2]
+        sum_r += r
+        sum_g += g
+        sum_b += b
+        if r > 4 or g > 4 or b > 4:
+            non_black += 1
+        if r >= 240 and g <= 15 and b >= 240:
+            magenta += 1
+    non_black_pct = (100.0 * non_black / total) if total else 0.0
+    magenta_pct = (100.0 * magenta / total) if total else 0.0
+    verdict = "PASS"
+    if non_black == 0:
+        verdict = "FAIL: solid_black"
+    elif magenta_pct >= 90.0:
+        verdict = "FAIL: solid_magenta"
+    elif magenta > 0:
+        verdict = "WARN: magenta_pixels_present"
+    return {
+        "width": width,
+        "height": height,
+        "total_pixels": total,
+        "non_black_pixels": non_black,
+        "non_black_pct": round(non_black_pct, 2),
+        "magenta_pixels": magenta,
+        "magenta_pct": round(magenta_pct, 2),
+        "mean_rgb": [round(sum_r / total, 1), round(sum_g / total, 1), round(sum_b / total, 1)]
+        if total
+        else [0.0, 0.0, 0.0],
+        "verdict": verdict,
+    }
+
+
+def write_crop_png(
+    width: int, height: int, rgb: bytes, crop: tuple[int, int, int, int], zoom: int, out_png: Path
+) -> tuple[int, int]:
+    cx, cy, cw, ch = crop
+    x0 = max(0, min(width - 1, cx))
+    y0 = max(0, min(height - 1, cy))
+    x1 = max(x0 + 1, min(width, cx + cw))
+    y1 = max(y0 + 1, min(height, cy + ch))
+    cw_actual = x1 - x0
+    ch_actual = y1 - y0
+    zoom = max(1, zoom)
+    out_w = cw_actual * zoom
+    out_h = ch_actual * zoom
+    out_buf = bytearray(out_w * out_h * 3)
+    for y in range(ch_actual):
+        src_row = (y0 + y) * width * 3
+        row_bytes = bytearray(out_w * 3)
+        for x in range(cw_actual):
+            si = src_row + (x0 + x) * 3
+            px = rgb[si : si + 3]
+            for zx in range(zoom):
+                di = (x * zoom + zx) * 3
+                row_bytes[di : di + 3] = px
+        for zy in range(zoom):
+            dy = (y * zoom + zy) * out_w * 3
+            out_buf[dy : dy + out_w * 3] = row_bytes
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        ppm_path = Path(tmp) / "crop.ppm"
+        ppm_path.write_bytes(f"P6\n{out_w} {out_h}\n255\n".encode("ascii") + bytes(out_buf))
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", str(ppm_path), "--out", str(out_png)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    return out_w, out_h
+
+
+def parse_crop(spec: str) -> tuple[int, int, int, int]:
+    parts = [int(p.strip()) for p in spec.split(",")]
+    if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+        raise argparse.ArgumentTypeError("crop must be X,Y,W,H with W>0 and H>0")
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", help="path to .ppm or .png, or 'latest'")
+    parser.add_argument("--crop", type=parse_crop, help="ROI X,Y,W,H in pixels")
+    parser.add_argument("--zoom", type=int, help="integer nearest-neighbor zoom (default 4 with --crop)")
+    parser.add_argument("--out-png", type=Path, help="output PNG path (converted PPM or zoomed crop)")
+    parser.add_argument("--json", action="store_true", help="emit JSON output")
+    args = parser.parse_args()
+
+    src = find_latest_capture() if args.image == "latest" else Path(args.image)
+    if not src.is_file():
+        parser.exit(1, f"crop-inspect: file not found: {src}\n")
+
+    width, height, rgb = load_rgb(src)
+    stats = compute_stats(width, height, rgb)
+    stats["path"] = str(src)
+
+    if args.crop:
+        zoom = args.zoom if args.zoom is not None else 4
+        out_png = args.out_png or src.with_name(f"{src.stem}-crop-{zoom}x.png")
+        out_w, out_h = write_crop_png(width, height, rgb, args.crop, zoom, out_png)
+        stats["crop_png"] = str(out_png)
+        stats["crop_size"] = [out_w, out_h]
+    elif args.out_png:
+        args.out_png.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", str(src), "--out", str(args.out_png)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        stats["out_png"] = str(args.out_png)
+
+    if args.json:
+        print(json.dumps(stats, indent=2))
+    else:
+        print(f"File:       {stats['path']}")
+        print(f"Dimensions: {stats['width']}x{stats['height']}")
+        print(
+            f"Non-black:  {stats['non_black_pixels']}/{stats['total_pixels']} "
+            f"({stats['non_black_pct']}%)"
+        )
+        print(
+            f"Magenta:    {stats['magenta_pixels']}/{stats['total_pixels']} "
+            f"({stats['magenta_pct']}%)"
+        )
+        print(f"Mean RGB:   {stats['mean_rgb']}")
+        print(f"Verdict:    {stats['verdict']}")
+        if "crop_png" in stats:
+            print(f"Crop PNG:   {stats['crop_png']} ({stats['crop_size'][0]}x{stats['crop_size'][1]})")
+        elif "out_png" in stats:
+            print(f"Output PNG: {stats['out_png']}")
+    return 0 if stats["verdict"].startswith("PASS") or stats["verdict"].startswith("WARN") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

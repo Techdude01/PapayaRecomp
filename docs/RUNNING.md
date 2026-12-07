@@ -15,7 +15,7 @@ Use **`Papaya.app`** for normal play, or **`tools/run-game`** from Terminal for 
    cmake --build out/build/mac-arm64-release --target papaya cosmic_destruct -j8
    tools/package-papaya   # outputs out/build/mac-arm64-release/Papaya.app (Release: verified titles only)
    ```
-   *(For Dev builds including beta titles such as Vilgax Attacks, see [VILGAX-ATTACKS-BETA.md](VILGAX-ATTACKS-BETA.md).)*
+   *(For Dev builds including beta titles such as Vilgax Attacks, see [VILGAX-ATTACKS-BETA.md](VILGAX-ATTACKS-BETA.md). For the standalone single-game bundle `cosmicR.app`, run `tools/package-app` instead.)*
 3. **Launch:** Double-click `Papaya.app` (or run `./tools/run-papaya`).
    - Select your game folder if not already detected, choose your resolution, frame-rate target, and anti-aliasing in **Video**, and click **Launch Game**.
    - Launcher profiles are stored under `~/Library/Application Support/Papaya/`; Xbox 360 saves live under `~/.local/share/cosmic_destruct/`.
@@ -70,8 +70,14 @@ tools/run-cvar metal-native-1440p-bandwidth --cvar native_metal_mid_frame_kickof
 # Compare latest run against the previous run (heavy gameplay + GPU union + visual check)
 tools/metal-ab latest prev
 
-# Inspect per-encoder GPU timings and render-pass census
+# Capture matched A/B gameplay frames and inspect gross sanity / 4x ROI crops
+tools/compare-ab-frames --help
+tools/crop-inspect latest
+
+# Inspect per-encoder GPU timings, frame tail, and latest crash report/logs
 tools/encoder-census latest --top 15
+tools/frame-last latest
+tools/crash-last
 
 # Build and run focused Native Metal unit tests
 tools/metal-test

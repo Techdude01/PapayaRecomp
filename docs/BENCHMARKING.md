@@ -1,6 +1,6 @@
 # Benchmarking & Performance Policy
 
-Use `tools/run-game` for all benchmark runs and `tools/bench-verdict` for A/B triage. Each run writes self-contained artifacts under `out/runs/`.
+Use `tools/run-game` / `tools/run-cvar` for benchmark runs, `tools/metal-ab` (or `tools/compare-ab-frames` for visual frame diffs) for A/B triage, and `tools/crop-inspect` for gross visual checks. Each managed run writes self-contained artifacts under `out/runs/`. Record accepted baselines in [level-visual-acceptance.md](level-visual-acceptance.md).
 
 ## Active baseline (Native Metal 1440p @ 180 Hz)
 
@@ -26,7 +26,7 @@ Use the target gameplay trace to identify what limits frame time. Prioritize cha
 - **Hidden vs visible timers:** Hidden benchmark runs must use finite timers; visible interactive runs must use unlimited duration (`--duration 0`).
 - **HUD:** Keep `show_fps = false` during performance runs so the guest debug overlay does not perturb results. Use `MTL_HUD_ENABLED=1` when an on-screen HUD is requested.
 - **Traced runs:** Metal System Traces and Instruments captures (`metal-native-1440p-encoder-trace`, `metal-native-1440p-gpu-frame*`) are diagnostic only, not clean A/B timing evidence.
-- **Visual checks:** Automated checks (`tools/bench-verdict`) catch gross failures (black/pink/corrupted frames). Fine visual quality is judged by the user only.
+- **Visual checks:** Automated checks (`tools/crop-inspect`) catch gross failures (black/pink/corrupted frames). Fine visual quality is judged by the user only.
 
 ## Historical baselines (archived)
 
