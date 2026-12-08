@@ -26,7 +26,7 @@ tools/code-check --base main src tools
 tools/code-check --clang-tidy src
 ```
 
-Formatting diffs are advisory. A failed whitespace, lint, or explicitly requested analysis check exits nonzero. The analysis option uses `clang-tidy` from `PATH` and the compilation database from `cmake --preset mac-arm64-release`. Select only files relevant to the patch when the working tree contains concurrent edits. [Tool comparisons and rollout](code-quality-tooling.md)
+Formatting diffs are advisory. A failed whitespace, lint, or explicitly requested analysis check exits nonzero. The analysis option uses `clang-tidy` from `PATH` and the compilation database from `cmake --preset mac-arm64-release`. Select only files relevant to the patch when the working tree contains concurrent edits.
 
 ## Verify a build
 
