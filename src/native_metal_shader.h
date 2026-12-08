@@ -20,8 +20,16 @@ const TranslatedPair* FindOrTranslateGuestPair(const rex::xenos::RegisterFile& r
   const std::vector<uint32_t>& vertex_be,uint64_t pixel_hash,const std::vector<uint32_t>& pixel_be,
   const std::filesystem::path& dir,std::string& e,bool evidence=true,uint32_t render_scale=1);
 
-// Preloads cached Metal shader libraries from disk into memory in the background.
-void WarmupShaderCacheAsync();
+namespace recipes { struct Pair; struct Snapshot; }
+// Called by the startup worker. Returns the number of pixel libraries loaded.
+size_t PreloadMetalShaderLibraries();
+void FlushMetalShaderWrites();
+bool HasPretranslatedPixelShaders(uint32_t scale, uint64_t program_set);
+void SavePretranslatedPixelShaders(uint32_t scale, uint64_t program_set,
+                                   const std::vector<uint64_t>& library_keys);
+bool PretranslatePixelShader(const std::vector<uint32_t>& words, uint32_t scale,
+                             std::vector<uint64_t>& library_keys);
+const TranslatedPair* ReplayShaderPair(const recipes::Pair& recipe, const recipes::Snapshot& snapshot);
 
 // Uses current guest registers. Copies the cached TranslatedPair into the caller-owned out parameter.
 bool TranslateGuestPair(const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,

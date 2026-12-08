@@ -21,12 +21,16 @@ struct SubmissionBatch {
     for(auto& r:guest_writes)if(r.first==base){r.second=std::max(r.second,base+size);return;}
     guest_writes.emplace_back(base,base+size);
   }
-  bool EnsureGuestMemoryReady(uint64_t base,uint64_t size,std::string& error){
-    for(const auto& r:guest_writes)if(base<r.second && base+size>r.first){
-      if(timing::active)++timing::active->counters.pending_gpu_fallback_syncs;
-      return Drain(error);
+  bool HasPendingGuestWrite(uint64_t base, uint64_t size) const {
+    for (const auto& range : guest_writes) {
+      if (base < range.second && base + size > range.first) return true;
     }
-    return true;
+    return false;
+  }
+  bool EnsureGuestMemoryReady(uint64_t base,uint64_t size,std::string& error){
+    if (!HasPendingGuestWrite(base, size)) return true;
+    if(timing::active)++timing::active->counters.pending_gpu_fallback_syncs;
+    return Drain(error);
   }
   id<MTLCommandBuffer> command=nil;
   id<MTLCommandQueue> queue=nil;

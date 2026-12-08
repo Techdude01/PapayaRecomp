@@ -63,6 +63,7 @@ struct FrameCounters {
   uint64_t stencil_stores_discarded = 0;
   uint64_t pending_gpu_fallback_syncs=0, resource_table_dropped_entries=0,
            resource_table_dropped_bytes=0;
+  uint64_t gpu_partial_resolve_detiles = 0;
   uint64_t guest_texture_hits = 0;
   uint64_t guest_texture_verification_hits = 0;
   uint64_t guest_texture_hash_calls = 0;

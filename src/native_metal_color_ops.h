@@ -39,6 +39,11 @@ bool ScatterResolvedColorToGuestGpu(void* device,void* queue,void* resolved_text
                                     bool swap_rb,uint32_t base,uint32_t endian,
                                     const std::vector<uint32_t>& offsets,std::string& error,
                                     void* cached_offsets=nullptr,bool defer=false,uint32_t render_scale=1);
+// Detile already-ordered RGBA8 guest memory into a single-level native texture.
+// The offset buffer contains one validated word offset per output texel.
+bool DetileGuestColor(void* device, void* queue, void* guest_buffer, uint32_t base,
+                      void* offsets, void* destination, bool swap_endian, std::string& error);
+void WarmupGuestColorDetile(void* device);
 // LOAD/STORE preserves every texel/sample and aspect outside the selected rect.
 bool FillRect(void* device, void* queue, void* texture, Rect rect,
               const std::array<float,4>& color, bool depth, float z,

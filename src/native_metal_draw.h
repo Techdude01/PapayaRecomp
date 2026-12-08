@@ -174,6 +174,9 @@ void ClearGuestMemoryOwnership();
 
 void InvalidateTextureCacheRange(uint32_t address, uint32_t size);
 void ClearTextureCache();
+namespace recipes { struct Pipeline; }
+bool WarmupMetalFunctions(void* device, const TranslatedPair& shaders);
+bool WarmupMetalPipeline(void* device, const recipes::Pipeline& recipe, const TranslatedPair& shaders);
 void WarmupPsoBinaryArchive(void* device_ptr);
 
 void RecordRenderTargetAudit(const char* kind, uint32_t guest_addr, uint32_t guest_w,

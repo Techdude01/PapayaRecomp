@@ -1,4 +1,5 @@
 #include "native_metal_draw.h"
+#include "native_metal_recipes.h"
 #include "native_metal_scale.h"
 #include "native_metal_timing.h"
 #include "native_metal_submission.h"
@@ -48,25 +49,62 @@ namespace {
 // Its 25-slot order was converted into the existing MSC shaders.
 enum Slot:uint32_t{kSrv0,kSrv1,kSrv2,kSrv3,kSrv10,kUav0,kUav1,kUav2,kUav3,kSampler0,kSystem,kFloatVertex,kBoolLoop,kFetchVertex,kIndicesVertex,kFloatHull,kFetchHull,kIndicesHull,kFloatDomain,kFetchDomain,kIndicesDomain,kFloatPixel,kFetchPixel,kIndicesPixel,kFunctionConstants,kSlotCount};
 static_assert(kUav0==5&&kSystem==10&&kFloatPixel==21&&kSlotCount==25);
-id<MTLFunction> Function(id<MTLDevice> d,const std::vector<uint8_t>& lib,MTLFunctionType type,std::string& e){
- dispatch_data_t data=dispatch_data_create(lib.data(),lib.size(),nullptr,DISPATCH_DATA_DESTRUCTOR_DEFAULT);NSError* n=nil;
- auto library=[d newLibraryWithData:data error:&n];if(!library){e=std::string("Metal library load error: ")+(n.localizedDescription.UTF8String?:"unknown");return nil;}
- id<MTLFunction> found=nil;for(NSString* name in library.functionNames){auto f=[library newFunctionWithName:name];if(f.functionType==type){if(found){e="ambiguous translated Metal library";return nil;}found=f;}}
- if(!found)e="translated library missing expected stage";return found;
+id<MTLFunction> Function(id<MTLDevice> device, const std::vector<uint8_t>& bytes, MTLFunctionType stage,
+                         std::string& error) {
+  using Key = std::tuple<void*, uint64_t, MTLFunctionType>;
+  struct Entry {
+    std::mutex mutex;
+    id<MTLFunction> function = nil;
+  };
+  static std::mutex mutex;
+  static std::map<Key, Entry> functions;
+  const Key key{(__bridge void*)device, XXH3_64bits(bytes.data(), bytes.size()), stage};
+  Entry* entry;
+  {
+    std::lock_guard lock(mutex);
+    entry = &functions[key];
+  }
+  std::lock_guard lock(entry->mutex);
+  if (entry->function) return entry->function;
+
+  dispatch_data_t data =
+      dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  NSError* err = nil;
+  auto library = [device newLibraryWithData:data error:&err];
+  if (!library) {
+    error =
+        std::string("Metal library load error: ") + (err.localizedDescription.UTF8String ?: "unknown");
+    return nil;
+  }
+  id<MTLFunction> found = nil;
+  for (NSString* name in library.functionNames) {
+    auto function = [library newFunctionWithName:name];
+    if (function.functionType != stage) continue;
+    if (found) {
+      error = "ambiguous translated Metal library";
+      return nil;
+    }
+    found = function;
+  }
+  if (!found) error = "translated library missing expected stage";
+  entry->function = found;
+  return found;
 }
 struct PsoBinaryArchiveCache {
-  std::mutex mutex;
+  std::mutex init_mutex;
+  std::atomic<bool> initialized{false};
+  bool loaded_archive = false;
+  std::set<recipes::Pipeline> recorded;  // Accessed only on io_queue.
   id<MTLDevice> device = nil;
   id<MTLBinaryArchive> archive = nil;
   std::filesystem::path cache_path;
   uint32_t pending_adds = 0;
   uint32_t total_adds = 0;
-  bool atexit_registered = false;
   dispatch_queue_t io_queue = nil;
 
   PsoBinaryArchiveCache() {
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     io_queue = dispatch_queue_create("com.papaya.metal.pso_archive", attr);
   }
 
@@ -77,7 +115,7 @@ struct PsoBinaryArchiveCache {
 
   dispatch_queue_t Queue() const { return io_queue; }
 
-  void FlushLocked() {
+  void Flush() {
     if (!archive || pending_adds == 0 || cache_path.empty()) return;
     @autoreleasepool {
       std::error_code ec;
@@ -87,7 +125,7 @@ struct PsoBinaryArchiveCache {
       NSError* err = nil;
       if ([archive serializeToURL:tmp_url error:&err]) {
         std::filesystem::rename(tmp, cache_path, ec);
-        pending_adds = 0;
+        if (!ec) pending_adds = 0;
       } else {
         std::filesystem::remove(tmp, ec);
       }
@@ -98,14 +136,14 @@ struct PsoBinaryArchiveCache {
     auto& inst = Instance();
     if (!inst.io_queue) return;
     dispatch_sync(inst.io_queue, ^{
-      std::lock_guard<std::mutex> lock(inst.mutex);
-      inst.FlushLocked();
+      inst.Flush();
     });
   }
 
   id<MTLBinaryArchive> EnsureArchive(id<MTLDevice> d) {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (archive && device == d) return archive;
+    if (initialized.load(std::memory_order_acquire)) return device == d ? archive : nil;
+    std::lock_guard lock(init_mutex);
+    if (initialized.load(std::memory_order_relaxed)) return device == d ? archive : nil;
     if (!d) return nil;
     const char* home = std::getenv("HOME");
     if (!home || !*home) return nil;
@@ -117,33 +155,47 @@ struct PsoBinaryArchiveCache {
     }
     NSError* err = nil;
     archive = [d newBinaryArchiveWithDescriptor:desc error:&err];
+    loaded_archive = archive && desc.url;
     if (!archive && desc.url != nil) {
       desc.url = nil;
       err = nil;
       archive = [d newBinaryArchiveWithDescriptor:desc error:&err];
     }
     device = d;
-    pending_adds = 0;
-    if (!atexit_registered) {
-      atexit_registered = true;
-      std::atexit(&AtExitFlush);
-    }
+    std::atexit(&AtExitFlush);
+    initialized.store(true, std::memory_order_release);
     return archive;
   }
 
-  void RecordPipeline(id<MTLDevice> d, MTLRenderPipelineDescriptor* pd) {
-    if (!d || !pd || !io_queue) return;
+  id<MTLRenderPipelineState> CreatePipeline(id<MTLDevice> d, MTLRenderPipelineDescriptor* pd,
+                                            recipes::Pipeline key, NSError** error) {
+    if (auto binary = EnsureArchive(d)) {
+      pd.binaryArchives = @[ binary ];
+      if (loaded_archive) {
+        auto hit = [d newRenderPipelineStateWithDescriptor:pd
+                                                   options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                reflection:nullptr
+                                                     error:nullptr];
+        if (hit) return hit;
+      }
+    }
+    auto pipeline = [d newRenderPipelineStateWithDescriptor:pd error:error];
+    if (pipeline && pd.binaryArchives.count) RecordPipeline(pd, key);
+    return pipeline;
+  }
+
+  void RecordPipeline(MTLRenderPipelineDescriptor* pd, recipes::Pipeline key) {
     MTLRenderPipelineDescriptor* pd_copy = [pd copy];
     if (!pd_copy) return;
     dispatch_async(io_queue, ^{
-      std::lock_guard<std::mutex> lock(mutex);
-      if (!archive || device != d) return;
+      if (recorded.contains(key)) return;
       NSError* err = nil;
       if ([archive addRenderPipelineFunctionsWithDescriptor:pd_copy error:&err]) {
+        recorded.insert(key);
         ++pending_adds;
         ++total_adds;
         if (total_adds <= 4 || pending_adds >= 16) {
-          FlushLocked();
+          Flush();
         }
       }
     });
@@ -1631,9 +1683,155 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
 }
 bool Op(x::BlendOp o,MTLBlendOperation& out,std::string& e){switch(o){case x::BlendOp::kAdd:out=MTLBlendOperationAdd;return true;case x::BlendOp::kSubtract:out=MTLBlendOperationSubtract;return true;case x::BlendOp::kMin:out=MTLBlendOperationMin;return true;case x::BlendOp::kMax:out=MTLBlendOperationMax;return true;case x::BlendOp::kRevSubtract:out=MTLBlendOperationReverseSubtract;return true;default:e="blend op unsupported";return false;}}
 namespace {
+struct PipelineKey {
+  void* device;
+  uint64_t vh, vmod, ph, pmod;
+  uint32_t color_fmt, write_mask, blend_val, depth_fmt, sample_count, render_scale;
+  uint32_t flags;
+  uint32_t padding = 0;
+  recipes::Pipeline Recipe() const {
+    return {vh,        vmod,      ph,           pmod,         color_fmt, write_mask,
+            blend_val, depth_fmt, sample_count, render_scale, flags};
+  }
+  bool operator==(const PipelineKey& o) const noexcept {
+    return std::memcmp(this, &o, sizeof(PipelineKey)) == 0;
+  }
+};
+static_assert(std::has_unique_object_representations_v<PipelineKey>);
+struct PipelineKeyHash {
+  size_t operator()(const PipelineKey& k) const noexcept {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < sizeof(PipelineKey); ++i) {
+      h ^= p[i];
+      h *= 0x100000001b3ULL;
+    }
+    return static_cast<size_t>(h);
+  }
+};
+static std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> s_pipeline_cache;
+static std::mutex s_pso_mutex;
+
+id<MTLRenderPipelineState> GetGuestPipeline(id<MTLDevice> d, const PipelineKey& pso_key,
+                                            const TranslatedPair& shaders, std::string& e) {
+  struct LocalPsoSlot {
+    size_t hash = 0;
+    PipelineKey key{};
+    void* ptr = nullptr;
+  };
+  static thread_local std::array<LocalPsoSlot, 64> s_tls_pso{};
+  static thread_local size_t last_slot = 0;
+  const auto& previous = s_tls_pso[last_slot];
+  const bool previous_hit = previous.ptr && previous.key == pso_key;
+  const size_t pso_hash = previous_hit ? previous.hash : PipelineKeyHash{}(pso_key);
+  last_slot = pso_hash & 63;
+  auto& tls_slot = s_tls_pso[last_slot];
+  id<MTLRenderPipelineState> pipeline = nil;
+  if (previous_hit || (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key)) {
+    pipeline = (__bridge id<MTLRenderPipelineState>)tls_slot.ptr;
+  } else {
+    std::lock_guard<std::mutex> lock(s_pso_mutex);
+    auto it = s_pipeline_cache.find(pso_key);
+    if (it != s_pipeline_cache.end()) {
+      pipeline = it->second;
+      tls_slot = {pso_hash, pso_key, (__bridge void*)pipeline};
+    }
+  }
+  if (!pipeline) {
+    auto vf = Function(d, shaders.vertex_metallib, MTLFunctionTypeVertex, e);
+    if (!vf) return nil;
+    id<MTLFunction> pf = nil;
+    if (pso_key.flags & 1) {
+      pf = Function(d, shaders.pixel_metallib, MTLFunctionTypeFragment, e);
+      if (!pf) return nil;
+    }
+    if (pso_key.flags & 8) {
+      NSError* error = nil;
+      auto lib = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; fragment "
+                                         @"float4 coverage_pixel(){return float4(1);}"
+                                 options:nil
+                                   error:&error];
+      if (!lib) {
+        e = "coverage fragment compilation failed";
+        return nil;
+      }
+      pf = [lib newFunctionWithName:@"coverage_pixel"];
+    }
+    auto pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = vf;
+    if (GetNativeMetalSettings().capture_gameplay_frame.Get())
+      pd.label = [NSString stringWithFormat:@"Guest VS %016llx PS %016llx",
+                                            static_cast<unsigned long long>(pso_key.vh),
+                                            static_cast<unsigned long long>(pso_key.ph)];
+    if (pf) pd.fragmentFunction = pf;
+    if (pso_key.color_fmt) {
+      pd.colorAttachments[0].pixelFormat = MTLPixelFormat(pso_key.color_fmt);
+      pd.colorAttachments[0].writeMask = MTLColorWriteMask(pso_key.write_mask);
+      if (pso_key.flags & 2) {
+        reg::RB_BLENDCONTROL blend{};
+        blend.value = pso_key.blend_val;
+        auto c = pd.colorAttachments[0];
+        c.blendingEnabled = YES;
+        c.sourceRGBBlendFactor = Factor(blend.color_srcblend, false, e);
+        c.destinationRGBBlendFactor = Factor(blend.color_destblend, false, e);
+        c.sourceAlphaBlendFactor = Factor(blend.alpha_srcblend, true, e);
+        c.destinationAlphaBlendFactor = Factor(blend.alpha_destblend, true, e);
+        MTLBlendOperation o;
+        if (!Op(blend.color_comb_fcn, o, e)) return nil;
+        c.rgbBlendOperation = o;
+        if (!Op(blend.alpha_comb_fcn, o, e)) return nil;
+        c.alphaBlendOperation = o;
+        if (!e.empty()) return nil;
+      }
+    }
+    if (pso_key.depth_fmt) {
+      pd.depthAttachmentPixelFormat = MTLPixelFormat(pso_key.depth_fmt);
+      pd.stencilAttachmentPixelFormat = MTLPixelFormat(pso_key.depth_fmt);
+    }
+    pd.rasterSampleCount = pso_key.sample_count;
+    pd.alphaToCoverageEnabled = (pso_key.flags & 4) != 0;
+    timing::Scope pipeline_timing(timing::PipelineCreate);
+    NSError* n = nil;
+    pipeline = PsoBinaryArchiveCache::Instance().CreatePipeline(d, pd, pso_key.Recipe(), &n);
+    pipeline_timing.Stop();
+    if (!pipeline) {
+      e = std::string("Metal pipeline creation error: ") +
+          (n.localizedDescription.UTF8String ?: "unknown");
+      return nil;
+    }
+    recipes::RecordPipeline(pso_key.Recipe());
+    std::lock_guard<std::mutex> lock(s_pso_mutex);
+    pipeline = s_pipeline_cache.emplace(pso_key, pipeline).first->second;
+    tls_slot = {pso_hash, pso_key, (__bridge void*)pipeline};
+  }
+  return pipeline;
+}
+}  // namespace
+
+bool WarmupMetalFunctions(void* device, const TranslatedPair& shaders) {
+  @autoreleasepool {
+    id<MTLDevice> d = (__bridge id<MTLDevice>)device;
+    std::string error;
+    return Function(d, shaders.vertex_metallib, MTLFunctionTypeVertex, error) &&
+           (!shaders.pixel_present ||
+            Function(d, shaders.pixel_metallib, MTLFunctionTypeFragment, error));
+  }
+}
+
+bool WarmupMetalPipeline(void* device, const recipes::Pipeline& recipe, const TranslatedPair& shaders) {
+  @autoreleasepool {
+    PipelineKey key{device,           recipe.vh,           recipe.vmod,         recipe.ph,
+                    recipe.pmod,      recipe.color_fmt,    recipe.write_mask,   recipe.blend_val,
+                    recipe.depth_fmt, recipe.sample_count, recipe.render_scale, recipe.flags};
+    std::string error;
+    return GetGuestPipeline((__bridge id<MTLDevice>)device, key, shaders, error) != nil;
+  }
+}
+namespace {
 MTLCompareFunction MapCompareFunction(x::CompareFunction f) {
-  switch(f) {
-    case x::CompareFunction::kNever: return MTLCompareFunctionNever;
+  switch (f) {
+    case x::CompareFunction::kNever:
+      return MTLCompareFunctionNever;
     case x::CompareFunction::kLess: return MTLCompareFunctionLess;
     case x::CompareFunction::kEqual: return MTLCompareFunctionEqual;
     case x::CompareFunction::kLessEqual: return MTLCompareFunctionLessEqual;
@@ -1703,7 +1901,7 @@ id<MTLDepthStencilState> GetDepthStencilState(id<MTLDevice> d,const x::RegisterF
   }
   return state;
 }
-}
+}  // namespace
 // Persistent zero-copy Metal buffer mapped over guest physical memory.
 // Synchronous draw execution means guest memory is consistent during the command.
 struct DrawResourceSlot {
@@ -1792,6 +1990,55 @@ id<MTLBuffer> GetSharedGuestMemoryBuffer(id<MTLDevice> d, const uint8_t* memory)
                length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
   return buffer;
 }
+static id<MTLTexture> DetilePendingPartialResolve(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                                 const uint8_t* memory, const x::TextureFetch& fetch,
+                                                 uint32_t width, uint32_t height, uint32_t base,
+                                                 uint32_t pitch_bytes, uint32_t extent) {
+  if (fetch.dimension != x::DataDimension::k2DOrStacked || fetch.stacked ||
+      width > 1024 || height > 1024 || pitch_bytes % 4 || pitch_bytes / 4 < width ||
+      uint64_t(base) + extent > (512ull << 20) ||
+      (fetch.endianness != x::Endian::kNone && fetch.endianness != x::Endian::k8in32) ||
+      !active_submission->HasPendingGuestWrite(base, extent)) return nil;
+
+  // Derive addresses with the same SDK tiling function as the CPU decode.
+  using Key = std::tuple<void*, uint32_t, uint32_t, uint32_t, uint32_t>;
+  static std::map<Key, id<MTLBuffer>> offset_cache;
+  const Key key{(__bridge void*)device, width, height, pitch_bytes, extent};
+  auto found = offset_cache.find(key);
+  id<MTLBuffer> offset_buffer;
+  if (found != offset_cache.end()) {
+    offset_buffer = found->second;
+  } else {
+    offset_buffer = [device newBufferWithLength:size_t(width) * height * sizeof(uint32_t)
+                                        options:MTLResourceStorageModeShared];
+    if (!offset_buffer) return nil;
+    auto* offsets = static_cast<uint32_t*>(offset_buffer.contents);
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t column = 0; column < width; ++column) {
+        const uint32_t offset = x::GetTiledOffset2D(column, y, pitch_bytes / 4, 2);
+        if ((offset & 3) || uint64_t(offset) + 4 > extent) return nil;
+        offsets[size_t(y) * width + column] = offset / 4;
+      }
+    }
+    if (offset_cache.size() >= 8) offset_cache.clear();
+    offset_cache.emplace(key, offset_buffer);
+  }
+  auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:width height:height mipmapped:NO];
+  desc.storageMode = MTLStorageModePrivate;
+  desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+  auto texture = [device newTextureWithDescriptor:desc];
+  auto guest = active_submission->GuestMemoryBuffer(device, memory);
+  std::string error;
+  if (!texture || !DetileGuestColor((__bridge void*)device, (__bridge void*)queue,
+                                     (__bridge void*)guest, base, (__bridge void*)offset_buffer,
+                                     (__bridge void*)texture, fetch.endianness == x::Endian::k8in32,
+                                     error)) return nil;
+  timing::CountAllocation();
+  if (timing::active) ++timing::active->counters.gpu_partial_resolve_detiles;
+  return texture;
+}
+
 void* PrepareResolvedSampling(void* dp,void* qp,const ResolvedTexture& producer,
                               uint32_t w,uint32_t h,std::string& error){
   auto d=(__bridge id<MTLDevice>)dp;auto q=(__bridge id<MTLCommandQueue>)qp;
@@ -1996,18 +2243,38 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  const TranslatedPair& shaders=*shaders_ptr;
  const bool allow_invalid = active_submission ? active_submission->allow_invalid_texture_fetches
                                                : GetXenosBoolSetting("gpu.xenos.allow_invalid_fetch_constants", true);
+ std::array<id<MTLTexture>, 32> detiled_fetches{};
  if(active_submission && !active_submission->guest_writes.empty()){
+   const auto& settings = GetNativeMetalSettings();
+   const bool gpu_detile = !debug_evidence && !verify_pixels && settings.texture_dump_dir.Get().empty() &&
+       !settings.hd_pack_sync.Get();
    auto prepare_fetch=[&](uint32_t slot)->bool{
+     if (detiled_fetches[slot]) return true;
      const auto f=regs.GetTextureFetch(slot);
      if((f.type!=x::FetchConstantType::kTexture &&
         !(f.type==x::FetchConstantType::kInvalidTexture && allow_invalid)) || !f.base_address)return true;
      const uint32_t w=f.size_2d.width+1,h=f.size_2d.height+1;
-     for(const auto& r:resolved)if(r.address==(uint32_t(f.base_address)<<12) && r.format==uint32_t(f.format) &&
-       r.endian==uint32_t(f.endianness) && r.width>=w && r.height>=h && r.HasCompleteCoverage(w,h) &&
-       (uint32_t(f.pitch)<<5)==r.width && f.tiled && !(f.mip_address && f.mip_max_level))return true;
+     bool partial = false;
+     for (const auto& r : resolved) {
+       if (r.address != (uint32_t(f.base_address) << 12) || r.format != uint32_t(f.format) ||
+           r.endian != uint32_t(f.endianness) || r.width < w || r.height < h ||
+           (uint32_t(f.pitch) << 5) != r.width || !f.tiled || (f.mip_address && f.mip_max_level)) {
+         continue;
+       }
+       if (r.HasCompleteCoverage(w, h)) return true;
+       partial |= r.texture && !r.dirty_by_cpu && !r.ram_scatter_pending;
+     }
      uint32_t wm,hm,dm,bp,mp,mn,mx;
      x::GetSubresourcesFromFetchConstant(f,&wm,&hm,&dm,&bp,&mp,&mn,&mx);
      auto layout=x::GetGuestTextureLayout(f.dimension,f.pitch,wm+1,hm+1,1,f.tiled,f.format,f.packed_mips,true,mx);
+     // Partial resolves contain GPU-produced pixels. Static HD assets use the regular loader.
+     if (gpu_detile && partial && f.format == x::TextureFormat::k_8_8_8_8 && !dm && !mn && !mx &&
+         bp && wm + 1 == w && hm + 1 == h && layout.packed_level != 0) {
+       detiled_fetches[slot] = DetilePendingPartialResolve(
+           d, q, memory, f, w, h, bp << 12, layout.base.row_pitch_bytes,
+           layout.base.level_data_extent_bytes);
+       if (detiled_fetches[slot]) return true;
+     }
      if(!active_submission->EnsureGuestMemoryReady(uint64_t(bp)<<12,layout.base.level_data_extent_bytes,e))return false;
      uint64_t extent=0;
      for(uint32_t l=1;l<=mx;++l){auto stored=l>=layout.packed_level?layout.packed_level:l;
@@ -2429,7 +2696,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      view_format=MTLPixelFormatR8Unorm;
    } else if(fetch.format==x::TextureFormat::k_8_8_8_8){
      if(!source){
-       if(!GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue,nil,false,&this_hd_replaced))return false;
+       guest_texture = detiled_fetches[fetch_idx];
+       if(!guest_texture && !GuestTexture(d,memory,fetch,resolved,dir,guest_texture,view_levels,guest_texture_json,e,debug_evidence,upload_queue,nil,false,&this_hd_replaced))return false;
        view_format=guest_texture.pixelFormat;
        // One-time lazy seed: if a GPU-resident partial RGBA8 resolve was rejected only
        // for incomplete coverage, seed its backing from the already-decoded guest texture
@@ -3079,31 +3347,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
 
  // Key PSOs by device, translated programs, attachment formats, sample count, color write mask, blend, and alpha-to-coverage.
  timing::Scope bind_timing(timing::ResourceResidencyBind);
- struct PipelineKey {
-   void* device;
-   uint64_t vh, vmod, ph, pmod;
-   uint32_t color_fmt, write_mask, blend_val, depth_fmt, sample_count, render_scale;
-   uint32_t flags;
-   uint32_t padding = 0;
-   bool operator==(const PipelineKey& o) const noexcept {
-     return std::memcmp(this, &o, sizeof(PipelineKey)) == 0;
-   }
- };
- static_assert(std::has_unique_object_representations_v<PipelineKey>);
- struct PipelineKeyHash {
-   size_t operator()(const PipelineKey& k) const noexcept {
-     const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
-     uint64_t h = 0xcbf29ce484222325ULL;
-     for (size_t i = 0; i < sizeof(PipelineKey); ++i) {
-       h ^= p[i];
-       h *= 0x100000001b3ULL;
-     }
-     return static_cast<size_t>(h);
-   }
- };
- static std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> s_pipeline_cache;
- static std::mutex s_pso_mutex;
-
  const bool drop_fragment = (write_mask == MTLColorWriteMaskNone) && !coverage_only &&
      shaders.pixel_present && shaders.pixel_early_z_safe &&
      !shaders.pixel_writes_depth &&
@@ -3124,68 +3367,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  pso_key.render_scale = render_scale;
  pso_key.flags = (effective_pixel ? 1u : 0u) | (blend_on ? 2u : 0u) |
                  (color_control.alpha_to_mask_enable ? 4u : 0u) | (coverage_only ? 8u : 0u);
- struct LocalPsoSlot { size_t hash = 0; PipelineKey key{}; void* ptr = nullptr; };
- static thread_local std::array<LocalPsoSlot, 64> s_tls_pso{};
- static thread_local size_t last_slot = 0;
- const auto& previous = s_tls_pso[last_slot];
- const bool previous_hit = previous.ptr && previous.key == pso_key;
- const size_t pso_hash = previous_hit ? previous.hash : PipelineKeyHash{}(pso_key);
- last_slot = pso_hash & 63;
- auto& tls_slot = s_tls_pso[last_slot];
- id<MTLRenderPipelineState> pipeline = nil;
- if (previous_hit || (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key)) {
-   pipeline = (__bridge id<MTLRenderPipelineState>)tls_slot.ptr;
- } else {
-   std::lock_guard<std::mutex> lock(s_pso_mutex);
-   auto it = s_pipeline_cache.find(pso_key);
-   if (it != s_pipeline_cache.end()) {
-     pipeline = it->second;
-     tls_slot = {pso_hash, pso_key, (__bridge void*)pipeline};
-   }
- }
- if (!pipeline) {
-   auto vf=Function(d,shaders.vertex_metallib,MTLFunctionTypeVertex,e);if(!vf)return false;
-   id<MTLFunction> pf=nil;
-   if(effective_pixel){
-     pf=Function(d,shaders.pixel_metallib,MTLFunctionTypeFragment,e);if(!pf)return false;
-   }
-    if(coverage_only){
-      NSError* error=nil;auto lib=[d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; fragment float4 coverage_pixel(){return float4(1);}" options:nil error:&error];
-      if(!lib){e="coverage fragment compilation failed";return false;}pf=[lib newFunctionWithName:@"coverage_pixel"];
-    }
-   auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=vf;
-   if (GetNativeMetalSettings().capture_gameplay_frame.Get())
-     pd.label = [NSString stringWithFormat:@"Guest VS %016llx PS %016llx",
-                 static_cast<unsigned long long>(vh),static_cast<unsigned long long>(ph)];
-   if(pf)pd.fragmentFunction=pf;
-   if(target){
-     pd.colorAttachments[0].pixelFormat=target.pixelFormat;
-     pd.colorAttachments[0].writeMask=write_mask;
-     if(blend_on){
-       auto c=pd.colorAttachments[0];c.blendingEnabled=YES;
-       c.sourceRGBBlendFactor=Factor(blend.color_srcblend,false,e);c.destinationRGBBlendFactor=Factor(blend.color_destblend,false,e);
-       c.sourceAlphaBlendFactor=Factor(blend.alpha_srcblend,true,e);c.destinationAlphaBlendFactor=Factor(blend.alpha_destblend,true,e);
-       MTLBlendOperation o;if(!Op(blend.color_comb_fcn,o,e))return false;c.rgbBlendOperation=o;
-       if(!Op(blend.alpha_comb_fcn,o,e))return false;c.alphaBlendOperation=o;if(!e.empty())return false;
-     }
-   }
-   if(depth_target){
-     pd.depthAttachmentPixelFormat=depth_target.pixelFormat;
-     pd.stencilAttachmentPixelFormat=depth_target.pixelFormat;
-   }
-   pd.rasterSampleCount=sample_count;
-   pd.alphaToCoverageEnabled=color_control.alpha_to_mask_enable?YES:NO;
-   if (id<MTLBinaryArchive> bin_arch = PsoBinaryArchiveCache::Instance().EnsureArchive(d)) {
-     pd.binaryArchives = @[bin_arch];
-   }
-   timing::Scope pipeline_timing(timing::PipelineCreate);
-   NSError* n=nil; pipeline=[d newRenderPipelineStateWithDescriptor:pd error:&n]; pipeline_timing.Stop();
-   if(!pipeline){e=std::string("Metal pipeline creation error: ")+(n.localizedDescription.UTF8String?:"unknown");return false;}
-   PsoBinaryArchiveCache::Instance().RecordPipeline(d, pd);
-   std::lock_guard<std::mutex> lock(s_pso_mutex);
-   s_pipeline_cache.emplace(pso_key, pipeline);
-   tls_slot = {pso_hash, pso_key, (__bridge void*)pipeline};
- }
+ id<MTLRenderPipelineState> pipeline = GetGuestPipeline(d, pso_key, shaders, e);
+ if (!pipeline) return false;
  size_t row=target?(target.width*4):0,size=target?(row*target.height):0;
  static id<MTLBuffer> s_draw_before = nil, s_draw_after = nil;
  static size_t s_draw_buf_size = 0;
@@ -3881,23 +4064,15 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
   auto root = bindings.buffer;
   const size_t root_bind_offset = bindings.offset + root_offset;
   if (visibility) std::memset(visibility.contents,0,8);
-  using StencilKey=std::tuple<void*,uint64_t,uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
-  static std::map<StencilKey,id<MTLRenderPipelineState>> s_stencil_pipelines;
-  StencilKey key{(__bridge void*)d,vh,ph,regs.Get<reg::SQ_PROGRAM_CNTL>().value,regs.Get<reg::PA_CL_CLIP_CNTL>().value,regs.Get<reg::RB_SURFACE_INFO>().value,regs.Get<reg::RB_COLORCONTROL>().value,uint32_t(target.pixelFormat),uint32_t(target.sampleCount),render_scale};
-  id<MTLRenderPipelineState> pipeline = s_stencil_pipelines[key];
-  if(!pipeline) {
-    auto vf=Function(d,shaders.vertex_metallib,MTLFunctionTypeVertex,e);if(!vf)return false;
-    auto pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=vf;pd.depthAttachmentPixelFormat=target.pixelFormat;pd.stencilAttachmentPixelFormat=target.pixelFormat;
-    pd.rasterSampleCount=target.sampleCount;
-    if (id<MTLBinaryArchive> bin_arch = PsoBinaryArchiveCache::Instance().EnsureArchive(d)) {
-      pd.binaryArchives = @[bin_arch];
-    }
-    timing::Scope pipeline_timing(timing::PipelineCreate);
-    NSError* n=nil; pipeline=[d newRenderPipelineStateWithDescriptor:pd error:&n]; pipeline_timing.Stop();
-    if(!pipeline){e="stencil pipeline creation failed: "+std::string(n.localizedDescription.UTF8String?:"unknown");return false;}
-    PsoBinaryArchiveCache::Instance().RecordPipeline(d, pd);
-    s_stencil_pipelines[key] = pipeline;
-  }
+  PipelineKey stencil_key{};
+  stencil_key.device = (__bridge void*)d;
+  stencil_key.vh = vh;
+  stencil_key.vmod = shaders.vertex_modification;
+  stencil_key.depth_fmt = uint32_t(target.pixelFormat);
+  stencil_key.sample_count = uint32_t(target.sampleCount);
+  stencil_key.render_scale = render_scale;
+  auto pipeline = GetGuestPipeline(d, stencil_key, shaders, e);
+  if (!pipeline) return false;
   static constexpr MTLStencilOperation ops[]={MTLStencilOperationKeep,MTLStencilOperationZero,MTLStencilOperationReplace,MTLStencilOperationIncrementClamp,MTLStencilOperationDecrementClamp,MTLStencilOperationInvert,MTLStencilOperationIncrementWrap,MTLStencilOperationDecrementWrap};
   static std::map<std::tuple<void*,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,id<MTLDepthStencilState>> s_stencil_states;
   auto ds_idx=std::make_tuple((__bridge void*)d,uint32_t(masks.stencilmask),uint32_t(masks.stencilwritemask),uint32_t(depth.stencilfail),uint32_t(depth.stencilzfail),uint32_t(depth.stencilzpass));
@@ -4283,3 +4458,5 @@ void FlushUpscaleAuditIfConfigured() {
   }
 }
 }
+
+#include "native_metal_warmup_impl.h"

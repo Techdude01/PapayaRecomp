@@ -133,14 +133,15 @@ struct GuestExecutor::Impl {
   }
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
-  uint32_t SurfaceScale(const GuestSurface& s) const {
-    if (s.depth && s.width == 1024 && s.height == 1024) {
-      const uint32_t override_scale = GetNativeMetalSettings().shadow_scale.Get();
-      if (override_scale == 0) {
-        return render_scale == 1 ? 1u : (render_scale == RenderScale::k1_5x ? RenderScale::k1_5x : 2u);
-      }
-      return RenderScale{override_scale}.Supported() ? override_scale : 1u;
+  uint32_t ShadowMapScale() const {
+    const uint32_t override_scale = GetNativeMetalSettings().shadow_scale.Get();
+    if (override_scale == 0) {
+      return render_scale == 1 ? 1u : (render_scale == RenderScale::k1_5x ? RenderScale::k1_5x : 2u);
     }
+    return RenderScale{override_scale}.Supported() ? override_scale : 1u;
+  }
+  uint32_t SurfaceScale(const GuestSurface& s) const {
+    if (s.depth && s.width == 1024 && s.height == 1024) return ShadowMapScale();
     if (fast_path && !retain_all && GetNativeMetalSettings().native_small_targets.Get() &&
         s.width == 320 && s.height == 180) return 1;
     return render_scale;
@@ -542,6 +543,7 @@ fragment half4 light_fragment(float4 position [[position]],
       {"flushes_sync",frame_timing.flushes_sync},{"flushes_async",frame_timing.flushes_async},{"flushes_ring_wrap",frame_timing.flushes_ring_wrap},{"draws_deferred",frame_timing.draws_deferred},{"draws_synchronous",frame_timing.draws_synchronous},
       {"counters", {
         {"pending_gpu_fallback_syncs",frame_timing.counters.pending_gpu_fallback_syncs},
+        {"gpu_partial_resolve_detiles",frame_timing.counters.gpu_partial_resolve_detiles},
         {"direct_single_color_resolves",frame_timing.counters.direct_single_color_resolves},
         {"resolve_crop_blits",frame_timing.counters.resolve_crop_blits},
         {"resolve_crop_bytes",frame_timing.counters.resolve_crop_bytes},
@@ -2593,6 +2595,17 @@ bool GuestExecutor::SetRenderScale(uint32_t scale,std::string& error){
   impl_->render_scale=scale;impl_->RefreshFrameSettings();return true;
 }
 uint32_t GuestExecutor::GetRenderScale() const{return impl_->render_scale;}
+std::vector<uint32_t> GuestExecutor::GetShaderReplayScales() const {
+  std::vector<uint32_t> scales{impl_->render_scale};
+  const uint32_t shadow = impl_->ShadowMapScale();
+  if (shadow != impl_->render_scale) scales.push_back(shadow);
+  const auto& settings = GetNativeMetalSettings();
+  if (impl_->render_scale != 1 && shadow != 1 && impl_->fast_path && !impl_->retain_all &&
+      (settings.native_small_targets.Get() || settings.half_res_lights.Get())) {
+    scales.push_back(1);
+  }
+  return scales;
+}
 
 void GuestExecutor::SetDeferColorResolve(bool defer){impl_->defer_color_resolve=defer;}
 void GuestExecutor::SetGpuCensusEnabled(bool enabled){impl_->census->SetEnabled(enabled);}

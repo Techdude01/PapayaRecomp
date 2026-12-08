@@ -64,6 +64,7 @@ class GuestExecutor {
   // Fixed at startup before any command. Guest memory stays at guest resolution.
   bool SetRenderScale(uint32_t scale,std::string& error);
   uint32_t GetRenderScale() const;
+  std::vector<uint32_t> GetShaderReplayScales() const;
   void SetDeferColorResolve(bool defer);
   void SetGpuCensusEnabled(bool enabled);
   bool IsGpuCensusEnabled() const;

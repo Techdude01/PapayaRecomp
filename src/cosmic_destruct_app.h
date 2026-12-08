@@ -52,7 +52,9 @@
 #include "settings_launch_overrides.h"
 
 namespace cosmic::metal {
-void WarmupShaderCacheAsync();
+void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
+                          const std::vector<uint32_t>& scales);
+void FlushMetalWarmupWrites();
 void WarmupPsoBinaryArchive(void* device_ptr);
 }  // namespace cosmic::metal
 
@@ -148,6 +150,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
     save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     StopMetalProducer();
+    FinishShaderWarmup();
     REX_SETTINGS().Unregister(cosmic_settings_);
   }
 
@@ -170,6 +173,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
     if (game_.hooks.print_high_fps_fixes_summary) {
       game_.hooks.print_high_fps_fixes_summary();
     }
+    FinishShaderWarmup();
     metal_memory_watch_.Reset();
     metal_write_listener_.reset();
     metal_guest_.SetCpuWriteWatch({});
@@ -1249,8 +1253,11 @@ class CosmicDestructApp : public rex::app::TitleApp {
           std::string(game_.window_prefix) + " — experimental authentic Metal (fail-closed)";
       cosmic::launcher::SetWindowTitle(ns_window, window_title.c_str());
       REXLOG_INFO("[METAL_GUEST] synthetic=false device={}", metal_backend_.device_name());
-      cosmic::metal::WarmupShaderCacheAsync();
       cosmic::metal::WarmupPsoBinaryArchive(metal_backend_.borrowed_device());
+      metal_warmup_ = std::thread(cosmic::metal::RunMetalShaderWarmup,
+                                 metal_backend_.borrowed_device(),
+                                 GetTitleRuntime().GetTitlePaths().game_root.Get(),
+                                 metal_guest_.GetShaderReplayScales());
     }
 
     if (ReadBoolSetting("nxr.enabled", false)) {
@@ -1339,6 +1346,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
   void OnShutdown() override {
     GetExternalExecutorGate().shutting_down.store(true, std::memory_order_release);
+    FinishShaderWarmup();
     save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     metal_memory_watch_.Reset();
@@ -1909,6 +1917,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
   bool metal_guest_selected_ = false;
   // Declared before metal_guest_ so ~CosmicDestructApp() destroys metal_guest_
   // (draining Metal work) while metal_backend_'s device/queue are still alive.
+  void FinishShaderWarmup() {
+    if (!metal_warmup_.joinable()) return;
+    metal_warmup_.join();
+    cosmic::metal::FlushMetalWarmupWrites();
+  }
+  std::thread metal_warmup_;
   cosmic::metal::Backend metal_backend_;
   cosmic::metal::GuestExecutor metal_guest_;
   std::unique_ptr<MetalWriteListener> metal_write_listener_;

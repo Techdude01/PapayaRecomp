@@ -3,6 +3,7 @@
 #include "native_metal_submission.h"
 #include "native_metal_scale.h"
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cstring>
 #include <cmath>
 #include <map>
@@ -18,6 +19,38 @@ id<MTLLibrary> Library(id<MTLDevice> d,NSString* source,std::string& e){timing::
 o.fastMathEnabled=YES;
 #pragma clang diagnostic pop
 }auto l=[d newLibraryWithSource:source options:o error:&n];if(!l)e=n.localizedDescription.UTF8String ?: "Metal compilation failed";return l;}
+id<MTLComputePipelineState> GuestColorDetilePipeline(id<MTLDevice> device, std::string& error) {
+  static std::mutex mutex;
+  static id<MTLComputePipelineState> pipeline = nil;
+  std::lock_guard lock(mutex);
+  if (pipeline && pipeline.device == device) return pipeline;
+  NSString* source = @R"(#include <metal_stdlib>
+using namespace metal;
+kernel void detile_guest_rgba(device const uint* guest [[buffer(0)]],
+                              device const uint* offsets [[buffer(1)]],
+                              constant uint& swap_endian [[buffer(2)]],
+                              texture2d<float, access::write> output [[texture(0)]],
+                              uint2 p [[thread_position_in_grid]]) {
+  uint w = output.get_width();
+  if (p.x >= w || p.y >= output.get_height()) return;
+  uint word = guest[offsets[p.y * w + p.x]];
+  if (swap_endian) {
+    word = ((word & 255u) << 24) | ((word & 65280u) << 8) |
+           ((word >> 8) & 65280u) | (word >> 24);
+  }
+  const uint4 channels = (uint4(word) >> uint4(0, 8, 16, 24)) & 255u;
+  output.write(float4(channels) / 255.0f, p);
+}
+)";
+  auto library = Library(device, source, error);
+  if (!library) return nil;
+  NSError* failure = nil;
+  pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"detile_guest_rgba"]
+                                                 error:&failure];
+  if (!pipeline) error = failure.localizedDescription.UTF8String ?: "guest detile pipeline failed";
+  return pipeline;
+}
+
 static id<MTLComputePipelineState> GetReadPipeline(id<MTLDevice> d, bool ms, std::string& e) {
   static id<MTLComputePipelineState> s_single = nil;
   static id<MTLComputePipelineState> s_multi = nil;
@@ -584,6 +617,45 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
  val_timing.Stop();
  return FinishBatchCommand(command,e,defer);
  }
+}
+
+void WarmupGuestColorDetile(void* device) {
+  @autoreleasepool {
+    if (!device) return;
+    std::string error;
+    (void)GuestColorDetilePipeline((__bridge id<MTLDevice>)device, error);
+  }
+}
+
+bool DetileGuestColor(void* dp, void* qp, void* guest_buffer, uint32_t base,
+                      void* offsets, void* destination, bool swap_endian, std::string& error) {
+  auto device = (__bridge id<MTLDevice>)dp;
+  auto queue = (__bridge id<MTLCommandQueue>)qp;
+  auto guest = (__bridge id<MTLBuffer>)guest_buffer;
+  auto offset_buffer = (__bridge id<MTLBuffer>)offsets;
+  auto target = (__bridge id<MTLTexture>)destination;
+  if (!active_submission || !guest || base % 4 || base >= guest.length ||
+      target.pixelFormat != MTLPixelFormatRGBA8Unorm ||
+      offset_buffer.length < target.width * target.height * sizeof(uint32_t)) {
+    return false;
+  }
+  auto pipeline = GuestColorDetilePipeline(device, error);
+  if (!pipeline) return false;
+  auto command = BatchCommand(queue);
+  auto encoder = [command computeCommandEncoder];
+  if (!encoder) return false;
+  encoder.label = @"GuestTexture.DetilePartialResolve";
+  const uint32_t swap = swap_endian;
+  [encoder setComputePipelineState:pipeline];
+  [encoder setBuffer:guest offset:base atIndex:0];
+  [encoder setBuffer:offset_buffer offset:0 atIndex:1];
+  [encoder setBytes:&swap length:sizeof(swap) atIndex:2];
+  [encoder setTexture:target atIndex:0];
+  const NSUInteger rows = std::min<NSUInteger>(8, pipeline.maxTotalThreadsPerThreadgroup / 8);
+  [encoder dispatchThreads:MTLSizeMake(target.width, target.height, 1)
+     threadsPerThreadgroup:MTLSizeMake(8, rows, 1)];
+  [encoder endEncoding];
+  return true;
 }
 
 static id<MTLRenderPipelineState> GetAttachmentsRectPipeline(id<MTLDevice> d,
