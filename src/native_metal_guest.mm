@@ -683,6 +683,7 @@ fragment half4 light_fragment(float4 position [[position]],
   float prev_vp[16] = {};
   TemporalInputs latest_temporal{};
   bool latest_temporal_valid = false;
+  bool latest_frame_was_fmv = false;
 
   static float Halton(uint32_t index, uint32_t base) {
     float f = 1.0f, r = 0.0f;
@@ -2252,6 +2253,8 @@ fragment half4 light_fragment(float4 position [[position]],
         } else {
           has_prev_vp = false;
         }
+        latest_frame_was_fmv = submission.had_planar_video_draw;
+        submission.had_planar_video_draw = false;
         bool displayed=false;
         if(!presenter(f,rgba,front_tex,dir,displayed,error))return false;
         ++present_commands;if(displayed)++presents;
@@ -2765,6 +2768,9 @@ bool GuestExecutor::GetTemporalInputs(TemporalInputs& out) const {
   if (!impl_ || !impl_->latest_temporal_valid) return false;
   out = impl_->latest_temporal;
   return true;
+}
+bool GuestExecutor::LastFrameWasFmv() const {
+  return impl_ && impl_->latest_frame_was_fmv;
 }
 GuestFrameStats GuestExecutor::GetFrameStats() const {
   if(!impl_) return {};

@@ -93,7 +93,8 @@ class Backend {
                            const FrontBuffer* raw_front=nullptr,
                            void* front_texture=nullptr,
                            uint64_t guest_frame_id=UINT64_MAX,
-                           const TemporalInputs* temporal=nullptr);
+                           const TemporalInputs* temporal=nullptr,
+                           double min_present_duration_s=0.0);
   bool WaitForPresentation(uint64_t before_callbacks, std::chrono::milliseconds timeout);
   std::vector<Completion> Poll();
   Stats statistics() const;

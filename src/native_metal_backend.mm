@@ -484,7 +484,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   const std::filesystem::path& capture, std::string& error,
                                   const FrontBuffer* raw_front,
                                   void* front_texture, uint64_t guest_frame_id,
-                                  const TemporalInputs* temporal) {
+                                  const TemporalInputs* temporal,
+                                  double min_present_duration_s) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
       letterbox_rect.size()!=4 ||
       (!capture.empty() && !expected_bgra.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
@@ -508,7 +509,8 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     dispatch_sync(dispatch_get_main_queue(), ^{
       dispatched_res = this->PresentQuad(rgba, source_width, source_height, swizzle, gamma,
                                          letterbox_rect, expected_bgra, capture, error,
-                                         raw_front, front_texture);
+                                         raw_front, front_texture, guest_frame_id, temporal,
+                                         min_present_duration_s);
     });
     return dispatched_res;
   }
@@ -1208,7 +1210,11 @@ kernel void build_temporal_inputs_ms(
       ++book->drawables_in_flight;
       book->last_drawable_submit = std::chrono::steady_clock::now();
     }
-    [command presentDrawable:drawable];
+    if (min_present_duration_s > 0.0) {
+      [command presentDrawable:drawable afterMinimumDuration:min_present_duration_s];
+    } else {
+      [command presentDrawable:drawable];
+    }
     [command commit];
     return SubmitResult::submitted;
   }

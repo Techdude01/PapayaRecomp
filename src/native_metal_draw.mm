@@ -2212,6 +2212,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  static uint32_t s_planar_draw_index = 0;
  uint32_t planar_draw_idx = 0;
  if (planar) {
+   if (active_submission) active_submission->had_planar_video_draw = true;
    if (!defer_draw || !active_submission) {
      planar_draw_idx = 0;
    } else {

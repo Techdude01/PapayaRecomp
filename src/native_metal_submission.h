@@ -245,6 +245,7 @@ struct SubmissionBatch {
   };
   std::array<TemporalMatrixCandidate, 16> temporal_vp_candidates{};
   size_t temporal_vp_count = 0;
+  bool had_planar_video_draw = false;
 
   void ResetTemporalFrame(bool enabled, bool prev_had_depth, uint32_t w, uint32_t h, float jx, float jy) {
     temporal_enabled = enabled;
@@ -256,6 +257,7 @@ struct SubmissionBatch {
     temporal_depth = nil;
     temporal_depth_reversed = false;
     temporal_vp_count = 0;
+    had_planar_video_draw = false;
   }
 
   void RecordTemporalVpCandidate(const float m[16]) {

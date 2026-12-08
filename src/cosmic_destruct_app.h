@@ -856,10 +856,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
                   std::filesystem::create_directories(capture_file.parent_path(), ec);
                 }
               }
+              const double fmv_min_duration =
+                  (metal_guest_.LastFrameWasFmv() && capture_file.empty()) ? 0.0315 : 0.0;
               auto result = metal_backend_.PresentQuad(
                   fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox, bgra,
                   capture_file, error, &front, front_texture, guest_frame,
-                  has_temporal ? &temporal_inputs : nullptr);
+                  has_temporal ? &temporal_inputs : nullptr, fmv_min_duration);
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();

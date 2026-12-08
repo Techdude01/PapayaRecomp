@@ -96,6 +96,7 @@ class GuestExecutor {
   bool Execute(const native_x_renderer::Command&, std::string&);
   void FlushPendingRetirementsIfIdle();
   bool GetTemporalInputs(TemporalInputs& out) const;
+  bool LastFrameWasFmv() const;
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
