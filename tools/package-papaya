@@ -23,6 +23,11 @@ if [[ ! -f "$RES/PapayaIcon.icns" || ! -f "$RES/PapayaInfo.plist" ]]; then
   echo "missing app-resources/PapayaIcon.icns or PapayaInfo.plist" >&2
   exit 1
 fi
+if [[ "${PAPAYA_DEV:-0}" != "1" && -f "$BUILD/CMakeCache.txt" ]] && grep -q '^PAPAYA_ENABLE_BETA_GAMES:BOOL=ON$' "$BUILD/CMakeCache.txt"; then
+  echo "error: $BUILD was configured with PAPAYA_ENABLE_BETA_GAMES=ON, but PAPAYA_DEV!=1." >&2
+  echo "Reconfigure with -DPAPAYA_ENABLE_BETA_GAMES=OFF for a Release build, or pass PAPAYA_DEV=1." >&2
+  exit 1
+fi
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES" "$MACOS/logs"
@@ -100,6 +105,7 @@ fi
 # Ad-hoc codesign with entitlements
 sanitize_rpaths() {
   local bin="$1"
+  local ensure_exec="${2:-1}"
   local rpaths
   rpaths="$(otool -l "$bin" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}')"
   local has_exec_path=0
@@ -111,12 +117,36 @@ sanitize_rpaths() {
       install_name_tool -delete_rpath "$rp" "$bin"
     fi
   done <<< "$rpaths"
-  if [[ "$has_exec_path" -eq 0 ]]; then
+  if [[ "$ensure_exec" -eq 1 && "$has_exec_path" -eq 0 ]]; then
     install_name_tool -add_rpath "@executable_path" "$bin"
   fi
 }
+normalize_deps() {
+  local bin="$1"
+  local deps
+  deps="$(otool -L "$bin" | awk '/^\t/ {print $1}' | grep -E '^(/Users/|/opt/homebrew/)' | sort -u || true)"
+  while IFS= read -r dep; do
+    [[ -z "$dep" ]] && continue
+    local base
+    base="$(basename "$dep")"
+    if [[ -e "$MACOS/$base" ]]; then
+      install_name_tool -change "$dep" "@rpath/$base" "$bin"
+    else
+      echo "error: $bin links unbundled dependency $dep" >&2
+      exit 1
+    fi
+  done <<< "$deps"
+}
+for d in "$MACOS"/*.dylib; do
+  [[ -f "$d" && ! -L "$d" ]] || continue
+  install_name_tool -id "@rpath/$(basename "$d")" "$d"
+  sanitize_rpaths "$d" 0
+  normalize_deps "$d"
+done
 for bin in "$MACOS/papaya" "$MACOS/cosmic_destruct" "$MACOS/vilgax_attacks"; do
-  [[ -f "$bin" ]] && sanitize_rpaths "$bin"
+  [[ -f "$bin" ]] || continue
+  sanitize_rpaths "$bin" 1
+  normalize_deps "$bin"
 done
 
 ENT="$(mktemp)"
