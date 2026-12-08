@@ -51,6 +51,11 @@
 #include "save_history.h"
 #include "settings_launch_overrides.h"
 
+namespace cosmic::metal {
+void WarmupShaderCacheAsync();
+void WarmupPsoBinaryArchive(void* device_ptr);
+}  // namespace cosmic::metal
+
 namespace cosmic {
 
 class CosmicSettings final : public rex::SettingOwner {
@@ -1217,6 +1222,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
           std::string(game_.window_prefix) + " — experimental authentic Metal (fail-closed)";
       cosmic::launcher::SetWindowTitle(ns_window, window_title.c_str());
       REXLOG_INFO("[METAL_GUEST] synthetic=false device={}", metal_backend_.device_name());
+      cosmic::metal::WarmupShaderCacheAsync();
+      cosmic::metal::WarmupPsoBinaryArchive(metal_backend_.borrowed_device());
     }
 
     if (ReadBoolSetting("nxr.enabled", false)) {

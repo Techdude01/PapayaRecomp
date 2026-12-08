@@ -62,11 +62,20 @@ struct PsoBinaryArchiveCache {
   uint32_t pending_adds = 0;
   uint32_t total_adds = 0;
   bool atexit_registered = false;
+  dispatch_queue_t io_queue = nil;
+
+  PsoBinaryArchiveCache() {
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    io_queue = dispatch_queue_create("com.papaya.metal.pso_archive", attr);
+  }
 
   static PsoBinaryArchiveCache& Instance() {
     static PsoBinaryArchiveCache instance;
     return instance;
   }
+
+  dispatch_queue_t Queue() const { return io_queue; }
 
   void FlushLocked() {
     if (!archive || pending_adds == 0 || cache_path.empty()) return;
@@ -83,6 +92,15 @@ struct PsoBinaryArchiveCache {
         std::filesystem::remove(tmp, ec);
       }
     }
+  }
+
+  static void AtExitFlush() {
+    auto& inst = Instance();
+    if (!inst.io_queue) return;
+    dispatch_sync(inst.io_queue, ^{
+      std::lock_guard<std::mutex> lock(inst.mutex);
+      inst.FlushLocked();
+    });
   }
 
   id<MTLBinaryArchive> EnsureArchive(id<MTLDevice> d) {
@@ -106,21 +124,29 @@ struct PsoBinaryArchiveCache {
     }
     device = d;
     pending_adds = 0;
+    if (!atexit_registered) {
+      atexit_registered = true;
+      std::atexit(&AtExitFlush);
+    }
     return archive;
   }
 
   void RecordPipeline(id<MTLDevice> d, MTLRenderPipelineDescriptor* pd) {
-    if (!d || !pd) return;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (!archive || device != d) return;
-    NSError* err = nil;
-    if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:&err]) {
-      ++pending_adds;
-      ++total_adds;
-      if (total_adds <= 4 || pending_adds >= 16) {
-        FlushLocked();
+    if (!d || !pd || !io_queue) return;
+    MTLRenderPipelineDescriptor* pd_copy = [pd copy];
+    if (!pd_copy) return;
+    dispatch_async(io_queue, ^{
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!archive || device != d) return;
+      NSError* err = nil;
+      if ([archive addRenderPipelineFunctionsWithDescriptor:pd_copy error:&err]) {
+        ++pending_adds;
+        ++total_adds;
+        if (total_adds <= 4 || pending_adds >= 16) {
+          FlushLocked();
+        }
       }
-    }
+    });
   }
 };
 MTLBlendFactor Factor(x::BlendFactor f,bool is_alpha,std::string& e){
@@ -449,6 +475,16 @@ void ClearTextureCache() {
   s_texture_views.fill({});
   for (auto& bank : s_planar_texture_banks) bank.clear();
   for (auto& w : s_tex_page_bitmap) w.store(0, std::memory_order_relaxed);
+}
+
+void WarmupPsoBinaryArchive(void* device_ptr) {
+  if (!device_ptr) return;
+  id<MTLDevice> d = (__bridge id<MTLDevice>)device_ptr;
+  dispatch_queue_t q = PsoBinaryArchiveCache::Instance().Queue();
+  if (!q) return;
+  dispatch_async(q, ^{
+    (void)PsoBinaryArchiveCache::Instance().EnsureArchive(d);
+  });
 }
 
 namespace {

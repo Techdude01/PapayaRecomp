@@ -174,6 +174,7 @@ void ClearGuestMemoryOwnership();
 
 void InvalidateTextureCacheRange(uint32_t address, uint32_t size);
 void ClearTextureCache();
+void WarmupPsoBinaryArchive(void* device_ptr);
 
 void RecordRenderTargetAudit(const char* kind, uint32_t guest_addr, uint32_t guest_w,
                              uint32_t guest_h, uint32_t host_w, uint32_t host_h,

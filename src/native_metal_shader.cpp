@@ -17,33 +17,94 @@
 #include <xxhash.h>
 #include <fstream>
 #include <cstdio>
+#include <charconv>
+#include <cstdlib>
+#include <thread>
+#include <unordered_map>
 namespace cosmic::metal {
 namespace rg=rex::gpu;namespace reg=rex::xenos::reg;namespace x=rex::xenos;
 namespace {
+std::filesystem::path ResolveShaderCacheDir() {
+  const std::string configured = GetNativeMetalSettings().shader_cache_dir.Get();
+  if (!configured.empty()) return std::filesystem::path(configured);
+  const char* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  return std::filesystem::path(home) / "Library/Caches/Papaya/metal_shaders";
+}
+struct ShaderMemoryCache {
+  std::mutex mutex;
+  std::unordered_map<uint64_t, std::vector<uint8_t>> entries;
+  static uint64_t Key(uint64_t dxbc_hash, bool pixel) {
+    return dxbc_hash ^ (pixel ? 0x9e3779b97f4a7c15ull : 0ull);
+  }
+};
+ShaderMemoryCache& MemoryShaderCache() {
+  static ShaderMemoryCache cache;
+  return cache;
+}
 bool Save(const std::filesystem::path& p,const void* data,size_t n){std::ofstream f(p,std::ios::binary);f.write(static_cast<const char*>(data),n);return bool(f);}
+bool SaveAtomic(const std::filesystem::path& p,const void* data,size_t n){
+  std::error_code ec;
+  std::filesystem::create_directories(p.parent_path(), ec);
+  const std::filesystem::path tmp = p.string() + ".tmp";
+  if (!Save(tmp, data, n)) {
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  std::filesystem::rename(tmp, p, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+bool ReadFileBytes(const std::filesystem::path& p, std::vector<uint8_t>& out) {
+  std::ifstream f(p, std::ios::binary | std::ios::ate);
+  if (!f.is_open()) return false;
+  const auto sz = f.tellg();
+  if (sz <= 0) return false;
+  out.resize(static_cast<size_t>(sz));
+  f.seekg(0);
+  f.read(reinterpret_cast<char*>(out.data()), sz);
+  return f.good();
+}
 bool Convert(bool pixel,const std::vector<uint8_t>& dxbc,const std::filesystem::path& dir,std::vector<uint8_t>& out,std::string& e,bool evidence){
- const std::string cache_dir_str = GetNativeMetalSettings().shader_cache_dir.Get();
+ const std::filesystem::path cache_dir = ResolveShaderCacheDir();
  std::filesystem::path cache_file;
- if (!cache_dir_str.empty() && !dxbc.empty()) {
-   const uint64_t dxbc_hash = XXH3_64bits(dxbc.data(), dxbc.size());
-   char hex[32];
-   std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)dxbc_hash);
-   cache_file = std::filesystem::path(cache_dir_str) / (std::string(hex) + (pixel ? ".pixel.metallib" : ".vertex.metallib"));
-   std::ifstream f(cache_file, std::ios::binary | std::ios::ate);
-   if (f.is_open()) {
-     auto sz = f.tellg();
-     if (sz > 0) {
-       out.resize(static_cast<size_t>(sz));
-       f.seekg(0);
-       f.read(reinterpret_cast<char*>(out.data()), sz);
-       if (f.good()) {
-         const char* stem = pixel ? "pixel" : "vertex";
-         if (evidence && !Save(dir / (std::string(stem) + ".metallib"), out.data(), out.size())) {
-           e = "shader evidence write failed";
-           return false;
-         }
-         return true;
+ uint64_t dxbc_hash = 0;
+ if (!dxbc.empty()) {
+   dxbc_hash = XXH3_64bits(dxbc.data(), dxbc.size());
+   const uint64_t mem_key = ShaderMemoryCache::Key(dxbc_hash, pixel);
+   {
+     auto& mem = MemoryShaderCache();
+     std::lock_guard<std::mutex> lock(mem.mutex);
+     auto it = mem.entries.find(mem_key);
+     if (it != mem.entries.end()) {
+       out = it->second;
+       const char* stem = pixel ? "pixel" : "vertex";
+       if (evidence && !Save(dir / (std::string(stem) + ".metallib"), out.data(), out.size())) {
+         e = "shader evidence write failed";
+         return false;
        }
+       return true;
+     }
+   }
+   if (!cache_dir.empty()) {
+     char hex[32];
+     std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)dxbc_hash);
+     cache_file = cache_dir / (std::string(hex) + (pixel ? ".pixel.metallib" : ".vertex.metallib"));
+     if (ReadFileBytes(cache_file, out)) {
+       {
+         auto& mem = MemoryShaderCache();
+         std::lock_guard<std::mutex> lock(mem.mutex);
+         mem.entries.try_emplace(mem_key, out);
+       }
+       const char* stem = pixel ? "pixel" : "vertex";
+       if (evidence && !Save(dir / (std::string(stem) + ".metallib"), out.data(), out.size())) {
+         e = "shader evidence write failed";
+         return false;
+       }
+       return true;
      }
    }
  }
@@ -52,13 +113,48 @@ bool Convert(bool pixel,const std::vector<uint8_t>& dxbc,const std::filesystem::
  if(!msc.Initialize(true,&e)||!msc.Convert(pixel?MetalShaderConverter::Stage::kFragment:MetalShaderConverter::Stage::kVertex,intermediate,out,&e)){e=std::string(pixel?"pixel":"vertex")+" DXIL->Metal compiler error: "+e;return false;}
  const char* stem=pixel?"pixel":"vertex";
  if(evidence&&(!Save(dir/(std::string(stem)+".dxil"),intermediate.data(),intermediate.size())||!Save(dir/(std::string(stem)+".metallib"),out.data(),out.size()))){e="shader evidence write failed";return false;}
+ if (!dxbc.empty()) {
+   const uint64_t mem_key = ShaderMemoryCache::Key(dxbc_hash, pixel);
+   auto& mem = MemoryShaderCache();
+   std::lock_guard<std::mutex> lock(mem.mutex);
+   mem.entries.try_emplace(mem_key, out);
+ }
  if (!cache_file.empty()) {
-   std::error_code ec;
-   std::filesystem::create_directories(cache_file.parent_path(), ec);
-   Save(cache_file, out.data(), out.size());
+   (void)SaveAtomic(cache_file, out.data(), out.size());
  }
  return true;
 }
+}
+void WarmupShaderCacheAsync() {
+  static std::once_flag s_warmup_once;
+  std::call_once(s_warmup_once, [] {
+    const std::filesystem::path dir = ResolveShaderCacheDir();
+    if (dir.empty()) return;
+    std::thread([dir] {
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec)) return;
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        bool pixel = false;
+        if (name.size() == 16 + 15 && name.compare(16, 15, ".pixel.metallib") == 0) {
+          pixel = true;
+        } else if (name.size() == 16 + 16 && name.compare(16, 16, ".vertex.metallib") == 0) {
+          pixel = false;
+        } else {
+          continue;
+        }
+        uint64_t dxbc_hash = 0;
+        const auto [ptr, parse_ec] = std::from_chars(name.data(), name.data() + 16, dxbc_hash, 16);
+        if (parse_ec != std::errc{} || ptr != name.data() + 16) continue;
+        std::vector<uint8_t> bytes;
+        if (!ReadFileBytes(entry.path(), bytes)) continue;
+        auto& mem = MemoryShaderCache();
+        std::lock_guard<std::mutex> lock(mem.mutex);
+        mem.entries.try_emplace(ShaderMemoryCache::Key(dxbc_hash, pixel), std::move(bytes));
+      }
+    }).detach();
+  });
 }
 const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vbe,uint64_t ph,const std::vector<uint32_t>& pbe,const std::filesystem::path& dir,std::string& e,bool evidence,uint32_t render_scale){
  timing::Scope translation_timing(timing::ShaderTranslateCompile);

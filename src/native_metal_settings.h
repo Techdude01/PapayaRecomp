@@ -52,8 +52,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
   // --- [App / Host] (architecture & disk cache) ---
   REX_SETTING(bool, standalone, false,
               "[App] Run Native Metal standalone without Xenos graphics driver");
-  REX_SETTING(std::string, shader_cache_dir, "out/cache/metal_shaders",
-              "[App] Persistent disk cache for converted Metal shader libraries");
+  REX_SETTING(std::string, shader_cache_dir, "",
+              "[App] Persistent disk cache for converted Metal shader libraries (empty = ~/Library/Caches/Papaya/metal_shaders)");
 
   // --- [App / Perf Plumbing] (internal Metal submission/memory/resolve optimizations) ---
   REX_SETTING(rex::u32, pacing_depth, 2,

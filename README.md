@@ -14,6 +14,8 @@ Native arm64 speed and a custom Metal renderer—no emulation, no JIT. **You nee
 
 ![Ben 10: Ultimate Alien: Cosmic Destruction title screen running in Papaya](docs/media/title-screen.png)
 
+![Ben 10: Ultimate Alien: Cosmic Destruction running at 1440p on Apple M3 Pro in Papaya](docs/media/gameplay-1440p.jpg)
+
 ---
 
 ## What you get
