@@ -139,6 +139,12 @@ class CosmicDestructApp : public rex::app::TitleApp {
   CosmicDestructApp(const papaya::GameDescriptor& game, const rex::ppc::PPCImage& image_config)
       : rex::app::TitleApp(game.id, image_config), game_(game) {}
   ~CosmicDestructApp() override {
+    auto& gate = GetExternalExecutorGate();
+    gate.shutting_down.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(gate.mutex);
+      gate.executor = nullptr;
+    }
     save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     StopMetalProducer();
@@ -157,6 +163,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
   bool IsMetalLifecycleProbe() const { return metal_selected_; }
 
   void ReleaseTitleHandles() {
+    GetExternalExecutorGate().shutting_down.store(true, std::memory_order_release);
     // Stop and release the standalone Metal VSync host-thread ScopeGuard before
     // TitleContext::~TitleContext() waits for live_handles_ == 0.
     StopStandaloneMetalVsync();
@@ -575,16 +582,30 @@ class CosmicDestructApp : public rex::app::TitleApp {
                     scale_label(metal_scale), cur_w, cur_h);
       }
       const auto guest_dir = GuestEvidenceDir();
+      auto& gate = GetExternalExecutorGate();
+      {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.shutting_down.store(false, std::memory_order_release);
+        gate.executor = &metal_guest_;
+      }
       if (!metal_backend_.Initialize(ns_view, init_w, init_h, error) ||
           !metal_guest_.Initialize(metal_backend_.borrowed_device(), metal_backend_.borrowed_queue(),
                                    guest_dir, error) ||
           !native_x_renderer::renderer::InstallExternalExecutor(
-              {&metal_guest_,
+              {&gate,
                [](void* user, const native_x_renderer::Command& c, std::string& e) {
-                 return static_cast<cosmic::metal::GuestExecutor*>(user)->Execute(c, e);
+                 auto* g = static_cast<ExternalExecutorGate*>(user);
+                 if (g->shutting_down.load(std::memory_order_acquire)) return true;
+                 std::lock_guard<std::mutex> lock(g->mutex);
+                 if (!g->executor || g->shutting_down.load(std::memory_order_acquire)) return true;
+                 return g->executor->Execute(c, e);
                },
                [](void* user) {
-                 static_cast<cosmic::metal::GuestExecutor*>(user)->FlushPendingRetirementsIfIdle();
+                 auto* g = static_cast<ExternalExecutorGate*>(user);
+                 if (g->shutting_down.load(std::memory_order_acquire)) return;
+                 std::lock_guard<std::mutex> lock(g->mutex);
+                 if (!g->executor || g->shutting_down.load(std::memory_order_acquire)) return;
+                 g->executor->FlushPendingRetirementsIfIdle();
                }})) {
         REXLOG_ERROR("[METAL_GUEST] initialization failed: {}", error);
         std::abort();
@@ -964,6 +985,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
             bool present_skipped = false;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
             while (std::chrono::steady_clock::now() < deadline) {
+              if (GetExternalExecutorGate().shutting_down.load(std::memory_order_acquire)) {
+                displayed = true;
+                return true;
+              }
               const auto dispatch_start = PresentClock::now();
               bool ui_ok = GetUI().RunSynchronous([&] {
                 const auto poll_start = PresentClock::now();
@@ -1313,6 +1338,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
   }
 
   void OnShutdown() override {
+    GetExternalExecutorGate().shutting_down.store(true, std::memory_order_release);
     save_history_watcher_.Stop();
     StopStandaloneMetalVsync();
     metal_memory_watch_.Reset();
@@ -1881,10 +1907,21 @@ class CosmicDestructApp : public rex::app::TitleApp {
   rex::ScopeGuard ui_event_guard_;
   bool waiting_for_launcher_ = false;
   bool metal_guest_selected_ = false;
+  // Declared before metal_guest_ so ~CosmicDestructApp() destroys metal_guest_
+  // (draining Metal work) while metal_backend_'s device/queue are still alive.
+  cosmic::metal::Backend metal_backend_;
   cosmic::metal::GuestExecutor metal_guest_;
   std::unique_ptr<MetalWriteListener> metal_write_listener_;
   rex::ScopeGuard metal_memory_watch_;
-  cosmic::metal::Backend metal_backend_;
+  struct ExternalExecutorGate {
+    std::atomic<bool> shutting_down{false};
+    std::mutex mutex;
+    cosmic::metal::GuestExecutor* executor = nullptr;
+  };
+  static ExternalExecutorGate& GetExternalExecutorGate() {
+    static auto* gate = new ExternalExecutorGate();  // outlives atexit(g_queue.Stop)
+    return *gate;
+  }
   bool metal_selected_ = false, metal_finished_ = false, metal_cleanup_ = false;
   bool metal_suspension_ = false;
   uint32_t metal_frame_limit_ = 0, metal_stage_ = 0;
