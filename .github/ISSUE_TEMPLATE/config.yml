@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Supported Game Files & Hashes
+    url: https://github.com/Techdude01/PapayaRecomp/blob/main/docs/GAME-FILES.md
+    about: Check required Xbox 360 dump layout and verification hashes before reporting an issue.
+  - name: Documentation Index
+    url: https://github.com/Techdude01/PapayaRecomp/blob/main/docs/README.md
+    about: Guides for running, building, debugging, and benchmarking Papaya.

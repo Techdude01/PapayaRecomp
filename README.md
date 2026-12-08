@@ -1,35 +1,56 @@
+<div align="center">
+
+<img src="docs/media/papaya-icon.png" alt="Papaya icon" width="96" />
+
 # Papaya
 
-Papaya (`PapayaRecomp`) is an unofficial native macOS (Apple Silicon) static recompilation project for Papaya Studio's Xbox 360 *Ben 10* games, starting with *Ben 10: Ultimate Alien: Cosmic Destruction*.
+**Papaya Studio's Xbox 360 *Ben 10* games, statically recompiled for Apple Silicon.**
 
-Instead of emulating the Xbox 360 at runtime, the game's PowerPC executable is statically recompiled into native arm64 code at build time using ReXGlue and rendered through a custom Metal backend.
+Native arm64 speed and a custom Metal renderer—no emulation, no JIT. **You need your own legally dumped copy of the game.**
 
-> **Disclaimer:** Papaya is an unofficial, non-profit community project and is not affiliated with or endorsed by Cartoon Network, D3Publisher, or Papaya Studio. This repository does not include any copyrighted game code or assets. You must provide your own legally dumped Xbox 360 copy of the game.
+[How to Play](#how-to-play) · [Build from Source](docs/BUILDING.md) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
-## Features
+</div>
 
-- **Native Apple Silicon execution:** Statically recompiled to arm64 via ReXGlue `v0.11.0` with no JIT or CPU emulation.
-- **Native Metal renderer:** Custom Metal backend built directly for Apple Silicon (720p, 1080p, 1440p, and 4K).
-- **High frame rates:** Supports 30, 60, 120, 180, and 240 FPS targets with frame-rate timing fixes.
-- **Anti-aliasing and upscaling:** FXAA, 2x/4x MSAA, CAS sharpening, and optional Apple MetalFX Spatial upscaling.
+![Ben 10: Ultimate Alien: Cosmic Destruction title screen running in Papaya](docs/media/title-screen.png)
+
+---
+
+## What you get
+
+- **The real Xbox 360 game:** Runs the original game code natively on Apple Silicon—no CPU emulation or JIT. Your saves, cheats, and gameplay work as expected.
+- **Built for modern Macs:** Custom Native Metal renderer supporting 720p, 1080p, 1440p, and 4K, with FXAA, 2x/4x MSAA, CAS sharpening, and Apple MetalFX Spatial upscaling.
+- **High refresh rates:** Play at 30, 60, 120, 180, or 240 FPS with timing fixes for high-frame-rate play.
 - **HD texture packs:** Built-in 4x BC7 texture pack support and generator tools.
-- **Input and saves:** Gamepad and keyboard/mouse support, native macOS text input for cheats, and automatic save snapshots.
+- **Quality of life:** Gamepad and keyboard/mouse support, native macOS text input for cheats, and automatic save snapshots.
 
-## Requirements
+## Games
 
-- Apple Silicon Mac (M1, M2, M3, or M4) running macOS
-- An extracted Xbox 360 copy of *Ben 10: Ultimate Alien: Cosmic Destruction* with `default.xex` at the root of the folder ([supported dump and hash](docs/GAME-FILES.md))
+| Title | Status | Notes |
+| --- | --- | --- |
+| *Ben 10: Ultimate Alien: Cosmic Destruction* | **Playable** | Included in standard Release builds |
+| *Ben 10: Alien Force: Vilgax Attacks* | **Experimental** | Available in Dev builds ([setup & progress](docs/VILGAX-ATTACKS-BETA.md)) |
 
-## Getting Started
+## What you need
+
+- **An Apple Silicon Mac** (M1, M2, M3, or M4) running macOS 14 or later.
+- **Your own copy of the Xbox 360 game.** Papaya ships no copyrighted game code or assets. Place your extracted copy with `default.xex` at the folder root ([supported dump & hash](docs/GAME-FILES.md)).
+
+## How to play
 
 1. Open **Papaya.app**.
-2. Go to **Game Files**, click **Choose Folder...**, select your extracted game folder, and click **Verify**.
-3. Pick your resolution, frame-rate cap, and anti-aliasing in **Video**.
+2. In **Game Files**, click **Choose Folder...**, pick your extracted game folder, and click **Verify**.
+3. Choose your resolution, frame-rate cap, and anti-aliasing in **Video**.
 4. Click **Launch Game**.
 
-If you want to build from source, see [docs/BUILDING.md](docs/BUILDING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Want to build from source or try dev builds? See [docs/BUILDING.md](docs/BUILDING.md) and [docs/RUNNING.md](docs/RUNNING.md).
 
-## Performance (M3 Pro, *Cosmic Destruction*)
+## Performance
+
+On an Apple M3 Pro, *Cosmic Destruction* runs at **4K 120 FPS** (MetalFX Spatial), **1440p 120+ FPS**, and **720p 240 FPS** using the Native Metal backend.
+
+<details>
+<summary>M3 Pro benchmark breakdown</summary>
 
 Measured in-game on an M3 Pro using the Native Metal backend:
 
@@ -43,14 +64,22 @@ Measured in-game on an M3 Pro using the Native Metal backend:
 
 30 FPS is also available in the launcher. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#m3-pro-performance) for measurement notes.
 
-## Release vs. Dev Builds
+</details>
 
-Papaya separates verified release builds from in-progress game ports:
+## Under the hood
 
-- **Release builds (default, `PAPAYA_ENABLE_BETA_GAMES=OFF`):** Only build and show verified games (*Cosmic Destruction*) in `Papaya.app`.
-- **Dev builds (`-DPAPAYA_ENABLE_BETA_GAMES=ON` and `PAPAYA_DEV=1 ./tools/package-papaya`):** Opt in to experimental titles currently being playtested, including *Ben 10: Alien Force: Vilgax Attacks*. See [docs/VILGAX-ATTACKS-BETA.md](docs/VILGAX-ATTACKS-BETA.md) for current progress and setup instructions.
+Instead of emulating an Xbox 360 CPU at runtime, Papaya statically recompiles the game's PowerPC `default.xex` executable into native arm64 C++ at build time via ReXGlue, then drives graphics through a custom Native Metal renderer built for Apple Silicon.
 
-## Related Projects
+<details>
+<summary>Architecture diagram</summary>
+
+![Papaya architecture diagram](docs/architecture.svg)
+
+</details>
+
+Explore [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) or browse the full [docs index](docs/README.md).
+
+## Related projects
 
 | Project | Edition | Platform / Focus |
 | --- | --- | --- |
@@ -59,17 +88,14 @@ Papaya separates verified release builds from in-progress game ports:
 | [Cosmic Recomp community continuation](https://github.com/nour9264/Cosmic-Recomp-work#readme) | Xbox 360 | Windows x64 (Direct3D 12) continuation adding Alien Force / PS3 forms, 10 languages, PC mouse/music integration, and enhanced cinematics |
 | [Ben10CosmicDestructionPC](https://github.com/GenissonEmilio/Ben10CosmicDestructionPC#readme) | PS2 (US) | Linux x86-64 experimental PS2Recomp port |
 
-## Docs & Troubleshooting
-
-- [Running Papaya](docs/RUNNING.md)
-- [Building from source](docs/BUILDING.md)
-- [Architecture](docs/ARCHITECTURE.md) and [Multi-game layout](docs/PAPAYA-MULTI-GAME.md)
-- [Debugging & bug reports](docs/DEBUGGING.md)
-
-When reporting a bug, verify your game folder in **Game Files** first and include your Mac model, macOS version, commit hash, video settings, and a screenshot or log if possible.
-
 ## Credits & License
 
-Built with [ReXGlue](https://github.com/rexglue/rexglue-sdk), Xenia, macXenos, DirectXShaderCompiler (`dxilconv`), Apple's Metal Shader Converter, and NativeXRenderer.
+Papaya stands on the shoulders of upstream open-source Xbox 360 and shader tooling:
+- [ReXGlue](https://github.com/rexglue/rexglue-sdk) — static PowerPC recompiler and Xbox 360 runtime
+- [Xenia](https://github.com/xenia-project/xenia) & macXenos — Xbox 360 kernel, threading, and Xenos GPU foundations
+- DirectXShaderCompiler (`dxilconv`) & Apple's Metal Shader Converter — Xbox shader translation to Metal
+- NativeXRenderer — D3D command-queue front-end and rendering integration
 
-[BSD 3-Clause License](LICENSE) | [Project Notice](NOTICE.md) | [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+Papaya is an unofficial, non-profit community project and is not affiliated with or endorsed by Cartoon Network, D3Publisher, or Papaya Studio.
+
+[BSD 3-Clause License](LICENSE) | [Project Notice](NOTICE.md) | [Third-Party Notices](THIRD_PARTY_NOTICES.md) | [Contributing](CONTRIBUTING.md)

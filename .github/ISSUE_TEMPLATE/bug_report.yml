@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a crash, rendering glitch, audio issue, or launcher bug in Papaya
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug report! Please verify your game folder in **Papaya.app -> Game Files** first so we know the dump matches a supported release.
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options:
+        - "Ben 10: Ultimate Alien: Cosmic Destruction"
+        - "Ben 10: Alien Force: Vilgax Attacks"
+        - "Papaya.app Launcher"
+    validations:
+      required: true
+  - type: checkboxes
+    id: verified_dump
+    attributes:
+      label: Game Files Check
+      options:
+        - label: I verified my extracted game folder in Papaya.app (or matched the hash in docs/GAME-FILES.md).
+          required: true
+  - type: input
+    id: mac_model
+    attributes:
+      label: Mac model & chip
+      placeholder: "e.g., MacBook Pro 14-inch (M3 Pro, 18 GB)"
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS version
+      placeholder: "e.g., macOS 15.3"
+    validations:
+      required: true
+  - type: input
+    id: commit_hash
+    attributes:
+      label: Build or commit hash
+      placeholder: "e.g., git rev-parse --short HEAD, or release tag"
+    validations:
+      required: true
+  - type: input
+    id: video_settings
+    attributes:
+      label: Video settings
+      placeholder: "e.g., 1440p, 120 FPS, FXAA, MetalFX Spatial Off"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Tell us what you expected, what actually happened, and how to trigger it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots or logs
+      description: Drag and drop screenshots or paste relevant log output (no copyrighted game files).

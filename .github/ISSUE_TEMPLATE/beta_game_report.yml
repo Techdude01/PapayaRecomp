@@ -1,0 +1,49 @@
+name: Beta Game Report
+description: Share playtest findings or issues for experimental titles (e.g., Vilgax Attacks)
+title: "[Beta]: "
+labels: ["beta-game"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for experimental titles enabled in Dev builds (see `docs/VILGAX-ATTACKS-BETA.md`).
+  - type: input
+    id: game_title
+    attributes:
+      label: Game title
+      value: "Ben 10: Alien Force: Vilgax Attacks"
+    validations:
+      required: true
+  - type: input
+    id: level_area
+    attributes:
+      label: Level / area
+      placeholder: "e.g., Title screen, Vulpin, Level 2 boss"
+    validations:
+      required: true
+  - type: input
+    id: mac_info
+    attributes:
+      label: Mac model & macOS version
+      placeholder: "e.g., M2 Max, macOS 15.3"
+    validations:
+      required: true
+  - type: input
+    id: commit_hash
+    attributes:
+      label: Commit hash
+      placeholder: "Output of git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened
+      description: Describe any visual glitches, softlocks, crashes, or unexpected behavior—or confirm what worked cleanly.
+    validations:
+      required: true
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots or logs
+      description: Attach screenshots or relevant logs to help reproduce the behavior.
