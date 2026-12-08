@@ -84,6 +84,10 @@ Instead of emulating an Xbox 360 CPU at runtime, Papaya statically recompiles th
 
 Explore [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) or browse the full [docs index](docs/README.md).
 
+## Known issues
+
+- **In-game options menu text color (WIP):** Unselected labels in some options submenus (such as *Gameplay*) can render dark/low-contrast when highlighted rows move.
+
 ## Related projects
 
 | Project | Edition | Platform / Focus |
