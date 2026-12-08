@@ -98,6 +98,27 @@ if [[ -f "$HD_SRC/generate-hd-pack.py" ]]; then
 fi
 
 # Ad-hoc codesign with entitlements
+sanitize_rpaths() {
+  local bin="$1"
+  local rpaths
+  rpaths="$(otool -l "$bin" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}')"
+  local has_exec_path=0
+  while IFS= read -r rp; do
+    [[ -z "$rp" ]] && continue
+    if [[ "$rp" == "@executable_path" ]]; then
+      has_exec_path=1
+    elif [[ "$rp" == /Users/* || "$rp" == /opt/homebrew/* ]]; then
+      install_name_tool -delete_rpath "$rp" "$bin"
+    fi
+  done <<< "$rpaths"
+  if [[ "$has_exec_path" -eq 0 ]]; then
+    install_name_tool -add_rpath "@executable_path" "$bin"
+  fi
+}
+for bin in "$MACOS/papaya" "$MACOS/cosmic_destruct" "$MACOS/vilgax_attacks"; do
+  [[ -f "$bin" ]] && sanitize_rpaths "$bin"
+done
+
 ENT="$(mktemp)"
 cat >"$ENT" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

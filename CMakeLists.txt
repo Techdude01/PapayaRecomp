@@ -298,6 +298,7 @@ target_include_directories(cosmic_destruct PRIVATE
 
 if(APPLE)
     target_link_options(cosmic_destruct PRIVATE
+        -Wl,-dead_strip_dylibs
         -Wl,-unexported_symbol,"*glslang*"
         -Wl,-unexported_symbol,"*TPoolAllocator*"
     )
@@ -445,6 +446,10 @@ if(APPLE)
         "-framework AppKit"
         "-framework WebKit"
         "-framework QuartzCore")
-    target_link_options(papaya PRIVATE -Wl,-dead_strip)
-    set_target_properties(papaya PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES)
+    target_link_options(papaya PRIVATE -Wl,-dead_strip -Wl,-dead_strip_dylibs)
+    set_target_properties(papaya PROPERTIES
+        OBJCXX_STANDARD 23
+        OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "@executable_path"
+        INSTALL_RPATH "@executable_path")
 endif()
