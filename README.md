@@ -8,7 +8,7 @@
 
 Native arm64 speed and a custom Metal renderer—no emulation, no JIT. **You need your own legally dumped copy of the game.**
 
-[How to Play](#how-to-play) · [Build from Source](docs/BUILDING.md) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Download](https://github.com/Techdude01/PapayaRecomp/releases/latest) · [How to Play](#how-to-play) · [Build from Source](docs/BUILDING.md) · [Docs](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -38,10 +38,13 @@ Native arm64 speed and a custom Metal renderer—no emulation, no JIT. **You nee
 
 ## How to play
 
-1. Open **Papaya.app**.
-2. In **Game Files**, click **Choose Folder...**, pick your extracted game folder, and click **Verify**.
-3. Choose your resolution, frame-rate cap, and anti-aliasing in **Video**.
-4. Click **Launch Game**.
+1. Download the latest `Papaya.app` zip from [GitHub Releases](https://github.com/Techdude01/PapayaRecomp/releases/latest), unzip it, and drag **Papaya.app** into **Applications**.
+2. Clear macOS quarantine on first launch (the app is ad-hoc signed, not notarized):
+   ```sh
+   xattr -cr /Applications/Papaya.app
+   ```
+3. Open **Papaya.app**, go to **Game Files**, click **Choose Folder...**, pick your extracted game folder, and click **Verify**.
+4. Choose your resolution, frame-rate cap, and anti-aliasing in **Video**, then click **Launch Game**.
 
 Want to build from source or try dev builds? See [docs/BUILDING.md](docs/BUILDING.md) and [docs/RUNNING.md](docs/RUNNING.md).
 
