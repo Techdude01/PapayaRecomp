@@ -13,6 +13,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -75,6 +76,100 @@ std::filesystem::path ActivePsoArchivePath() {
          ("pso_cache_msl_v" + std::to_string(cosmic::metal::kMslTranslatorVersion) + ".metallib");
 }
 
+std::filesystem::path ActivePsoStampPath() {
+  const auto home = HomeDir();
+  if (home.empty()) return {};
+  return home / "Library/Caches/Papaya" /
+         ("pso_cache_msl_v" + std::to_string(cosmic::metal::kMslTranslatorVersion) + ".stamp");
+}
+
+std::string ComputeSeedSignature(const std::filesystem::path& exe_dir,
+                                 const std::filesystem::path& game_root) {
+  std::error_code ec;
+  uint64_t hash = 14695981039346656037ull;
+  uint64_t seed_size = 0;
+  for (const auto& candidate : {
+           exe_dir / "../Resources/cosmic_destruct_pso_seed.bin",
+           exe_dir / "../../../app-resources/cosmic_destruct_pso_seed.bin",
+       }) {
+    if (std::filesystem::is_regular_file(candidate, ec)) {
+      std::ifstream in(candidate, std::ios::binary);
+      char buf[4096];
+      while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+        const auto n = static_cast<size_t>(in.gcount());
+        seed_size += n;
+        for (size_t i = 0; i < n; ++i) {
+          hash ^= static_cast<uint8_t>(buf[i]);
+          hash *= 1099511628211ull;
+        }
+      }
+      break;
+    }
+  }
+  return "v" + std::to_string(cosmic::metal::kMslTranslatorVersion) + "|" +
+         std::to_string(seed_size) + "|" + std::to_string(hash) + "|" + game_root.string();
+}
+
+bool IsPrecacheComplete(const std::filesystem::path& exe_dir,
+                        const std::filesystem::path& game_root) {
+  std::error_code ec;
+  const auto pso_path = ActivePsoArchivePath();
+  const auto stamp_path = ActivePsoStampPath();
+  if (pso_path.empty() || stamp_path.empty()) return true;
+  if (!std::filesystem::is_regular_file(pso_path, ec) ||
+      std::filesystem::file_size(pso_path, ec) == 0) {
+    return false;
+  }
+  std::ifstream in(stamp_path);
+  std::string recorded;
+  if (!std::getline(in, recorded)) return false;
+  return recorded == ComputeSeedSignature(exe_dir, game_root);
+}
+
+void RunPrecacheIfNeeded(const std::filesystem::path& bin,
+                         const std::filesystem::path& exe_dir,
+                         const std::filesystem::path& game_root) {
+  if (game_root.empty() || !std::filesystem::is_regular_file(bin)) return;
+  if (IsPrecacheComplete(exe_dir, game_root)) return;
+
+  @autoreleasepool {
+    NSMutableDictionary* env =
+        [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+    std::string dyld = exe_dir.string();
+    if (NSString* existing = env[@"DYLD_LIBRARY_PATH"]; existing.length > 0) {
+      dyld += ":" + std::string(existing.UTF8String);
+    }
+    env[@"DYLD_LIBRARY_PATH"] = [NSString stringWithUTF8String:dyld.c_str()];
+
+    NSTask* precache = [[NSTask alloc] init];
+    precache.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
+    precache.arguments = @[
+      @"--cosmic.launcher=false",
+      @"--cosmic.precache_shaders=true",
+      [NSString stringWithFormat:@"--title.game_root=%s", game_root.c_str()],
+    ];
+    precache.environment = env;
+    NSError* pre_err = nil;
+    if ([precache launchAndReturnError:&pre_err]) {
+      [precache waitUntilExit];
+      std::error_code ec;
+      const auto pso_path = ActivePsoArchivePath();
+      if (precache.terminationStatus == 0 &&
+          std::filesystem::is_regular_file(pso_path, ec) &&
+          std::filesystem::file_size(pso_path, ec) > 0) {
+        const auto stamp_path = ActivePsoStampPath();
+        std::filesystem::create_directories(stamp_path.parent_path(), ec);
+        const auto tmp = stamp_path.string() + ".tmp";
+        {
+          std::ofstream out(tmp, std::ios::trunc);
+          out << ComputeSeedSignature(exe_dir, game_root) << '\n';
+        }
+        std::filesystem::rename(tmp, stamp_path, ec);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 @interface PapayaAppDelegate : NSObject <NSApplicationDelegate>
@@ -83,15 +178,30 @@ std::filesystem::path ActivePsoArchivePath() {
 @implementation PapayaAppDelegate {
   std::filesystem::path exe_dir_;
   std::filesystem::path repo_root_;
+  dispatch_queue_t precache_queue_;
   std::map<std::string, std::shared_ptr<cosmic::settings::Store>> stores_;
   std::map<std::string, std::shared_ptr<cosmic::launcher::Model>> models_;
   std::unique_ptr<cosmic::launcher::WebViewWindow> window_;
+}
+
+- (void)schedulePrecacheForBin:(const std::filesystem::path&)bin
+                      gameRoot:(const std::filesystem::path&)root {
+  if (!precache_queue_ || root.empty() || !std::filesystem::is_regular_file(bin)) return;
+  const auto bin_copy = bin;
+  const auto exe_copy = exe_dir_;
+  const auto root_copy = root;
+  dispatch_async(precache_queue_, ^{
+    RunPrecacheIfNeeded(bin_copy, exe_copy, root_copy);
+  });
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
   (void)note;
   exe_dir_ = ExecutableDir();
   repo_root_ = FindRepoRoot(exe_dir_);
+  precache_queue_ = dispatch_queue_create(
+      "com.papaya.launcher.precache",
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
   const auto home = HomeDir();
   const auto support_dir = PapayaAppSupportDir(exe_dir_);
   const auto profiles_dir = support_dir / "profiles";
@@ -128,8 +238,11 @@ std::filesystem::path ActivePsoArchivePath() {
         profiles_dir / (id + ".toml"), baseline);
     (void)store->Load();
 
-    auto validator = [entry](const std::filesystem::path& root) -> cosmic::launcher::Validation {
+    auto validator = [self, entry, id, bin](const std::filesystem::path& root) -> cosmic::launcher::Validation {
       auto v = papaya::VerifyCatalogGameDir(entry, root);
+      if (v.ok && id == "cosmic_destruct") {
+        [self schedulePrecacheForBin:bin gameRoot:root];
+      }
       return {v.ok, root, v.message};
     };
 
@@ -142,6 +255,17 @@ std::filesystem::path ActivePsoArchivePath() {
         return false;
       }
 
+      // Ensure automatic background PSO pre-caching has completed before launching
+      // so menus and gameplay start warm with zero cold-compile stutter.
+      if (id == "cosmic_destruct" && self->precache_queue_) {
+        const auto bin_copy = bin;
+        const auto exe_copy = self->exe_dir_;
+        const auto root_copy = root;
+        dispatch_sync(self->precache_queue_, ^{
+          RunPrecacheIfNeeded(bin_copy, exe_copy, root_copy);
+        });
+      }
+
       NSMutableDictionary* env =
           [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
       std::string dyld = self->exe_dir_.string();
@@ -149,30 +273,6 @@ std::filesystem::path ActivePsoArchivePath() {
         dyld += ":" + std::string(existing.UTF8String);
       }
       env[@"DYLD_LIBRARY_PATH"] = [NSString stringWithUTF8String:dyld.c_str()];
-
-      // Deterministic first-launch / version-bump PSO pre-caching so menus and
-      // early gameplay launch warm with zero cold-compile stutters.
-      if (id == "cosmic_destruct") {
-        std::error_code pso_ec;
-        const auto pso_path = ActivePsoArchivePath();
-        if (!pso_path.empty() &&
-            (!std::filesystem::is_regular_file(pso_path, pso_ec) ||
-             std::filesystem::file_size(pso_path, pso_ec) == 0)) {
-          NSTask* precache = [[NSTask alloc] init];
-          precache.executableURL =
-              [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
-          precache.arguments = @[
-            @"--cosmic.launcher=false",
-            @"--cosmic.precache_shaders=true",
-            [NSString stringWithFormat:@"--title.game_root=%s", root.c_str()],
-          ];
-          precache.environment = env;
-          NSError* pre_err = nil;
-          if ([precache launchAndReturnError:&pre_err]) {
-            [precache waitUntilExit];
-          }
-        }
-      }
 
       NSTask* task = [[NSTask alloc] init];
       task.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
