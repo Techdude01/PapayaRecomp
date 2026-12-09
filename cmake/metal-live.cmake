@@ -27,7 +27,7 @@ if(NOT EXISTS "${COSMICR_DXILCONV_LIB}" OR NOT EXISTS "${COSMICR_METAL_IRCONVERT
 endif()
 set(live_dxil "${COSMICR_DXILCONV_LIB}")
 set(live_msc "${COSMICR_METAL_IRCONVERTER_LIB}")
-add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp src/native_metal_logging.cpp
+add_library(cosmic_metal_shader STATIC src/native_metal_shader.cpp src/native_metal_msl_translator.cpp src/native_metal_logging.cpp
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/dxbc_to_dxil_converter.cc"
     "${COSMICR_MACXENOS}/src/xenia/gpu/metal/metal_shader_converter.cc")
 foreach(part dxbc dxbc_translator dxbc_translator_alu dxbc_translator_fetch dxbc_translator_memexport dxbc_translator_om)

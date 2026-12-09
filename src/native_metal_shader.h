@@ -9,6 +9,8 @@
 namespace cosmic::metal {
 struct TranslatedPair {
  std::vector<uint8_t> vertex_metallib, pixel_metallib;
+ std::string vertex_msl, pixel_msl;
+ bool is_msl = false;
  rex::gpu::Shader::ConstantRegisterMap vertex_constants{}, pixel_constants{};
  std::vector<rex::gpu::DXBCShader::TextureBinding> vertex_textures, pixel_textures;
  std::vector<rex::gpu::DXBCShader::SamplerBinding> vertex_samplers, pixel_samplers;

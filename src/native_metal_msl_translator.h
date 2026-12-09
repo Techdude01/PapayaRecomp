@@ -1,0 +1,206 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/state.h>
+#include "gpu/xenos/pipeline/shader/dxbc.h"
+#include "gpu/xenos/pipeline/shader/dxbc_translator.h"
+#include "gpu/xenos/pipeline/shader/shader.h"
+#include "gpu/xenos/pipeline/shader/translator.h"
+
+namespace cosmic::metal {
+
+// Bump whenever emitted MSL source layout or semantics change to invalidate
+// cached MSL libraries and MTLBinaryArchive pipelines.
+inline constexpr uint32_t kMslTranslatorVersion = 1;
+
+inline constexpr uint32_t kMslMaxTextureBindings = 32;
+inline constexpr uint32_t kMslMaxSamplerBindings = 16;
+
+// Compact system constant block bound at [[buffer(0)]] for both VS and PS.
+// Must match the MSL struct definition emitted by MSLShaderTranslator.
+struct alignas(16) MSLSystemConstants {
+  uint32_t flags = 0;
+  uint32_t vertex_index_offset = 0;
+  uint32_t vertex_index_min = 0;
+  uint32_t vertex_index_max = 0;
+
+  float user_clip_planes[6][4] = {};
+
+  float ndc_scale[3] = {1.0f, 1.0f, 1.0f};
+  float point_vertex_diameter_min = 0.0f;
+
+  float ndc_offset[3] = {0.0f, 0.0f, 0.0f};
+  float point_vertex_diameter_max = 0.0f;
+
+  float point_constant_diameter[2] = {0.0f, 0.0f};
+  float point_screen_diameter_to_ndc_radius[2] = {0.0f, 0.0f};
+
+  uint32_t textures_resolution_scaled = 0;
+  uint32_t sample_count_log2[2] = {0, 0};
+  float alpha_test_reference = 0.0f;
+
+  uint32_t alpha_to_mask = 0;
+  float shader_resolution_scale[2] = {1.0f, 1.0f};
+  uint32_t vertex_index_endian = 0;
+
+  float color_exp_bias[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+  // Indexed by compacted Metal sampler binding index [0..15].
+  float lod_bias[kMslMaxSamplerBindings] = {};
+};
+static_assert(sizeof(MSLSystemConstants) == 272, "MSLSystemConstants layout mismatch");
+
+class MSLShader : public rex::gpu::Shader {
+ public:
+  class MSLTranslation : public Translation {
+   public:
+    MSLTranslation(MSLShader& shader, uint64_t modification)
+        : Translation(shader, modification) {}
+    const std::string& GetMslSource() const { return msl_source_; }
+    void SetMslSource(std::string source) { msl_source_ = std::move(source); }
+
+   private:
+    std::string msl_source_;
+  };
+
+  MSLShader(rex::xenos::ShaderType shader_type, uint64_t ucode_data_hash,
+            const uint32_t* ucode_dwords, size_t ucode_dword_count,
+            std::endian ucode_source_endian = std::endian::big);
+
+  const std::vector<rex::gpu::DXBCShader::TextureBinding>& GetTextureBindingsAfterTranslation()
+      const {
+    return translated_texture_bindings_;
+  }
+  const std::vector<rex::gpu::DXBCShader::SamplerBinding>& GetSamplerBindingsAfterTranslation()
+      const {
+    return translated_sampler_bindings_;
+  }
+
+  void SetTranslatedBindings(
+      std::vector<rex::gpu::DXBCShader::TextureBinding> textures,
+      std::vector<rex::gpu::DXBCShader::SamplerBinding> samplers) {
+    translated_texture_bindings_ = std::move(textures);
+    translated_sampler_bindings_ = std::move(samplers);
+  }
+
+ protected:
+  std::unique_ptr<Translation> CreateTranslationInstance(uint64_t modification) override {
+    return std::make_unique<MSLTranslation>(*this, modification);
+  }
+
+ private:
+  std::vector<rex::gpu::DXBCShader::TextureBinding> translated_texture_bindings_;
+  std::vector<rex::gpu::DXBCShader::SamplerBinding> translated_sampler_bindings_;
+};
+
+class MSLShaderTranslator final : public rex::gpu::ShaderTranslator {
+ public:
+  using Modification = rex::gpu::DXBCShaderTranslator::Modification;
+
+  MSLShaderTranslator();
+  ~MSLShaderTranslator() override = default;
+
+  void SetShaderResolutionScale(float scale_x, float scale_y) {
+    shader_resolution_scale_x_ = scale_x > 1.0f ? scale_x : 1.0f;
+    shader_resolution_scale_y_ = scale_y > 1.0f ? scale_y : 1.0f;
+  }
+
+  const std::string& GetLastEmittedSource() const { return emitted_source_; }
+
+ protected:
+  void Reset() override;
+  rex::u32 GetModificationRegisterCount() const override;
+  void StartTranslation() override;
+  std::vector<rex::u8> CompleteTranslation() override;
+
+  void ProcessLabel(rex::u32 cf_index) override;
+  void ProcessControlFlowNopInstruction(rex::u32 cf_index) override;
+  void ProcessControlFlowInstructionBegin(rex::u32 cf_index) override;
+  void ProcessControlFlowInstructionEnd(rex::u32 cf_index) override;
+  void ProcessExecInstructionBegin(const rex::gpu::ParsedExecInstruction& instr) override;
+  void ProcessExecInstructionEnd(const rex::gpu::ParsedExecInstruction& instr) override;
+  void ProcessLoopStartInstruction(const rex::gpu::ParsedLoopStartInstruction& instr) override;
+  void ProcessLoopEndInstruction(const rex::gpu::ParsedLoopEndInstruction& instr) override;
+  void ProcessCallInstruction(const rex::gpu::ParsedCallInstruction& instr) override;
+  void ProcessReturnInstruction(const rex::gpu::ParsedReturnInstruction& instr) override;
+  void ProcessJumpInstruction(const rex::gpu::ParsedJumpInstruction& instr) override;
+  void ProcessAllocInstruction(const rex::gpu::ParsedAllocInstruction& instr,
+                               rex::u8 export_em) override;
+
+  void ProcessVertexFetchInstruction(
+      const rex::gpu::ParsedVertexFetchInstruction& instr) override;
+  void ProcessTextureFetchInstruction(
+      const rex::gpu::ParsedTextureFetchInstruction& instr) override;
+  void ProcessALUInstruction(const rex::gpu::ParsedALUInstruction& instr,
+                             rex::u8 memexport_em_potentially_written_before) override;
+
+ private:
+  Modification GetModification() const {
+    return Modification(GetCurrentTranslation().GetModification());
+  }
+  uint32_t GetInterpolatorMask() const {
+    auto mod = GetModification();
+    return IsVertexShader() ? mod.vertex.interpolator_mask : mod.pixel.interpolator_mask;
+  }
+
+  void AnalyzeControlFlow();
+  void CloseExecConditionals();
+  void UpdateExecConditionals(rex::gpu::ParsedExecInstruction::Type type,
+                              uint32_t bool_constant_index, bool condition);
+  void UpdateInstructionPredication(bool is_predicated, bool predicate_condition);
+  void CloseInstructionPredication();
+
+  std::string FormatOperand(const rex::gpu::InstructionOperand& op, uint32_t component_count = 4);
+  std::string FormatOperandComponent(const rex::gpu::InstructionOperand& op, uint32_t comp);
+  void EmitStoreResult(const rex::gpu::InstructionResult& res, const std::string& value_expr,
+                       bool is_scalar_source);
+
+  uint32_t FindOrAddTextureBinding(uint32_t fetch_constant,
+                                   rex::xenos::FetchOpDimension dimension, bool is_signed);
+  uint32_t FindOrAddSamplerBinding(uint32_t fetch_constant, rex::xenos::TextureFilter mag_filter,
+                                   rex::xenos::TextureFilter min_filter,
+                                   rex::xenos::TextureFilter mip_filter,
+                                   rex::xenos::AnisoFilter aniso_filter);
+
+  void EmitPreamble(std::string& out) const;
+  void EmitVertexPrologue(std::string& out) const;
+  void EmitVertexEpilogue(std::string& out) const;
+  void EmitPixelPrologue(std::string& out) const;
+  void EmitPixelEpilogue(std::string& out) const;
+
+  void AppendLine(const std::string& line);
+  std::string Indent() const;
+
+  float shader_resolution_scale_x_ = 1.0f;
+  float shader_resolution_scale_y_ = 1.0f;
+
+  bool uses_switch_cf_ = false;
+  bool uses_predication_ = false;
+  bool uses_vfetch_ = false;
+  bool uses_tfetch_ = false;
+  bool uses_kill_ = false;
+  bool uses_grad_ = false;
+  bool uses_lod_reg_ = false;
+  bool uses_cube_ = false;
+
+  int indent_level_ = 1;
+  bool in_exec_conditional_ = false;
+  rex::gpu::ParsedExecInstruction::Type exec_cond_type_ =
+      rex::gpu::ParsedExecInstruction::Type::kUnconditional;
+  uint32_t exec_cond_bool_ = UINT32_MAX;
+  bool exec_cond_val_ = false;
+  bool in_instr_pred_ = false;
+  bool instr_pred_val_ = false;
+  uint32_t current_cf_index_ = 0;
+
+  std::string body_;
+  std::string emitted_source_;
+  std::vector<rex::gpu::DXBCShader::TextureBinding> texture_bindings_;
+  std::vector<rex::gpu::DXBCShader::SamplerBinding> sampler_bindings_;
+};
+
+}  // namespace cosmic::metal

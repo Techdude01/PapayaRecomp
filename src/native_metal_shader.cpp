@@ -1,4 +1,5 @@
 #include "native_metal_shader.h"
+#include "native_metal_msl_translator.h"
 #include "native_metal_recipes.h"
 #include "native_metal_scale.h"
 #include "native_metal_settings.h"
@@ -283,9 +284,87 @@ std::shared_ptr<AnalyzedShader> GetAnalyzed(x::ShaderType type, uint64_t h,
    return shader;
  }
 
-using ShaderKey = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, bool, uint32_t>;
+struct AnalyzedMslShader : MSLShader {
+  using MSLShader::MSLShader;
+  std::mutex translation_mutex;
+};
+std::map<AnalyzedKey, std::shared_ptr<AnalyzedMslShader>> s_analyzed_msl_shaders;
+std::mutex s_analyzed_msl_mutex;
+
+std::shared_ptr<AnalyzedMslShader> GetAnalyzedMsl(x::ShaderType type, uint64_t h,
+    const std::vector<uint32_t>& be, uint32_t render_scale, std::string& e, bool evidence) {
+   if (be.empty()) return nullptr;
+   if (evidence && XXH3_64bits(be.data(), be.size() * sizeof(uint32_t)) != h) {
+     e = "guest shader identity mismatch";
+     return nullptr;
+   }
+   {
+     std::lock_guard<std::mutex> lock(s_analyzed_msl_mutex);
+     auto it = s_analyzed_msl_shaders.find(AnalyzedKey{h, uint32_t(type), render_scale});
+     if (it != s_analyzed_msl_shaders.end()) return it->second;
+   }
+   if (XXH3_64bits(be.data(), be.size() * 4) != h) {
+     e = "guest shader identity mismatch";
+     return nullptr;
+   }
+   auto shader = std::make_shared<AnalyzedMslShader>(type, h, be.data(), be.size());
+   rex::string::StringBuffer text;
+   shader->AnalyzeUcode(text, "");
+   if (!shader->IsUcodeAnalyzed()) {
+     e = "guest shader analysis failed";
+     return nullptr;
+   }
+   if (shader->GetMemExportEMWritten()) {
+     e = "memexport shader unsupported";
+     return nullptr;
+   }
+   std::lock_guard<std::mutex> lock(s_analyzed_msl_mutex);
+   auto it = s_analyzed_msl_shaders.find(AnalyzedKey{h, uint32_t(type), render_scale});
+   if (it != s_analyzed_msl_shaders.end()) return it->second;
+   s_analyzed_msl_shaders[AnalyzedKey{h, uint32_t(type), render_scale}] = shader;
+   return shader;
+}
+
+MSLShaderTranslator& MslTranslator(uint32_t scale) {
+  thread_local MSLShaderTranslator translator;
+  translator.SetShaderResolutionScale(RenderScale{scale}.Factor(), RenderScale{scale}.Factor());
+  return translator;
+}
+
+using ShaderKey = std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, bool, uint32_t, bool>;
 std::map<ShaderKey, std::unique_ptr<TranslatedPair>> s_cache;
 std::mutex s_cache_mutex;
+
+bool TranslateStageMsl(AnalyzedMslShader& shader, bool pixel, uint64_t modification, uint32_t scale,
+                       const std::filesystem::path& dir, bool evidence, TranslatedPair& out,
+                       std::string& error) {
+  MSLShader::MSLTranslation* stage = nullptr;
+  {
+    std::lock_guard lock(shader.translation_mutex);
+    stage = static_cast<MSLShader::MSLTranslation*>(shader.GetOrCreateTranslation(modification));
+    if ((!stage->IsTranslated() && !MslTranslator(scale).TranslateAnalyzedShader(*stage)) ||
+        !stage->IsValid()) {
+      std::string detail;
+      for (const auto& err : stage->GetErrors()) {
+        if (!detail.empty()) detail += "; ";
+        detail += err.message;
+      }
+      error = std::string(pixel ? "pixel" : "vertex") + " Xenos->MSL compiler error" +
+              (detail.empty() ? "" : (": " + detail));
+      return false;
+    }
+    (pixel ? out.pixel_constants : out.vertex_constants) = shader.GetConstantRegisterMap();
+    (pixel ? out.pixel_textures : out.vertex_textures) = shader.GetTextureBindingsAfterTranslation();
+    (pixel ? out.pixel_samplers : out.vertex_samplers) = shader.GetSamplerBindingsAfterTranslation();
+    (pixel ? out.pixel_msl : out.vertex_msl) = stage->GetMslSource();
+  }
+  const auto& src = pixel ? out.pixel_msl : out.vertex_msl;
+  if (evidence && !Save(dir / (pixel ? "pixel.msl" : "vertex.msl"), src.data(), src.size())) {
+    error = "shader evidence write failed";
+    return false;
+  }
+  return true;
+}
 
 bool TranslateStage(AnalyzedShader& shader, bool pixel, uint64_t modification, uint32_t scale,
                     const std::filesystem::path& dir, bool evidence, TranslatedPair& out, std::string& error, uint64_t* library_key = nullptr) {
@@ -310,12 +389,14 @@ bool TranslateStage(AnalyzedShader& shader, bool pixel, uint64_t modification, u
 }
 const TranslatedPair* CompilePair(const ShaderKey& key, AnalyzedShader& vs, AnalyzedShader* ps,
     const std::filesystem::path& dir, std::string& e, bool evidence) {
- const auto& [vh, ph, vmod, pmod, has_ps, render_scale] = key;
+ const auto& [vh, ph, vmod, pmod, has_ps, render_scale, is_msl] = key;
+ (void)is_msl;
  const rg::DXBCShaderTranslator::Modification vm(vmod), pm(pmod);
  if(evidence)std::filesystem::create_directories(dir);
  auto pair = std::make_unique<TranslatedPair>();
  auto& out = *pair;
 
+ out.is_msl = false;
  out.pixel_present = bool(ps);
  out.pixel_writes_depth = ps && ps->IsDepthWritten();
  out.pixel_early_z_safe = ps && ps->IsImplicitEarlyZWriteAllowed();
@@ -330,11 +411,41 @@ const TranslatedPair* CompilePair(const ShaderKey& key, AnalyzedShader& vs, Anal
  std::lock_guard lock(s_cache_mutex);
  return s_cache.try_emplace(key, std::move(pair)).first->second.get();
 }
+
+const TranslatedPair* CompilePairMsl(const ShaderKey& key, AnalyzedMslShader& vs,
+    AnalyzedMslShader* ps, const std::filesystem::path& dir, std::string& e, bool evidence) {
+ const auto& [vh, ph, vmod, pmod, has_ps, render_scale, is_msl] = key;
+ (void)is_msl;
+ const rg::DXBCShaderTranslator::Modification vm(vmod), pm(pmod);
+ if (evidence) std::filesystem::create_directories(dir);
+ auto pair = std::make_unique<TranslatedPair>();
+ auto& out = *pair;
+
+ out.is_msl = true;
+ out.pixel_present = bool(ps);
+ out.pixel_writes_depth = ps && ps->IsDepthWritten();
+ out.pixel_early_z_safe = ps && ps->IsImplicitEarlyZWriteAllowed();
+ out.interpolators = vm.vertex.interpolator_mask;
+ out.vertex_modification = vm.value;
+ out.pixel_modification = pm.value;
+ if (!TranslateStageMsl(vs, false, vm.value, render_scale, dir, evidence, out, e)) return nullptr;
+ if (ps && !TranslateStageMsl(*ps, true, pm.value, render_scale, dir, evidence, out, e)) return nullptr;
+ if (evidence && ps) std::ofstream(dir / "pixel.ucode.txt") << ps->GetUcodeDisassembly();
+ if (evidence) {
+   std::ofstream(dir / "vertex.ucode.txt") << vs.GetUcodeDisassembly();
+   std::ofstream(dir / "translation.txt") << std::hex << "vertex_modification=" << out.vertex_modification
+       << "\npixel_modification=" << out.pixel_modification
+       << "\ninterpolators=" << out.interpolators << "\ndirect_msl=true\n";
+ }
+ std::lock_guard lock(s_cache_mutex);
+ return s_cache.try_emplace(key, std::move(pair)).first->second.get();
+}
 }
 const TranslatedPair* ReplayShaderPair(const recipes::Pair& recipe, const recipes::Snapshot& snapshot) {
   const auto& [vh, ph, vmod, pmod, has_ps, scale] = recipe;
   if (!RenderScale{scale}.Supported()) return nullptr;
-  ShaderKey key{vh, ph, vmod, pmod, bool(has_ps), scale};
+  const bool use_msl = GetNativeMetalSettings().direct_msl_shaders.Get();
+  ShaderKey key{vh, ph, vmod, pmod, bool(has_ps), scale, use_msl};
   {
     std::lock_guard lock(s_cache_mutex);
     auto it = s_cache.find(key);
@@ -344,6 +455,12 @@ const TranslatedPair* ReplayShaderPair(const recipes::Pair& recipe, const recipe
   auto pixel = snapshot.blobs.find(ph);
   if (vertex == snapshot.blobs.end() || (has_ps && pixel == snapshot.blobs.end())) return nullptr;
   std::string error;
+  if (use_msl) {
+    auto vs = GetAnalyzedMsl(x::ShaderType::kVertex, vh, vertex->second, scale, error, false);
+    auto ps = has_ps ? GetAnalyzedMsl(x::ShaderType::kPixel, ph, pixel->second, scale, error, false) : nullptr;
+    if (!vs || (has_ps && !ps)) return nullptr;
+    return CompilePairMsl(key, *vs, ps.get(), {}, error, false);
+  }
   auto vs = GetAnalyzed(x::ShaderType::kVertex, vh, vertex->second, scale, error, false);
   auto ps = has_ps ? GetAnalyzed(x::ShaderType::kPixel, ph, pixel->second, scale, error, false) : nullptr;
   if (!vs || (has_ps && !ps)) return nullptr;
@@ -381,11 +498,13 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
  timing::Scope translation_timing(timing::ShaderTranslateCompile);
  if(!RenderScale{render_scale}.Supported()){e="unsupported shader render scale";return nullptr;}
 
+ const bool use_msl = GetNativeMetalSettings().direct_msl_shaders.Get();
  struct PreFastSlot {
    uint64_t vh = 0, ph = 0;
    uint32_t scale = 0;
    bool pbe_empty = true;
    bool has_ps = false;
+   bool is_msl = false;
    std::array<uint32_t, 10> regs_sig{};
    const TranslatedPair* ptr = nullptr;
  };
@@ -403,29 +522,46 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
    regs[x::Register::RB_BLENDCONTROL0],
  };
  const uint64_t pre_hash = vh ^ (pbe.empty() ? 0ull : (ph * 0x9e3779b97f4a7c15ull)) ^
-     (uint64_t(cur_sig[0]) << 3) ^ (uint64_t(cur_sig[7]) << 11) ^ (uint64_t(render_scale) << 17);
+     (uint64_t(cur_sig[0]) << 3) ^ (uint64_t(cur_sig[7]) << 11) ^ (uint64_t(render_scale) << 17) ^
+     (use_msl ? 0x55aa55aaull : 0ull);
  auto& pre_slot = s_pre_tls[pre_hash & 255];
  if (!evidence && !vbe.empty() && pre_slot.ptr &&
      pre_slot.vh == vh && pre_slot.ph == (pbe.empty() ? 0ull : ph) &&
      pre_slot.pbe_empty == pbe.empty() && pre_slot.scale == render_scale &&
-     pre_slot.regs_sig == cur_sig) {
+     pre_slot.is_msl == use_msl && pre_slot.regs_sig == cur_sig) {
    timing::RecordShaderIdentity(vh, pre_slot.has_ps ? ph : 0);
    timing::CountShaderCache(true);
    timing::CountShaderCacheBorrowed();
    return pre_slot.ptr;
  }
 
- auto vs_ptr = GetAnalyzed(x::ShaderType::kVertex, vh, vbe, render_scale, e, evidence);
- if (!vs_ptr) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
- std::shared_ptr<AnalyzedShader> ps_ptr;
- if (!pbe.empty()) {
-   ps_ptr = GetAnalyzed(x::ShaderType::kPixel, ph, pbe, render_scale, e, evidence);
-   if (!ps_ptr) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
+ std::shared_ptr<AnalyzedShader> vs_dxbc, ps_dxbc;
+ std::shared_ptr<AnalyzedMslShader> vs_msl, ps_msl;
+ rg::Shader* vs_base = nullptr;
+ rg::Shader* ps_base = nullptr;
+ if (use_msl) {
+   vs_msl = GetAnalyzedMsl(x::ShaderType::kVertex, vh, vbe, render_scale, e, evidence);
+   if (!vs_msl) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
+   vs_base = vs_msl.get();
+   if (!pbe.empty()) {
+     ps_msl = GetAnalyzedMsl(x::ShaderType::kPixel, ph, pbe, render_scale, e, evidence);
+     if (!ps_msl) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
+     ps_base = ps_msl.get();
+   }
+ } else {
+   vs_dxbc = GetAnalyzed(x::ShaderType::kVertex, vh, vbe, render_scale, e, evidence);
+   if (!vs_dxbc) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
+   vs_base = vs_dxbc.get();
+   if (!pbe.empty()) {
+     ps_dxbc = GetAnalyzed(x::ShaderType::kPixel, ph, pbe, render_scale, e, evidence);
+     if (!ps_dxbc) { if (e.empty()) e = "guest shader analysis failed"; return nullptr; }
+     ps_base = ps_dxbc.get();
+   }
  }
 
- auto& vs = *vs_ptr;
- bool is_pixel_needed = ps_ptr && rg::draw_state::IsPixelShaderNeededWithRasterization(*ps_ptr, regs);
- auto ps = is_pixel_needed ? ps_ptr : nullptr;
+ auto& vs = *vs_base;
+ bool is_pixel_needed = ps_base && rg::draw_state::IsPixelShaderNeededWithRasterization(*ps_base, regs);
+ auto* ps = is_pixel_needed ? ps_base : nullptr;
 
  const auto program=regs.Get<reg::SQ_PROGRAM_CNTL>();
  const auto clip=regs.Get<reg::PA_CL_CLIP_CNTL>();
@@ -468,20 +604,23 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
  }
 
  // In-memory cache keyed by authentic guest shader hashes, canonical modification identities, and pixel stage selection.
- ShaderKey key{vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, bool(ps),render_scale};
+ ShaderKey key{vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, bool(ps), render_scale, use_msl};
  timing::RecordShaderIdentity(vh, ps ? ph : 0);
  struct LocalShaderSlot {
    uint64_t hash = 0;
    uint64_t vh = 0, ph = 0, vm = 0, pm = 0;
    uint32_t scale = 0;
+   bool is_msl = false;
    const TranslatedPair* ptr = nullptr;
  };
  static thread_local std::array<LocalShaderSlot, 64> s_tls_shader{};
- const uint64_t sh_hash = vh ^ (ps ? ph : 0) ^ vm.value ^ (ps ? pm.value : 0) ^ (uint64_t(render_scale) << 32);
+ const uint64_t sh_hash = vh ^ (ps ? ph : 0) ^ vm.value ^ (ps ? pm.value : 0) ^
+     (uint64_t(render_scale) << 32) ^ (use_msl ? 0x55aa55aaull : 0ull);
  auto& sslot = s_tls_shader[sh_hash & 63];
  if (sslot.ptr && sslot.hash == sh_hash && sslot.vh == vh && sslot.ph == (ps ? ph : 0) &&
-     sslot.vm == vm.value && sslot.pm == (ps ? pm.value : 0) && sslot.scale == render_scale) {
-   if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, sslot.ptr};
+     sslot.vm == vm.value && sslot.pm == (ps ? pm.value : 0) && sslot.scale == render_scale &&
+     sslot.is_msl == use_msl) {
+   if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), use_msl, cur_sig, sslot.ptr};
    timing::CountShaderCache(true);
    timing::CountShaderCacheBorrowed();
    return sslot.ptr;
@@ -493,20 +632,22 @@ const TranslatedPair* FindOrTranslateGuestPair(const x::RegisterFile& regs,uint6
    if (it != s_cache.end()) {
      timing::CountShaderCache(true);
      timing::CountShaderCacheBorrowed();
-     sslot = {sh_hash, vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, render_scale, it->second.get()};
-     if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, it->second.get()};
+     sslot = {sh_hash, vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, render_scale, use_msl, it->second.get()};
+     if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), use_msl, cur_sig, it->second.get()};
      return it->second.get();
    }
  }
  timing::CountShaderCache(false);
 
- const auto* result = CompilePair(key, vs, ps.get(), dir, e, evidence);
+ const auto* result = use_msl
+     ? CompilePairMsl(key, *vs_msl, is_pixel_needed ? ps_msl.get() : nullptr, dir, e, evidence)
+     : CompilePair(key, *vs_dxbc, is_pixel_needed ? ps_dxbc.get() : nullptr, dir, e, evidence);
  if (!result) return nullptr;
  recipes::RecordBlob(vh, vbe);
  if (ps) recipes::RecordBlob(ph, pbe);
  recipes::RecordPair({vh, ps ? ph : 0, vm.value, pm.value, uint8_t(bool(ps)), render_scale});
- sslot = {sh_hash, vh, ps ? ph : 0, vm.value, pm.value, render_scale, result};
- if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), cur_sig, result};
+ sslot = {sh_hash, vh, ps ? ph : 0, vm.value, ps ? pm.value : 0, render_scale, use_msl, result};
+ if (!evidence) pre_slot = {vh, pbe.empty() ? 0ull : ph, render_scale, pbe.empty(), bool(ps), use_msl, cur_sig, result};
  return result;
 }
 

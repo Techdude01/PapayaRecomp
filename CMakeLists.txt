@@ -85,6 +85,12 @@ if(APPLE)
     target_link_libraries(native_metal_draw_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
     set_target_properties(native_metal_draw_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
         BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
+    add_executable(msl_shader_translator_test EXCLUDE_FROM_ALL tools/msl-shader-translator-test.mm)
+    target_compile_options(msl_shader_translator_test PRIVATE -fobjc-arc)
+    target_include_directories(msl_shader_translator_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}" "${NATIVEX_ROOT}/NativeXRenderer/src" "${REXSDK_DIR}/thirdparty/inja/third_party/include")
+    target_link_libraries(msl_shader_translator_test PRIVATE cosmic_metal_shader native_x_renderer "-framework Metal")
+    set_target_properties(msl_shader_translator_test PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED YES
+        BUILD_RPATH "${COSMICR_MACXENOS}/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib;${COSMICR_MACXENOS}/third_party/metal-shader-converter/lib")
     add_executable(native_metal_timing_test EXCLUDE_FROM_ALL tools/native-metal-timing-test.cpp)
     target_include_directories(native_metal_timing_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(native_metal_timing_test PRIVATE cxx_std_23)
