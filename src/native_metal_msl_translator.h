@@ -13,7 +13,7 @@ namespace cosmic::metal {
 
 // Bump whenever emitted MSL source layout or semantics change to invalidate
 // cached MSL libraries and MTLBinaryArchive pipelines.
-inline constexpr uint32_t kMslTranslatorVersion = 3;
+inline constexpr uint32_t kMslTranslatorVersion = 4;
 
 inline constexpr uint32_t kMslMaxTextureBindings = 32;
 inline constexpr uint32_t kMslMaxSamplerBindings = 16;
@@ -137,8 +137,9 @@ struct alignas(16) MSLSystemConstants {
 
   // Post-swizzle TextureSign bytes (1 byte per fetch constant [0..31]).
   uint32_t texture_swizzled_signs[8] = {};
+  uint32_t texture_exp_adjust[8] = {};
 };
-static_assert(sizeof(MSLSystemConstants) == 304, "MSLSystemConstants layout mismatch");
+static_assert(sizeof(MSLSystemConstants) == 336, "MSLSystemConstants layout mismatch");
 
 class MSLShader : public rex::gpu::Shader {
  public:
@@ -146,6 +147,8 @@ class MSLShader : public rex::gpu::Shader {
    public:
     MSLTranslation(MSLShader& shader, uint64_t modification)
         : Translation(shader, modification) {}
+    bool uses_texture_fetch_words = false;
+    uint32_t max_vertex_fetch_slot = UINT32_MAX;
     const std::string& GetMslSource() const { return msl_source_; }
     void SetMslSource(std::string source) { msl_source_ = std::move(source); }
 
@@ -291,6 +294,8 @@ class MSLShaderTranslator final : public rex::gpu::ShaderTranslator {
   void EmitPixelEpilogue(std::string& out) const;
 
   void AppendLine(const std::string& line);
+  bool uses_texture_fetch_words_ = false;
+  uint32_t max_vertex_fetch_slot_ = UINT32_MAX;
   std::string Indent() const;
 
   float shader_resolution_scale_x_ = 1.0f;

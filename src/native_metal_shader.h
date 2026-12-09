@@ -11,6 +11,8 @@
 namespace cosmic::metal {
 
 struct TranslatedPair {
+  bool pixel_uses_fetches = false;
+  uint32_t vertex_fetches_bytes = 0;
   std::string vertex_msl, pixel_msl;
   bool is_msl = true;
   rex::gpu::Shader::ConstantRegisterMap vertex_constants{}, pixel_constants{};

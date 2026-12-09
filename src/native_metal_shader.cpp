@@ -114,6 +114,13 @@ bool TranslateStageMsl(AnalyzedMslShader& shader, bool pixel, uint64_t modificat
     (pixel ? out.pixel_constants : out.vertex_constants) = shader.GetConstantRegisterMap();
     (pixel ? out.pixel_textures : out.vertex_textures) = shader.GetTextureBindingsAfterTranslation();
     (pixel ? out.pixel_samplers : out.vertex_samplers) = shader.GetSamplerBindingsAfterTranslation();
+    if (pixel) {
+      out.pixel_uses_fetches = stage->uses_texture_fetch_words;
+    } else if (stage->uses_texture_fetch_words) {
+      out.vertex_fetches_bytes = 768;
+    } else if (stage->max_vertex_fetch_slot != UINT32_MAX) {
+      out.vertex_fetches_bytes = ((stage->max_vertex_fetch_slot + 2) / 2) * 16;
+    }
     (pixel ? out.pixel_msl : out.vertex_msl) = stage->GetMslSource();
   }
   const auto& src = pixel ? out.pixel_msl : out.vertex_msl;

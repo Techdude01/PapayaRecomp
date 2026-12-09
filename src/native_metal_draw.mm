@@ -2551,11 +2551,21 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    uint64_t cur_epoch = 0;
    if (can_dxt_fast) {
      std::memcpy(raw_fetch.data(), &fetch, sizeof(raw_fetch));
+     cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
+     auto& local = active_submission->texture_fetch_cache[fetch_idx & 31u];
+     if (local.generation == active_submission->texture_fetch_generation &&
+         local.epoch == cur_epoch && local.raw == raw_fetch) {
+       timing::CountTextureVerificationHit();
+       timing::CountTextureHit();
+       if (local.hd_replaced) hd_replaced_mask |= 1u << fetch_idx;
+       out_base = local.base;
+       out_view = local.view;
+       return true;
+     }
      uint64_t fh = raw_fetch[0] ^ (uint64_t(raw_fetch[1]) * 0x9e3779b97f4a7c15ull) ^
                    (uint64_t(raw_fetch[2]) << 7) ^ (uint64_t(raw_fetch[3]) << 17) ^
                    (uint64_t(raw_fetch[4]) << 27) ^ (uint64_t(raw_fetch[5]) << 37);
      dxt_slot_idx = size_t((fh ^ (fh >> 16)) & 511u);
-     cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
      const auto& ds = s_dxt_fast[dxt_slot_idx];
      if (ds.base && ds.view &&
          ds.view.textureType == (shaders.is_msl ? MTLTextureType2D : MTLTextureType2DArray) &&
@@ -2566,6 +2576,8 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        if (ds.hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
        out_base = ds.base;
        out_view = ds.view;
+       local = {raw_fetch, active_submission->texture_fetch_generation, cur_epoch,
+                ds.base, ds.view, ds.hd_replaced};
        return true;
      }
    }
@@ -2714,7 +2726,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      resolved_view = cached.view;
    }
    out_base=base;out_view=resolved_view;
-   if (can_dxt_fast) {
+   // Only reuse a verified guest texture. Resolved producers and unwatched
+   // guest formats retain their existing per-draw verification.
+   if (can_dxt_fast && !source && !partial_source) {
+     active_submission->texture_fetch_cache[fetch_idx & 31u] = {
+         raw_fetch, active_submission->texture_fetch_generation, cur_epoch,
+         base, resolved_view, this_hd_replaced};
      s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
                                  (__bridge void*)d, raw_fetch,
                                  base, resolved_view, this_hd_replaced};
@@ -2899,11 +2916,21 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    sys.shader_resolution_scale[1] = sf;
  }
  for (const auto& tb : pixel_textures) {
-   if (tb.fetch_constant < 32) {
-     uint8_t signs = x::SwizzleSigns(regs.GetTextureFetch(tb.fetch_constant));
-     sys.texture_swizzled_signs[tb.fetch_constant >> 2] |= uint32_t(signs) << ((tb.fetch_constant & 3u) * 8u);
+   const uint32_t slot = tb.fetch_constant;
+   if (slot < 32) {
+     sys.texture_swizzled_signs[slot >> 2] |=
+         uint32_t(x::SwizzleSigns(regs.GetTextureFetch(slot))) << ((slot & 3u) * 8u);
    }
  }
+ const auto pack_texture_constants = [&](MSLSystemConstants& constants, const auto& textures) {
+   for (const auto& tb : textures) {
+     const uint32_t slot = tb.fetch_constant;
+     if (slot >= 32) continue;
+     const auto fetch = regs.GetTextureFetch(slot);
+     const uint32_t shift = (slot & 3u) * 8u;
+     constants.texture_exp_adjust[slot >> 2] |= uint32_t(uint8_t(fetch.exp_adjust)) << shift;
+   }
+ };
  auto vte=regs.Get<reg::PA_CL_VTE_CNTL>();
  if(vte.vtx_xy_fmt)sys.flags|=kSysFlagXYDividedByW;
  if(vte.vtx_z_fmt)sys.flags|=kSysFlagZDividedByW;
@@ -2934,17 +2961,58 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  sys.vertex_index_max=regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
  const RenderScale rs{render_scale};
  const uint32_t int_scale = (render_scale == RenderScale::k1_5x) ? 1u : render_scale;
+ uint32_t bound_w=target?uint32_t(target.width):uint32_t(depth_target.width);
+ uint32_t bound_h=target?uint32_t(target.height):uint32_t(depth_target.height);
+ struct ViewportScissorCache {
+   std::array<uint32_t, 23> key{};
+   rg::draw_state::HostViewport viewport{};
+   rg::draw_state::Scissor scissor{};
+   bool valid = false;
+ };
+ static thread_local ViewportScissorCache cached;
+ const bool audit_viewport = UpscaleAuditState::Enabled();
+ const std::array<uint32_t, 23> key{
+       regs[x::Register::PA_CL_VPORT_XSCALE],
+       regs[x::Register::PA_CL_VPORT_XOFFSET],
+       regs[x::Register::PA_CL_VPORT_YSCALE],
+       regs[x::Register::PA_CL_VPORT_YOFFSET],
+       regs[x::Register::PA_CL_VPORT_ZSCALE],
+       regs[x::Register::PA_CL_VPORT_ZOFFSET],
+       regs[x::Register::PA_CL_VTE_CNTL],
+       regs[x::Register::PA_SC_WINDOW_OFFSET],
+       regs[x::Register::PA_SC_WINDOW_SCISSOR_TL],
+       regs[x::Register::PA_SC_WINDOW_SCISSOR_BR],
+       regs[x::Register::PA_SC_SCREEN_SCISSOR_TL],
+       regs[x::Register::PA_SC_SCREEN_SCISSOR_BR],
+       regs[x::Register::PA_CL_CLIP_CNTL],
+       regs[x::Register::PA_SU_SC_MODE_CNTL],
+       regs[x::Register::PA_SU_VTX_CNTL],
+       regs[x::Register::RB_DEPTH_INFO],
+       regs[x::Register::RB_SURFACE_INFO],
+       depth.value, render_scale, uint32_t(shaders.pixel_writes_depth), bound_w, bound_h,
+       uint32_t(GetXenosSettingsForMetal().half_pixel_offset.Get())};
  rg::draw_state::HostViewport vp;
- rg::draw_state::GetHostViewport(GetXenosSettingsForMetal(),regs,int_scale,int_scale,true,16384,16384,true,depth,false,false,shaders.pixel_writes_depth,vp);
- if(render_scale == RenderScale::k1_5x){
-   for(unsigned axis=0;axis<2;++axis){
-     const int32_t x0=vp.xy_offset[axis];
-     const int32_t x1=x0+int32_t(vp.xy_extent[axis]);
-     const int32_t hx0=(x0>=0)?int32_t(rs.HostCoord(uint32_t(x0))):-int32_t(rs.HostCoord(uint32_t(-x0)));
-     const int32_t hx1=(x1>=0)?int32_t(rs.HostCoord(uint32_t(x1))):-int32_t(rs.HostCoord(uint32_t(-x1)));
-     vp.xy_offset[axis]=hx0;
-     vp.xy_extent[axis]=uint32_t(std::max(hx1-hx0,1));
+ rg::draw_state::Scissor sc;
+ if (!audit_viewport && cached.valid && cached.key == key) {
+   vp = cached.viewport;
+   sc = cached.scissor;
+ } else {
+   rg::draw_state::GetHostViewport(GetXenosSettingsForMetal(),regs,int_scale,int_scale,true,16384,16384,true,depth,false,false,shaders.pixel_writes_depth,vp);
+   if(render_scale == RenderScale::k1_5x){
+     for(unsigned axis=0;axis<2;++axis){
+       const int32_t x0=vp.xy_offset[axis];
+       const int32_t x1=x0+int32_t(vp.xy_extent[axis]);
+       const int32_t hx0=(x0>=0)?int32_t(rs.HostCoord(uint32_t(x0))):-int32_t(rs.HostCoord(uint32_t(-x0)));
+       const int32_t hx1=(x1>=0)?int32_t(rs.HostCoord(uint32_t(x1))):-int32_t(rs.HostCoord(uint32_t(-x1)));
+       vp.xy_offset[axis]=hx0;
+       vp.xy_extent[axis]=uint32_t(std::max(hx1-hx0,1));
+     }
    }
+  rg::draw_state::GetScissor(regs,sc);
+   Rect host_sc{};
+   if(!rs.Rectangle({sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]},host_sc)){e="scaled scissor extent unsupported";return false;}
+   sc.offset[0]=host_sc.x;sc.offset[1]=host_sc.y;sc.extent[0]=host_sc.width;sc.extent[1]=host_sc.height;
+   if (!audit_viewport) cached = {key, vp, sc, true};
  }
  for(int i=0;i<3;++i){sys.ndc_scale[i]=vp.ndc_scale[i];sys.ndc_offset[i]=vp.ndc_offset[i];}
  if (active_submission && active_submission->temporal_enabled &&
@@ -2993,12 +3061,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    sys.point_screen_diameter_to_ndc_radius[0]=rs.Factor()/std::max(vp.xy_extent[0],uint32_t(1));
    sys.point_screen_diameter_to_ndc_radius[1]=rs.Factor()/std::max(vp.xy_extent[1],uint32_t(1));
  }
- rg::draw_state::Scissor sc;rg::draw_state::GetScissor(regs,sc);
- Rect host_sc{};
- if(!rs.Rectangle({sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]},host_sc)){e="scaled scissor extent unsupported";return false;}
- sc.offset[0]=host_sc.x;sc.offset[1]=host_sc.y;sc.extent[0]=host_sc.width;sc.extent[1]=host_sc.height;
- uint32_t bound_w=target?uint32_t(target.width):uint32_t(depth_target.width);
- uint32_t bound_h=target?uint32_t(target.height):uint32_t(depth_target.height);
  if(!vp.xy_extent[0]||!vp.xy_extent[1]||!sc.extent[0]||!sc.extent[1]||sc.offset[0]+sc.extent[0]>bound_w||sc.offset[1]+sc.extent[1]>bound_h){e="viewport/scissor outside target";return false;}
  if (UpscaleAuditState::Enabled()) {
    auto& audit = UpscaleAuditState::Get();
@@ -3009,7 +3071,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        bound_w, bound_h});
  }
  sys_vp_timing.Stop();
- auto pack=[&](const rg::Shader::ConstantRegisterMap& m,uint32_t base,void* destination){auto* p=static_cast<uint8_t*>(destination);std::memset(p,0,16*std::max(1u,m.float_count));for(int b=0;b<4;++b){uint64_t bits=m.float_bitmap[b];while(bits){int i=__builtin_ctzll(bits);bits&=bits-1;std::memcpy(p,&regs[base+(b<<8)+(i<<2)],16);p+=16;}}};
+ auto pack=[&](const rg::Shader::ConstantRegisterMap& m,uint32_t base,void* destination){auto* p=static_cast<uint8_t*>(destination);if(!m.float_count)std::memset(p,0,16);for(int b=0;b<4;++b){uint64_t bits=m.float_bitmap[b];while(bits){int i=__builtin_ctzll(bits);bits&=bits-1;std::memcpy(p,&regs[base+(b<<8)+(i<<2)],16);p+=16;}}};
  const size_t vfloat_size=16*std::max(1u,shaders.vertex_constants.float_count),pfloat_size=16*std::max(1u,shaders.pixel_constants.float_count);
  timing::Scope snapshot_timing(timing::GuestSnapshot);
  auto shared=GetSharedGuestMemoryBuffer(d, memory);
@@ -3054,8 +3116,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    if(!ring){e="batched vertex ring allocation failed";return false;}
    auto* destination = static_cast<uint8_t*>(ring.contents);
    const auto* source = static_cast<const uint8_t*>(shared.contents);
-   auto& uploads = active_submission->vertex_upload_offsets;
-   if (uploads.bucket_count() < 512) uploads.reserve(512);
    for (uint32_t slot : active_vertex_slots) {
      const auto fetch = regs.GetVertexFetch(slot);
      const uint64_t address = uint64_t(fetch.address) * 4;
@@ -3065,16 +3125,23 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        const uint64_t start = copy.address & 0x1fffffffu;
        return start < address + bytes && address < start + copy.size;
      });
-     if (!has_inline_overlay) {
-       const uint64_t vhash = XXH3_64bits(source + address, bytes);
-       const auto prior = uploads.find(key);
-       // Guest writes can occur between draws in one batch. Compare a fast SIMD
-       // XXH3 hash of guest source memory instead of reading back the GPU ring.
-       if (prior != uploads.end() && prior->second.hash == vhash) {
-         vertex_ring_offsets[slot] = prior->second.offset;
+     auto* entry = has_inline_overlay ? nullptr : active_submission->FindVertexUpload(key);
+     uint64_t source_hash = 0;
+     const bool reused_key = entry && entry->generation == active_submission->vertex_upload_gen;
+     if (reused_key) {
+       source_hash = XXH3_64bits(source + address, bytes);
+       if (!entry->hash_computed) {
+         entry->hash = XXH3_64bits(destination + entry->offset, bytes);
+         entry->hash_computed = true;
+       }
+       if (source_hash == entry->hash) {
+         vertex_ring_offsets[slot] = entry->offset;
          continue;
        }
-       uploads.insert_or_assign(key, SubmissionBatch::VertexUploadEntry{active_submission->vertex_offset, vhash});
+     }
+     if (entry) {
+       *entry = {key, active_submission->vertex_offset, source_hash,
+                 active_submission->vertex_upload_gen, reused_key};
      }
      const size_t offset = active_submission->vertex_offset;
      vertex_ring_offsets[slot] = offset;
@@ -3245,20 +3312,33 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  }
   {
     MSLSystemConstants msl_vs_sys = sys;
+    pack_texture_constants(msl_vs_sys, shaders.vertex_textures);
     std::memcpy(msl_vs_sys.lod_bias, msl_vs_lod_bias.data(), sizeof(msl_vs_sys.lod_bias));
     alignas(16) uint8_t vfb_local[4096];
     alignas(16) uint8_t pfb_local[4096];
     alignas(16) uint8_t fetches_local[768];
     pack(shaders.vertex_constants, std::to_underlying(x::Register::SHADER_CONSTANT_000_X), vfb_local);
-    std::memcpy(fetches_local, &regs[x::Register::SHADER_CONSTANT_FETCH_00_0], 768);
-    if (defer_draw) {
-      for (uint32_t slot : active_vertex_slots) {
-        auto f = regs.GetVertexFetch(slot);
-        f.address = vertex_ring_offsets[slot] / 4;
-        std::memcpy(fetches_local + slot * sizeof(f), &f, sizeof(f));
+    if (shaders.vertex_fetches_bytes) {
+      std::memcpy(fetches_local, &regs[x::Register::SHADER_CONSTANT_FETCH_00_0],
+                  shaders.vertex_fetches_bytes);
+      if (defer_draw) {
+        for (uint32_t slot : active_vertex_slots) {
+          auto f = regs.GetVertexFetch(slot);
+          if ((slot + 1) * sizeof(f) > shaders.vertex_fetches_bytes) continue;
+          f.address = vertex_ring_offsets[slot] / 4;
+          std::memcpy(fetches_local + slot * sizeof(f), &f, sizeof(f));
+        }
       }
     }
-    [enc setVertexBytes:&msl_vs_sys length:sizeof(msl_vs_sys) atIndex:0];
+    auto* es = can_dedup ? &active_submission->encoder_state : nullptr;
+    const uint64_t vs_hash = es ? XXH3_64bits(&msl_vs_sys, sizeof(msl_vs_sys)) : 0;
+    if (!es || !es->has_vs_sys_hash || es->bound_vs_sys_hash != vs_hash) {
+      [enc setVertexBytes:&msl_vs_sys length:sizeof(msl_vs_sys) atIndex:0];
+      if (es) {
+        es->bound_vs_sys_hash = vs_hash;
+        es->has_vs_sys_hash = true;
+      }
+    }
     const bool vs_uses_bl = shaders.vertex_constants.loop_bitmap != 0 ||
         (shaders.vertex_constants.bool_bitmap[0] | shaders.vertex_constants.bool_bitmap[1] |
          shaders.vertex_constants.bool_bitmap[2] | shaders.vertex_constants.bool_bitmap[3] |
@@ -3270,7 +3350,9 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
     if (shaders.vertex_constants.float_count > 0) {
       [enc setVertexBytes:vfb_local length:vfloat_size atIndex:2];
     }
-    [enc setVertexBytes:fetches_local length:768 atIndex:3];
+    if (shaders.vertex_fetches_bytes) {
+      [enc setVertexBytes:fetches_local length:shaders.vertex_fetches_bytes atIndex:3];
+    }
     if (!can_dedup || active_submission->encoder_state.bound_views != draw_shared) {
       [enc setVertexBuffer:draw_shared offset:0 atIndex:4];
       if (can_dedup) active_submission->encoder_state.bound_views = draw_shared;
@@ -3278,21 +3360,35 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
     for (const auto& tb : shaders.vertex_textures) {
       if (tb.bindless_descriptor_index < kMslMaxTextureBindings &&
           msl_vs_textures[tb.bindless_descriptor_index]) {
-        [enc setVertexTexture:msl_vs_textures[tb.bindless_descriptor_index]
-                      atIndex:tb.bindless_descriptor_index];
+        const void* resource = (__bridge const void*)msl_vs_textures[tb.bindless_descriptor_index];
+        if (!es || es->bound_vs_textures[tb.bindless_descriptor_index] != resource) {
+          [enc setVertexTexture:msl_vs_textures[tb.bindless_descriptor_index] atIndex:tb.bindless_descriptor_index];
+          if (es) es->bound_vs_textures[tb.bindless_descriptor_index] = resource;
+        }
       }
     }
     for (const auto& sb : shaders.vertex_samplers) {
       if (sb.bindless_descriptor_index < kMslMaxSamplerBindings &&
           msl_vs_samplers[sb.bindless_descriptor_index]) {
-        [enc setVertexSamplerState:msl_vs_samplers[sb.bindless_descriptor_index]
-                           atIndex:sb.bindless_descriptor_index];
+        const void* resource = (__bridge const void*)msl_vs_samplers[sb.bindless_descriptor_index];
+        if (!es || es->bound_vs_samplers[sb.bindless_descriptor_index] != resource) {
+          [enc setVertexSamplerState:msl_vs_samplers[sb.bindless_descriptor_index] atIndex:sb.bindless_descriptor_index];
+          if (es) es->bound_vs_samplers[sb.bindless_descriptor_index] = resource;
+        }
       }
     }
     if (effective_pixel) {
       MSLSystemConstants msl_ps_sys = sys;
+      pack_texture_constants(msl_ps_sys, pixel_textures);
       std::memcpy(msl_ps_sys.lod_bias, msl_ps_lod_bias.data(), sizeof(msl_ps_sys.lod_bias));
-      [enc setFragmentBytes:&msl_ps_sys length:sizeof(msl_ps_sys) atIndex:0];
+      const uint64_t ps_hash = es ? XXH3_64bits(&msl_ps_sys, sizeof(msl_ps_sys)) : 0;
+      if (!es || !es->has_ps_sys_hash || es->bound_ps_sys_hash != ps_hash) {
+        [enc setFragmentBytes:&msl_ps_sys length:sizeof(msl_ps_sys) atIndex:0];
+        if (es) {
+          es->bound_ps_sys_hash = ps_hash;
+          es->has_ps_sys_hash = true;
+        }
+      }
       const bool ps_uses_bl = shaders.pixel_constants.loop_bitmap != 0 ||
           (shaders.pixel_constants.bool_bitmap[0] | shaders.pixel_constants.bool_bitmap[1] |
            shaders.pixel_constants.bool_bitmap[2] | shaders.pixel_constants.bool_bitmap[3] |
@@ -3305,21 +3401,27 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
         pack(shaders.pixel_constants, std::to_underlying(x::Register::SHADER_CONSTANT_256_X), pfb_local);
         [enc setFragmentBytes:pfb_local length:pfloat_size atIndex:2];
       }
-      if (!pixel_textures.empty()) {
-        [enc setFragmentBytes:fetches_local length:768 atIndex:3];
+      if (shaders.pixel_uses_fetches) {
+        [enc setFragmentBytes:&regs[x::Register::SHADER_CONSTANT_FETCH_00_0] length:768 atIndex:3];
       }
       for (const auto& tb : pixel_textures) {
         if (tb.bindless_descriptor_index < kMslMaxTextureBindings &&
             msl_ps_textures[tb.bindless_descriptor_index]) {
-          [enc setFragmentTexture:msl_ps_textures[tb.bindless_descriptor_index]
-                          atIndex:tb.bindless_descriptor_index];
+          const void* resource = (__bridge const void*)msl_ps_textures[tb.bindless_descriptor_index];
+          if (!es || es->bound_ps_textures[tb.bindless_descriptor_index] != resource) {
+            [enc setFragmentTexture:msl_ps_textures[tb.bindless_descriptor_index] atIndex:tb.bindless_descriptor_index];
+            if (es) es->bound_ps_textures[tb.bindless_descriptor_index] = resource;
+          }
         }
       }
       for (const auto& sb : pixel_samplers) {
         if (sb.bindless_descriptor_index < kMslMaxSamplerBindings &&
             msl_ps_samplers[sb.bindless_descriptor_index]) {
-          [enc setFragmentSamplerState:msl_ps_samplers[sb.bindless_descriptor_index]
-                               atIndex:sb.bindless_descriptor_index];
+          const void* resource = (__bridge const void*)msl_ps_samplers[sb.bindless_descriptor_index];
+          if (!es || es->bound_ps_samplers[sb.bindless_descriptor_index] != resource) {
+            [enc setFragmentSamplerState:msl_ps_samplers[sb.bindless_descriptor_index] atIndex:sb.bindless_descriptor_index];
+            if (es) es->bound_ps_samplers[sb.bindless_descriptor_index] = resource;
+          }
         }
       }
     }
@@ -3377,10 +3479,15 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  float bb=regs.Get<float>(x::Register::RB_BLEND_BLUE);
  float ba=regs.Get<float>(x::Register::RB_BLEND_ALPHA);
 
- [enc setBlendColorRed:br green:bg blue:bb alpha:ba];
- if (can_dedup) {
-   active_submission->encoder_state.blend_color = {br, bg, bb, ba};
-   active_submission->encoder_state.has_blend_color = true;
+ const auto* blend_state = can_dedup ? &active_submission->encoder_state : nullptr;
+ if (!blend_state || !blend_state->has_blend_color ||
+     blend_state->blend_color.r != br || blend_state->blend_color.g != bg ||
+     blend_state->blend_color.b != bb || blend_state->blend_color.a != ba) {
+   [enc setBlendColorRed:br green:bg blue:bb alpha:ba];
+   if (can_dedup) {
+     active_submission->encoder_state.blend_color = {br, bg, bb, ba};
+     active_submission->encoder_state.has_blend_color = true;
+   }
  }
 
  float depth_bias = 0.0f, depth_slope = 0.0f;
@@ -3868,6 +3975,7 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
     [enc setStencilReferenceValue:masks.stencilref];
   }
   [enc setVertexBytes:&sys length:sizeof(sys) atIndex:0];
+  if (can_dedup) active_submission->encoder_state.has_vs_sys_hash = false;
   [enc setVertexBytes:&regs[x::Register::SHADER_CONSTANT_BOOL_000_031] length:160 atIndex:1];
   [enc setVertexBuffer:unused offset:0 atIndex:2];
   [enc setVertexBytes:msl_fetches_local length:768 atIndex:3];

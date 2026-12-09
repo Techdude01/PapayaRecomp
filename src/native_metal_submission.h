@@ -76,6 +76,16 @@ struct SubmissionBatch {
   bool dedup_residency=true;
   bool allow_invalid_texture_fetches = false;
   static inline std::atomic<uint64_t> next_texture_cache_session{1};
+  struct TextureFetchCacheEntry {
+    std::array<uint32_t, 6> raw{};
+    uint64_t generation = 0;
+    uint64_t epoch = 0;
+    id<MTLTexture> base = nil;
+    id<MTLTexture> view = nil;
+    bool hd_replaced = false;
+  };
+  std::array<TextureFetchCacheEntry, 32> texture_fetch_cache{};
+  uint64_t texture_fetch_generation = 1;
   uint64_t texture_cache_session = next_texture_cache_session.fetch_add(1, std::memory_order_relaxed);
   const std::function<void(uint32_t, uint32_t)>* texture_write_watch = nullptr;
   std::function<bool(uint32_t, uint32_t)> texture_write_coverage;
@@ -205,6 +215,11 @@ struct SubmissionBatch {
     size_t bound_views_offset = SIZE_MAX;
     size_t bound_samplers_offset = SIZE_MAX;
 
+    std::array<const void*, 32> bound_ps_textures{}, bound_vs_textures{};
+    std::array<const void*, 16> bound_ps_samplers{}, bound_vs_samplers{};
+    uint64_t bound_vs_sys_hash = 0, bound_ps_sys_hash = 0;
+    bool has_vs_sys_hash = false, has_ps_sys_hash = false;
+
     DeclaredResidency residency;
 
     void Reset() {
@@ -218,6 +233,11 @@ struct SubmissionBatch {
       has_winding = false;
       has_cull_mode = false;
       has_blend_color = false;
+      bound_ps_textures.fill(nullptr);
+      bound_vs_textures.fill(nullptr);
+      bound_ps_samplers.fill(nullptr);
+      bound_vs_samplers.fill(nullptr);
+      has_vs_sys_hash = has_ps_sys_hash = false;
       has_depth_bias = false;
       has_fill_mode = false;
       bound_root = nil;
@@ -300,10 +320,26 @@ struct SubmissionBatch {
   std::array<id<MTLBuffer>,kFrames> vertices{};
   size_t vertex_offset=0;
   struct VertexUploadEntry {
+    uint64_t key = 0;
     size_t offset = 0;
     uint64_t hash = 0;
+    uint64_t generation = 0;
+    bool hash_computed = false;
   };
-  std::unordered_map<uint64_t, VertexUploadEntry> vertex_upload_offsets;
+  std::array<VertexUploadEntry, 1024> vertex_upload_offsets{};
+  uint64_t vertex_upload_gen = 1;
+
+  VertexUploadEntry* FindVertexUpload(uint64_t key) {
+    const size_t mask = vertex_upload_offsets.size() - 1;
+    const uint64_t mixed = (key ^ (key >> 33)) * 0xff51afd7ed558ccdull;
+    size_t slot = (mixed ^ (mixed >> 33)) & mask;
+    // Bound probing when a busy batch overfills the table. A miss only costs a copy.
+    for (size_t probe = 0; probe < 8; ++probe, slot = (slot + 1) & mask) {
+      auto& entry = vertex_upload_offsets[slot];
+      if (entry.generation != vertex_upload_gen || entry.key == key) return &entry;
+    }
+    return nullptr;
+  }
   std::array<id<MTLBuffer>,kFrames> indices{};
   size_t index_offset=0;
   std::array<id<MTLBuffer>,kFrames> constants{};
@@ -431,7 +467,7 @@ struct SubmissionBatch {
       CommitPrePassUploads(false);
       pending[batch_id%kFrames]=submitted;[submitted commit];
       if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
-      ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;return true;
+      ++batch_id;vertex_offset=0;++vertex_upload_gen;++texture_fetch_generation;index_offset=0;constant_offset=0;return true;
     }
     if(timing::active)++timing::active->flushes_sync;
     timing::Scope wait(timing::GpuWait);
@@ -456,7 +492,7 @@ struct SubmissionBatch {
       census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(submitted.status));
     }
     guest_writes.clear(); // This queue's older submissions are also complete.
-    ++batch_id;vertex_offset=0;vertex_upload_offsets.clear();index_offset=0;constant_offset=0;
+    ++batch_id;vertex_offset=0;++vertex_upload_gen;++texture_fetch_generation;index_offset=0;constant_offset=0;
     for (auto& fn : *completions) {
       if (fn) fn(true, static_cast<uint32_t>(submitted.status));
     }

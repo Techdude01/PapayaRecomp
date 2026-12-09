@@ -57,6 +57,8 @@ MSLShaderTranslator::MSLShaderTranslator() = default;
 
 void MSLShaderTranslator::Reset() {
   ShaderTranslator::Reset();
+  uses_texture_fetch_words_ = false;
+  max_vertex_fetch_slot_ = UINT32_MAX;
   uses_switch_cf_ = false;
   uses_predication_ = false;
   uses_vfetch_ = false;
@@ -536,6 +538,8 @@ void MSLShaderTranslator::ProcessVertexFetchInstruction(
     uint32_t fc = instr.operands[1].storage_index;
     AppendLine("{");
     ++indent_level_;
+    max_vertex_fetch_slot_ = max_vertex_fetch_slot_ == UINT32_MAX
+        ? fc : std::max(max_vertex_fetch_slot_, fc);
     AppendLine("uint vf_base = (fetches[" + std::to_string(fc * 2u) + "u] & ~3u) >> 2u;");
     if (instr.attributes.stride) {
       std::string idx_expr = FormatOperandComponent(instr.operands[0], 0);
@@ -561,6 +565,8 @@ void MSLShaderTranslator::ProcessVertexFetchInstruction(
   uint32_t fc = instr.operands[1].storage_index;
   AppendLine("{");
   ++indent_level_;
+  max_vertex_fetch_slot_ = max_vertex_fetch_slot_ == UINT32_MAX
+      ? fc : std::max(max_vertex_fetch_slot_, fc);
   AppendLine("uint vf_end = fetches[" + std::to_string(fc * 2u + 1u) + "u] & 3u;");
   // Vectorized coalesced loads when needed_words is contiguous from word 0.
   int32_t base_off = instr.attributes.offset;
@@ -820,6 +826,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     ++indent_level_;
     AppendLine("float3 _wc = " + FormatOperand(instr.operands[0], 3) + ";");
     if (!instr.attributes.unnormalized_coordinates) {
+      uses_texture_fetch_words_ = true;
       AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
       if (instr.dimension == x::FetchOpDimension::k1D) {
         AppendLine("_wc.x *= float((tf_w2 & 0xFFFFFFu) + 1u);");
@@ -846,6 +853,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     ++indent_level_;
     if (IsPixelShader()) {
       AppendLine("float2 _lc = " + FormatOperand(instr.operands[0], 2) + ";");
+      uses_texture_fetch_words_ = true;
       AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
       AppendLine("float2 _lsz = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
       AppendLine("float2 _dx = dfdx(_lc * _lsz), _dy = dfdy(_lc * _lsz);");
@@ -892,6 +900,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     AppendLine("float tf_u = " + FormatOperandComponent(instr.operands[0], 0) + ";");
     bool has_offset = (instr.attributes.offset_x != 0.0f);
     if (instr.attributes.unnormalized_coordinates || has_offset) {
+      uses_texture_fetch_words_ = true;
       AppendLine("float tf_w = float((fetches[" + std::to_string(fc * 6u + 2u) + "u] & 0xFFFFFFu) + 1u);");
       if (instr.attributes.unnormalized_coordinates) AppendLine("tf_u /= tf_w;");
       if (has_offset) AppendLine("tf_u += " + FormatFloat(instr.attributes.offset_x) + " / tf_w;");
@@ -902,6 +911,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     AppendLine("float3 tf_stf = " + FormatOperand(instr.operands[0], 3) + ";");
     bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f);
     if (instr.attributes.unnormalized_coordinates || has_offset) {
+      uses_texture_fetch_words_ = true;
       AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
       AppendLine("float2 tf_size = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
       if (instr.attributes.unnormalized_coordinates) AppendLine("tf_stf.xy /= tf_size;");
@@ -929,6 +939,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f ||
                        instr.attributes.offset_z != 0.0f);
     if (instr.attributes.unnormalized_coordinates || has_offset) {
+      uses_texture_fetch_words_ = true;
       AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
       AppendLine("float3 tf_size = float3(float((tf_w2 & 0x7FFu) + 1u), float(((tf_w2 >> 11u) & 0x7FFu) + 1u), float(((tf_w2 >> 22u) & 0x3FFu) + 1u));");
       if (instr.attributes.unnormalized_coordinates) AppendLine("tf_uvw /= tf_size;");
@@ -956,6 +967,7 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     AppendLine("float2 tf_uv = " + FormatOperand(instr.operands[0], 2) + ";");
     bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f);
     if (instr.attributes.unnormalized_coordinates || has_offset) {
+      uses_texture_fetch_words_ = true;
       AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
       AppendLine("float2 tf_size = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
       if (instr.attributes.unnormalized_coordinates) {
@@ -992,7 +1004,8 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
   AppendLine("uint tf_signs = (sys.texture_swizzled_signs[" + std::to_string(fc >> 2) + "u] >> " +
              std::to_string((fc & 3u) * 8u) + "u) & 0xFFu;");
   AppendLine("if (tf_signs != 0u) tf_val = xe_apply_tex_signs(tf_val, tf_signs);");
-  AppendLine("int tf_ea = int(fetches[" + std::to_string(fc * 6u + 3u) + "u] << 13u) >> 26;");
+  AppendLine("int tf_ea = int(sys.texture_exp_adjust[" + std::to_string(fc >> 2) +
+             "u] << " + std::to_string(24u - (fc & 3u) * 8u) + "u) >> 24;");
   AppendLine("if (tf_ea != 0) tf_val *= exp2(float(tf_ea));");
   EmitStoreResult(instr.result, "tf_val", false);
   --indent_level_;
@@ -1350,6 +1363,7 @@ struct MSLSystemConstants {
   float4 color_exp_bias;
   float lod_bias[16];
   uint texture_swizzled_signs[8];
+  uint texture_exp_adjust[8];
 };
 
 struct MSLBoolLoopConstants {
@@ -1756,8 +1770,11 @@ std::vector<rex::u8> MSLShaderTranslator::CompleteTranslation() {
   }
 
   auto& msl_shader = static_cast<MSLShader&>(GetCurrentShader());
+  auto& stage = static_cast<MSLShader::MSLTranslation&>(GetCurrentTranslation());
+  stage.uses_texture_fetch_words = uses_texture_fetch_words_;
+  stage.max_vertex_fetch_slot = max_vertex_fetch_slot_;
   msl_shader.SetTranslatedBindings(texture_bindings_, sampler_bindings_);
-  static_cast<MSLShader::MSLTranslation&>(GetCurrentTranslation()).SetMslSource(emitted_source_);
+  stage.SetMslSource(emitted_source_);
 
   std::vector<rex::u8> bytes(emitted_source_.size());
   if (!emitted_source_.empty()) {

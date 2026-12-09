@@ -45,6 +45,7 @@ struct GuestExecutor::Impl {
   std::array<std::atomic<uint64_t>,2048> cpu_dirty_pages{};
   void ApplyCpuWrites(){
     if(!cpu_dirty_pending.exchange(false,std::memory_order_acquire))return;
+    ++submission.texture_fetch_generation;
     uint32_t range_start = 0, range_len = 0;
     auto flush_range = [this, &range_start, &range_len]() {
       if (range_len > 0) {
@@ -1266,6 +1267,7 @@ fragment half4 light_fragment(float4 position [[position]],
     return it==targets.end()?nil:it->second.texture;
   }
   bool ResolveColor(const Command& c,std::string& error) {
+    ++submission.texture_fetch_generation;
     timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
     const uint32_t flags=c.r[1],endian=c.dest_info&7;
     GuestSurface full=TiledSurface(c.surfaces[0]);
@@ -1608,6 +1610,7 @@ fragment half4 light_fragment(float4 position [[position]],
     return true;
   }
   bool ResolveDepth(const Command& c, std::string& error) {
+    ++submission.texture_fetch_generation;
     timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
     const GuestSurface s=EffectiveSurface(c.surfaces[0]);
     reg::RB_COPY_CONTROL cc; cc.value = c.r[1];
