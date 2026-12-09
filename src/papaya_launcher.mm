@@ -184,17 +184,6 @@ void RunPrecacheIfNeeded(const std::filesystem::path& bin,
   std::unique_ptr<cosmic::launcher::WebViewWindow> window_;
 }
 
-- (void)schedulePrecacheForBin:(const std::filesystem::path&)bin
-                      gameRoot:(const std::filesystem::path&)root {
-  if (!precache_queue_ || root.empty() || !std::filesystem::is_regular_file(bin)) return;
-  const auto bin_copy = bin;
-  const auto exe_copy = exe_dir_;
-  const auto root_copy = root;
-  dispatch_async(precache_queue_, ^{
-    RunPrecacheIfNeeded(bin_copy, exe_copy, root_copy);
-  });
-}
-
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
   (void)note;
   exe_dir_ = ExecutableDir();
@@ -240,8 +229,18 @@ void RunPrecacheIfNeeded(const std::filesystem::path& bin,
 
     auto validator = [self, entry, id, bin](const std::filesystem::path& root) -> cosmic::launcher::Validation {
       auto v = papaya::VerifyCatalogGameDir(entry, root);
-      if (v.ok && id == "cosmic_destruct") {
-        [self schedulePrecacheForBin:bin gameRoot:root];
+      if (v.ok && id == "cosmic_destruct" && self->precache_queue_ &&
+          !IsPrecacheComplete(self->exe_dir_, root)) {
+        auto it = self->models_.find(id);
+        std::shared_ptr<cosmic::launcher::Model> m = (it != self->models_.end()) ? it->second : nullptr;
+        if (m) m->SetWarmingCache(true);
+        const auto bin_copy = bin;
+        const auto exe_copy = self->exe_dir_;
+        const auto root_copy = root;
+        dispatch_sync(self->precache_queue_, ^{
+          RunPrecacheIfNeeded(bin_copy, exe_copy, root_copy);
+        });
+        if (m) m->SetWarmingCache(false);
       }
       return {v.ok, root, v.message};
     };
@@ -315,10 +314,10 @@ void RunPrecacheIfNeeded(const std::filesystem::path& bin,
         model->SelectGameFolder(resolved);
       }
     }
-    model->Verify();
 
     stores_[id] = std::move(store);
-    models_[id] = std::move(model);
+    models_[id] = model;
+    model->Verify();
     mg.games.push_back({
         .id = id,
         .title = std::string(entry.subtitle),

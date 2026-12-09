@@ -1,5 +1,6 @@
 #pragma once
 #include "product_settings.h"
+#include <atomic>
 #include <future>
 #include <map>
 #include <memory>
@@ -28,6 +29,8 @@ class Model {
   bool Locked(settings::Field field) const;
   std::string OverrideLabel(settings::Field field) const;
   bool Busy() const { return job_.valid(); }
+  bool WarmingCache() const { return warming_cache_.load(std::memory_order_relaxed); }
+  void SetWarmingCache(bool warming) { warming_cache_.store(warming, std::memory_order_relaxed); }
   bool Started() const { return started_; }
   bool CanResume() const { return started_ && !cancelled_; }
   bool CanPlay() const;
@@ -56,6 +59,7 @@ class Model {
   Validation validated_;
   bool play_after_check_ = false, started_ = false, cancelled_ = false;
   bool live_hud_ = false;
+  std::atomic<bool> warming_cache_{false};
   std::string message_ = "Choose your game folder to get started.", error_;
 };
 }  // namespace cosmic::launcher

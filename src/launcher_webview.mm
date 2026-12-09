@@ -199,6 +199,7 @@ std::string BuildStateJson(Model& model, const HdUiState& hd,
       {"gameRoot", model.GameRoot().string()},
       {"verified", model.Verified()},
       {"busy", model.Busy()},
+      {"warmingCache", model.WarmingCache()},
       {"canPlay", model.CanPlay()},
       {"unsaved", model.UnsavedChanges()},
       {"message", model.Message()},
@@ -916,6 +917,9 @@ function render() {
   if (st.error) {
     fm.className = 'footer-meta err';
     fm.textContent = st.error;
+  } else if (st.warmingCache) {
+    fm.className = 'footer-meta';
+    fm.innerHTML = `<span>Warming shader cache…</span> · Preparing Metal pipelines for smooth gameplay`;
   } else {
     fm.className = 'footer-meta';
     const resTag = st.metalfx && st.res !== '720p' ? `${esc(st.res)} MetalFX` : esc(st.res);
@@ -924,7 +928,7 @@ function render() {
   }
   document.getElementById('btnReset').disabled = st.busy;
   document.getElementById('btnPlay').disabled = !st.canPlay;
-  document.getElementById('btnPlayLabel').textContent = st.busy ? 'Checking...' : 'Launch Game';
+  document.getElementById('btnPlayLabel').textContent = st.warmingCache ? 'Warming Cache…' : (st.busy ? 'Checking...' : 'Launch Game');
 }
 
 window.__updateState = function(next) {
