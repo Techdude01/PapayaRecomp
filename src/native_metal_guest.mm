@@ -175,47 +175,62 @@ vertex float4 light_vertex(uint id [[vertex_id]]) {
 }
 fragment half4 light_fragment(float4 position [[position]],
                               texture2d<half, access::read> light [[texture(0)]],
-                              depth2d<float, access::read> coarse [[texture(1)]],
+                              depth2d<float, access::sample> coarse [[texture(1)]],
                               depth2d<float, access::read> scene [[texture(2)]]) {
+  constexpr sampler s_gather(coord::normalized, filter::nearest, address::clamp_to_edge);
   int2 size(light.get_width(), light.get_height());
-  int2 sp = int2(position.xy);
-  int2 smax = int2(scene.get_width() - 1, scene.get_height() - 1);
-  float z = scene.read(uint2(sp));
-  float zL = scene.read(uint2(clamp(sp + int2(-1, 0), int2(0), smax)));
-  float zR = scene.read(uint2(clamp(sp + int2( 1, 0), int2(0), smax)));
-  float zU = scene.read(uint2(clamp(sp + int2( 0,-1), int2(0), smax)));
-  float zD = scene.read(uint2(clamp(sp + int2( 0, 1), int2(0), smax)));
-  float slope = min(abs(z - zL), abs(z - zR)) + min(abs(z - zU), abs(z - zD));
-  float sigma = max(slope * 3.5, 1.5e-4);
-  float inv_sigma = 1.0 / sigma;
-  float2 p = position.xy * float2(size) / float2(scene.get_width(), scene.get_height()) - 0.5;
+  uint2 sp = uint2(position.xy);
+  uint2 smax = uint2(scene.get_width() - 1, scene.get_height() - 1);
+  float z = scene.read(sp);
+  float zL = scene.read(uint2(sp.x > 0 ? sp.x - 1 : 0, sp.y));
+  float zR = scene.read(uint2(sp.x < smax.x ? sp.x + 1 : smax.x, sp.y));
+  float zU = scene.read(uint2(sp.x, sp.y > 0 ? sp.y - 1 : 0));
+  float zD = scene.read(uint2(sp.x, sp.y < smax.y ? sp.y + 1 : smax.y));
+  half slope = half(min(abs(z - zL), abs(z - zR)) + min(abs(z - zU), abs(z - zD)));
+  half inv_sigma = half(1.0h) / max(slope * half(3.5h), half(1.5e-4h));
+  float2 p = position.xy * float2(size) / float2(scene.get_width(), scene.get_height()) - 0.5f;
   int2 origin = int2(floor(p));
-  float2 f = fract(p);
-  float delta[4];
-  uint2 xy[4];
-  uint best_i = 0;
-  for (uint i = 0; i < 4; ++i) {
-    xy[i] = uint2(clamp(origin + int2(i & 1, i >> 1), int2(0), size - 1));
-    delta[i] = abs(coarse.read(xy[i]) - z);
-    if (delta[i] < delta[best_i]) best_i = i;
-  }
-  float4 color = 0;
-  float sum = 0;
-  for (uint i = 0; i < 4; ++i) {
-    float spatial = ((i & 1) ? f.x : 1.0 - f.x) * ((i & 2) ? f.y : 1.0 - f.y);
-    float r = delta[i] * inv_sigma;
-    float r2 = r * r;
-    float similarity = 1.0 / (1.0 + r2 * r2);
-    float weight = spatial * similarity;
-    color += weight * float4(light.read(xy[i]));
-    sum += weight;
-  }
-  return (sum > 1e-5) ? half4(color / sum) : light.read(xy[best_i]);
+  half2 f = half2(fract(p));
+  float2 gather_uv = (float2(origin) + 1.0f) / float2(size);
+  float4 cz = coarse.gather(s_gather, gather_uv);
+  // Metal gather component mapping: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
+  half4 delta = half4(abs(float4(cz.w, cz.z, cz.x, cz.y) - z));
+  uint2 xy0 = uint2(clamp(origin, int2(0), size - 1));
+  uint2 xy1 = uint2(clamp(origin + int2(1, 0), int2(0), size - 1));
+  uint2 xy2 = uint2(clamp(origin + int2(0, 1), int2(0), size - 1));
+  uint2 xy3 = uint2(clamp(origin + int2(1, 1), int2(0), size - 1));
+  half4 spatial = half4((half(1.0h) - f.x) * (half(1.0h) - f.y),
+                        f.x * (half(1.0h) - f.y),
+                        (half(1.0h) - f.x) * f.y,
+                        f.x * f.y);
+  half4 r = delta * inv_sigma;
+  half4 r2 = r * r;
+  half4 w = spatial / (half(1.0h) + r2 * r2);
+  half4 c0 = light.read(xy0);
+  half4 c1 = light.read(xy1);
+  half4 c2 = light.read(xy2);
+  half4 c3 = light.read(xy3);
+  half4 color = c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w;
+  half sum = w.x + w.y + w.z + w.w;
+  if (sum > half(1e-4h)) return color / sum;
+  half min01 = min(delta.x, delta.y);
+  half min23 = min(delta.z, delta.w);
+  if (min01 <= min23) return (delta.x <= delta.y) ? c0 : c1;
+  return (delta.z <= delta.w) ? c2 : c3;
 }
 )metal";
       NSError* ns_error = nil;
+      auto opt = [MTLCompileOptions new];
+      if (@available(macOS 15.0, *)) {
+        opt.mathMode = MTLMathModeFast;
+      } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opt.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+      }
       auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
-                                     options:nil error:&ns_error];
+                                     options:opt error:&ns_error];
       if (!lib) { error = ns_error.localizedDescription.UTF8String; return false; }
       auto desc = [MTLRenderPipelineDescriptor new];
       desc.vertexFunction = [lib newFunctionWithName:@"light_vertex"];
@@ -1675,7 +1690,7 @@ fragment half4 light_fragment(float4 position [[position]],
       const bool needs_immediate_depth_ram = !fast_path || retain_all || (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dest_height);
       const bool use_blit_depth = GetNativeMetalSettings().blit_depth_resolves.Get() &&
           fast_path && !retain_all && !needs_immediate_depth_ram &&
-          source.sampleCount == 1 && uint32_t(h) == dest_height;
+          source.sampleCount == 1 && uint32_t(h) <= dest_height;
       if(!target){
         const uint32_t backing_height = InitialResolveBackingHeight(pitch, dest_height, {uint32_t(dx),uint32_t(dy),uint32_t(w),uint32_t(h)});
         const MTLPixelFormat depth_fmt = use_blit_depth ? source.pixelFormat : MTLPixelFormatR32Float;
@@ -2182,7 +2197,9 @@ fragment half4 light_fragment(float4 position [[position]],
       }
       case Command::Type::kPresent: {
         half_res_light_source_color = nil;
-        if (!deferred_clears.MaterializeAll(ClearMaterializeReason::kPresentation, error)) return false;
+        if (!fast_path || retain_all) {
+          if (!deferred_clears.MaterializeAll(ClearMaterializeReason::kPresentation, error)) return false;
+        }
         if(!c.has_texture||!guest_memory||!translator||!presenter){error="Present lacks fetch/memory/translator/drawable owner";return false;}
         FrontBuffer f;
         if(!DecodeFrontBuffer(c.fetch,translator(c.fetch[1]&0xfffff000u),f,error))return false;

@@ -171,6 +171,36 @@ bool PretranslatePixelShader(const std::vector<uint32_t>& /*words*/, uint32_t /*
   return true;
 }
 
+bool PretranslatePixelShaderMsl(const std::vector<uint32_t>& words, uint32_t scale,
+                                std::vector<std::string>& msl_sources) {
+  if (words.empty() || !RenderScale{scale}.Supported()) return false;
+  std::string error;
+  const auto hash = XXH3_64bits(words.data(), words.size() * sizeof(uint32_t));
+  auto shader = GetAnalyzedMsl(x::ShaderType::kPixel, hash, words, scale, error, false);
+  if (!shader) return false;
+  MslModification modification(0);
+  modification.pixel.dynamic_addressable_register_count =
+      shader->GetDynamicAddressableRegisterCount(0);
+  uint32_t param_gen_pos = UINT32_MAX;
+  modification.pixel.interpolator_mask = shader->GetInterpolatorInputMask({}, {}, param_gen_pos);
+  using Mode = MslModification::DepthStencilMode;
+  modification.pixel.depth_stencil_mode = Mode::kNoModifiers;
+  TranslatedPair stage;
+  if (!TranslateStageMsl(*shader, true, modification.value, scale, {}, false, stage, error)) {
+    return false;
+  }
+  msl_sources.push_back(std::move(stage.pixel_msl));
+  if (!shader->IsImplicitEarlyZWriteAllowed()) return true;
+
+  modification.pixel.depth_stencil_mode = Mode::kEarlyHint;
+  TranslatedPair stage_early;
+  if (!TranslateStageMsl(*shader, true, modification.value, scale, {}, false, stage_early, error)) {
+    return false;
+  }
+  msl_sources.push_back(std::move(stage_early.pixel_msl));
+  return true;
+}
+
 const TranslatedPair* ReplayShaderPair(const recipes::Pair& recipe,
                                        const recipes::Snapshot& snapshot) {
   const auto& [vh, ph, vmod, pmod, has_ps, scale] = recipe;

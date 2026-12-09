@@ -98,7 +98,14 @@ void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
       @autoreleasepool {
         if (i >= pair_jobs.size()) {
           const size_t pixel = i - pair_jobs.size();
-          if (PretranslatePixelShader(pixels[pixel], scale, pixel_keys[pixel])) ++pixels_ready;
+          std::vector<std::string> msl_sources;
+          if (PretranslatePixelShaderMsl(pixels[pixel], scale, msl_sources)) {
+            bool all_ok = true;
+            for (const auto& src : msl_sources) {
+              if (!WarmupMetalPixelMsl(device, src)) all_ok = false;
+            }
+            if (all_ok) ++pixels_ready;
+          }
         } else {
           const size_t pair = pair_jobs[i];
           if (const auto* shaders = ReplayShaderPair(snapshot.pairs[pair], snapshot)) {

@@ -648,18 +648,19 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           uint fxaa;
           uint present_nearest;
         };
-        static inline float3 sample_swizzled(texture2d<half,access::sample> tex, sampler s,
-                                             float2 uv, uint sw) {
+        static inline half3 sample_swizzled(texture2d<half,access::sample> tex, sampler s,
+                                            float2 uv, uint sw) {
           half4 c = tex.sample(s, uv);
-          float3 out;
-          for (uint i = 0; i < 3; ++i) {
-            uint ch = (sw >> (3 * i)) & 7u;
-            out[i] = ch < 4u ? float(c[ch]) : float(ch & 1u);
-          }
-          return out;
+          if ((sw & 0x1ffu) == 0x88u) return c.rgb;
+          uint ch0 = sw & 7u;
+          uint ch1 = (sw >> 3) & 7u;
+          uint ch2 = (sw >> 6) & 7u;
+          return half3(ch0 < 4u ? c[ch0] : half(ch0 & 1u),
+                       ch1 < 4u ? c[ch1] : half(ch1 & 1u),
+                       ch2 < 4u ? c[ch2] : half(ch2 & 1u));
         }
-        static inline float fxaa_luma(float3 rgb) {
-          return dot(rgb, float3(0.299f, 0.587f, 0.114f));
+        static inline half fxaa_luma(half3 rgb) {
+          return dot(rgb, half3(0.299h, 0.587h, 0.114h));
         }
         fragment half4 ps(VertexOut in [[stage_in]],
                           texture2d<half,access::sample> tex [[texture(0)]],
@@ -668,55 +669,55 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
           constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
           constexpr sampler s_nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
           float2 inv_size = float2(1.0f / float(tex.get_width()), 1.0f / float(tex.get_height()));
-          float3 rgb = (params.present_nearest != 0u)
+          half3 rgb = (params.present_nearest != 0u)
               ? sample_swizzled(tex, s_nearest, in.uv, params.swizzle)
               : sample_swizzled(tex, s, in.uv, params.swizzle);
           if (params.fxaa != 0u) {
-            float lumaM = fxaa_luma(rgb);
-            float lumaN = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle));
-            float lumaS = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle));
-            float lumaW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle));
-            float lumaE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle));
-            float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
-            float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
-            float lumaRange = lumaMax - lumaMin;
-            if (lumaRange >= max(0.0312f, lumaMax * 0.125f)) {
-              float lumaNW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, -inv_size.y), params.swizzle));
-              float lumaNE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, -inv_size.y), params.swizzle));
-              float lumaSW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, inv_size.y), params.swizzle));
-              float lumaSE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, inv_size.y), params.swizzle));
-              float lumaNS = lumaN + lumaS;
-              float lumaWE = lumaW + lumaE;
-              float subpixNSWE = lumaNS + lumaWE;
-              float subpixNWSWNESE = lumaNW + lumaSW + lumaNE + lumaSE;
-              float edgeH = abs(-2.0f * lumaW + lumaNW + lumaSW) +
-                            abs(-2.0f * lumaM + lumaNS) * 2.0f +
-                            abs(-2.0f * lumaE + lumaNE + lumaSE);
-              float edgeV = abs(-2.0f * lumaN + lumaNW + lumaNE) +
-                            abs(-2.0f * lumaM + lumaWE) * 2.0f +
-                            abs(-2.0f * lumaS + lumaSW + lumaSE);
+            half lumaM = fxaa_luma(rgb);
+            half lumaN = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle));
+            half lumaS = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle));
+            half lumaW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle));
+            half lumaE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle));
+            half lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+            half lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+            half lumaRange = lumaMax - lumaMin;
+            if (lumaRange >= max(half(0.0312h), lumaMax * half(0.125h))) {
+              half lumaNW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, -inv_size.y), params.swizzle));
+              half lumaNE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, -inv_size.y), params.swizzle));
+              half lumaSW = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(-inv_size.x, inv_size.y), params.swizzle));
+              half lumaSE = fxaa_luma(sample_swizzled(tex, s, in.uv + float2(inv_size.x, inv_size.y), params.swizzle));
+              half lumaNS = lumaN + lumaS;
+              half lumaWE = lumaW + lumaE;
+              half subpixNSWE = lumaNS + lumaWE;
+              half subpixNWSWNESE = lumaNW + lumaSW + lumaNE + lumaSE;
+              half edgeH = abs(half(-2.0h) * lumaW + lumaNW + lumaSW) +
+                           abs(half(-2.0h) * lumaM + lumaNS) * half(2.0h) +
+                           abs(half(-2.0h) * lumaE + lumaNE + lumaSE);
+              half edgeV = abs(half(-2.0h) * lumaN + lumaNW + lumaNE) +
+                           abs(half(-2.0h) * lumaM + lumaWE) * half(2.0h) +
+                           abs(half(-2.0h) * lumaS + lumaSW + lumaSE);
               bool isH = edgeH >= edgeV;
               float stepLen = isH ? inv_size.y : inv_size.x;
-              float luma1 = isH ? lumaN : lumaW;
-              float luma2 = isH ? lumaS : lumaE;
-              float grad1 = luma1 - lumaM;
-              float grad2 = luma2 - lumaM;
+              half luma1 = isH ? lumaN : lumaW;
+              half luma2 = isH ? lumaS : lumaE;
+              half grad1 = luma1 - lumaM;
+              half grad2 = luma2 - lumaM;
               bool is1Steepest = abs(grad1) >= abs(grad2);
-              float gradScaled = 0.25f * max(abs(grad1), abs(grad2));
-              float lumaLocalAvg;
+              half gradScaled = half(0.25h) * max(abs(grad1), abs(grad2));
+              half lumaLocalAvg;
               if (is1Steepest) {
                 stepLen = -stepLen;
-                lumaLocalAvg = 0.5f * (luma1 + lumaM);
+                lumaLocalAvg = half(0.5h) * (luma1 + lumaM);
               } else {
-                lumaLocalAvg = 0.5f * (luma2 + lumaM);
+                lumaLocalAvg = half(0.5h) * (luma2 + lumaM);
               }
               float2 curUv = in.uv;
               if (isH) curUv.y += stepLen * 0.5f; else curUv.x += stepLen * 0.5f;
               float2 off = isH ? float2(inv_size.x, 0.0f) : float2(0.0f, inv_size.y);
               float2 uv1 = curUv - off;
               float2 uv2 = curUv + off;
-              float lumaEnd1 = fxaa_luma(sample_swizzled(tex, s, uv1, params.swizzle)) - lumaLocalAvg;
-              float lumaEnd2 = fxaa_luma(sample_swizzled(tex, s, uv2, params.swizzle)) - lumaLocalAvg;
+              half lumaEnd1 = fxaa_luma(sample_swizzled(tex, s, uv1, params.swizzle)) - lumaLocalAvg;
+              half lumaEnd2 = fxaa_luma(sample_swizzled(tex, s, uv2, params.swizzle)) - lumaLocalAvg;
               bool reached1 = abs(lumaEnd1) >= gradScaled;
               bool reached2 = abs(lumaEnd2) >= gradScaled;
               const float steps[7] = {1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f, 8.0f};
@@ -736,32 +737,32 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
               float dist2 = isH ? (uv2.x - in.uv.x) : (uv2.y - in.uv.y);
               bool isDir1 = dist1 < dist2;
               float distMin = min(dist1, dist2);
-              bool goodSpan = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0f) != ((lumaM - lumaLocalAvg) < 0.0f);
+              bool goodSpan = ((isDir1 ? lumaEnd1 : lumaEnd2) < half(0.0h)) != ((lumaM - lumaLocalAvg) < half(0.0h));
               float edgeOffset = goodSpan ? (-distMin / max(dist1 + dist2, 1e-6f) + 0.5f) : 0.0f;
-              float subpixA = subpixNSWE * 2.0f + subpixNWSWNESE;
-              float subpixB = clamp(abs((subpixA / 12.0f) - lumaM) / lumaRange, 0.0f, 1.0f);
-              float subpixC = (-2.0f * subpixB + 3.0f) * subpixB * subpixB;
-              float subpixF = subpixC * subpixC * 0.75f;
-              float finalOffset = max(edgeOffset, subpixF);
+              half subpixA = subpixNSWE * half(2.0h) + subpixNWSWNESE;
+              half subpixB = clamp(abs((subpixA / half(12.0h)) - lumaM) / lumaRange, half(0.0h), half(1.0h));
+              half subpixC = (half(-2.0h) * subpixB + half(3.0h)) * subpixB * subpixB;
+              half subpixF = subpixC * subpixC * half(0.75h);
+              float finalOffset = max(edgeOffset, float(subpixF));
               float2 finalUv = in.uv;
               if (isH) finalUv.y += finalOffset * stepLen; else finalUv.x += finalOffset * stepLen;
               rgb = sample_swizzled(tex, s, finalUv, params.swizzle);
             }
           }
           if (params.sharpness > 0.0f) {
-            float3 e = rgb;
-            float3 b = sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle);
-            float3 d = sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle);
-            float3 f = sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle);
-            float3 h = sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle);
-            float3 mn = min(min(min(b, d), min(f, h)), e);
-            float3 mx = max(max(max(b, d), max(f, h)), e);
-            float3 amp = sqrt(saturate(min(mn, 1.0f - mx) / max(mx, float3(1e-5f))));
-            float peak = -1.0f / mix(8.0f, 5.0f, params.sharpness);
-            float3 w = amp * peak;
-            rgb = saturate((e + (b + d + f + h) * w) / (1.0f + 4.0f * w));
+            half3 e = rgb;
+            half3 b = sample_swizzled(tex, s, in.uv + float2(0.0f, -inv_size.y), params.swizzle);
+            half3 d = sample_swizzled(tex, s, in.uv + float2(-inv_size.x, 0.0f), params.swizzle);
+            half3 f = sample_swizzled(tex, s, in.uv + float2(inv_size.x, 0.0f), params.swizzle);
+            half3 h = sample_swizzled(tex, s, in.uv + float2(0.0f, inv_size.y), params.swizzle);
+            half3 mn = min(min(min(b, d), min(f, h)), e);
+            half3 mx = max(max(max(b, d), max(f, h)), e);
+            half3 amp = sqrt(saturate(min(mn, half3(1.0h) - mx) / max(mx, half3(1e-4h))));
+            half peak = half(-1.0f / mix(8.0f, 5.0f, params.sharpness));
+            half3 w = amp * peak;
+            rgb = saturate((e + (b + d + f + h) * w) / (half(1.0h) + half(4.0h) * w));
           }
-          half3 swz = half3(saturate(rgb));
+          half3 swz = saturate(rgb);
           if (params.gamma_identity != 0) return half4(swz, half(1.0));
           uint3 idx = uint3(round(swz * half(255.0)));
           return half4(lut.read(uint2(idx.x, 0)).r,

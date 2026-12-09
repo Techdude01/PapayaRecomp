@@ -64,8 +64,17 @@ id<MTLFunction> FunctionFromMsl(id<MTLDevice> device, const std::string& source,
   NSString* ns_src = [[NSString alloc] initWithBytes:source.data()
                                               length:source.size()
                                             encoding:NSUTF8StringEncoding];
+  auto opt = [MTLCompileOptions new];
+  if (@available(macOS 15.0, *)) {
+    opt.mathMode = MTLMathModeFast;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opt.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+  }
   NSError* err = nil;
-  id<MTLLibrary> library = [device newLibraryWithSource:ns_src options:nil error:&err];
+  id<MTLLibrary> library = [device newLibraryWithSource:ns_src options:opt error:&err];
   if (!library) {
     error = std::string("Direct MSL compile error: ") +
             (err.localizedDescription.UTF8String ?: "unknown");
@@ -1811,6 +1820,14 @@ bool WarmupMetalFunctions(void* device, const TranslatedPair& shaders) {
   }
 }
 
+bool WarmupMetalPixelMsl(void* device, const std::string& pixel_msl) {
+  @autoreleasepool {
+    if (!device || pixel_msl.empty()) return false;
+    std::string error;
+    return FunctionFromMsl((__bridge id<MTLDevice>)device, pixel_msl, MTLFunctionTypeFragment, error) != nil;
+  }
+}
+
 bool WarmupMetalPipeline(void* device, const recipes::Pipeline& recipe, const TranslatedPair& shaders) {
   @autoreleasepool {
     PipelineKey key{device,           recipe.vh,           recipe.vmod,         recipe.ph,
@@ -2463,7 +2480,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    if(required>kVertexRingBytes)defer_draw=false;
    else if(active_submission->vertex_offset+required>kVertexRingBytes){
      if(timing::active)++timing::active->flushes_ring_wrap;
-     if(!active_submission->Flush(e))return false;
+     if(!active_submission->Flush(e, /*async=*/true))return false;
    }
  }
  if(active_submission && !defer_draw && !active_submission->Flush(e))return false;
@@ -3796,7 +3813,7 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
     }
     if(required>kStencilRingBytes)defer_stencil=false;
     else if(active_submission->vertex_offset+required>kStencilRingBytes){
-      if(!active_submission->Flush(e))return false;
+      if(!active_submission->Flush(e, /*async=*/true))return false;
     }
   }
   if (defer_stencil && !active_submission->Prepare(e)) return false;

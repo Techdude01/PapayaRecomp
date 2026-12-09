@@ -44,6 +44,8 @@ void SavePretranslatedPixelShaders(uint32_t scale, uint64_t program_set,
                                    const std::vector<uint64_t>& library_keys);
 bool PretranslatePixelShader(const std::vector<uint32_t>& words, uint32_t scale,
                              std::vector<uint64_t>& library_keys);
+bool PretranslatePixelShaderMsl(const std::vector<uint32_t>& words, uint32_t scale,
+                                std::vector<std::string>& msl_sources);
 const TranslatedPair* ReplayShaderPair(const recipes::Pair& recipe,
                                        const recipes::Snapshot& snapshot);
 
