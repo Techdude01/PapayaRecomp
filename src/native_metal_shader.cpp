@@ -176,6 +176,7 @@ void FlushMetalShaderWrites() {
   dispatch_sync_f(ShaderWriteQueue(), nullptr, [](void*) {});
 }
 size_t PreloadMetalShaderLibraries() {
+  if (GetNativeMetalSettings().direct_msl_shaders.Get()) return 0;
   const auto dir = ResolveShaderCacheDir();
   std::error_code ec;
   if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return 0;
@@ -206,6 +207,7 @@ size_t PreloadMetalShaderLibraries() {
   return pixel_count;
 }
 bool HasPretranslatedPixelShaders(uint32_t scale, uint64_t program_set) {
+  if (GetNativeMetalSettings().direct_msl_shaders.Get()) return true;
   const auto path = PixelWarmupManifest(scale, program_set);
   if (path.empty()) return false;
   std::error_code ec;
