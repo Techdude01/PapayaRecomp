@@ -561,14 +561,36 @@ void MSLShaderTranslator::ProcessVertexFetchInstruction(
   AppendLine("{");
   ++indent_level_;
   AppendLine("uint vf_end = fetches[" + std::to_string(fc * 2u + 1u) + "u] & 3u;");
-  AppendLine("uint4 vf_w = uint4(0u);");
-  for (uint32_t w = 0; w < 4; ++w) {
-    if (!(needed_words & (1u << w))) continue;
-    int32_t word_off = instr.attributes.offset + static_cast<int32_t>(w);
-    std::string addr = word_off == 0
-                           ? "vfetch_addr"
-                           : ("uint(int(vfetch_addr) + " + std::to_string(word_off) + ")");
-    AppendLine(std::string("vf_w.") + CompChar(w) + " = xe_swap_word(vmem[" + addr + "], vf_end);");
+  // Vectorized coalesced loads when needed_words is contiguous from word 0.
+  int32_t base_off = instr.attributes.offset;
+  std::string base_addr = base_off == 0
+                              ? "vfetch_addr"
+                              : ("uint(int(vfetch_addr) + " + std::to_string(base_off) + ")");
+  if (needed_words == 0b1111u) {
+    AppendLine("uint4 vf_w = uint4(vmem[" + base_addr + "], vmem[" + base_addr + " + 1u], vmem[" +
+               base_addr + " + 2u], vmem[" + base_addr + " + 3u]);");
+    AppendLine("if (vf_end != 0u) vf_w = uint4(xe_swap_word(vf_w.x, vf_end), "
+               "xe_swap_word(vf_w.y, vf_end), xe_swap_word(vf_w.z, vf_end), "
+               "xe_swap_word(vf_w.w, vf_end));");
+  } else if (needed_words == 0b0111u) {
+    AppendLine("uint4 vf_w = uint4(vmem[" + base_addr + "], vmem[" + base_addr + " + 1u], vmem[" +
+               base_addr + " + 2u], 0u);");
+    AppendLine("if (vf_end != 0u) vf_w.xyz = uint3(xe_swap_word(vf_w.x, vf_end), "
+               "xe_swap_word(vf_w.y, vf_end), xe_swap_word(vf_w.z, vf_end));");
+  } else if (needed_words == 0b0011u) {
+    AppendLine("uint4 vf_w = uint4(vmem[" + base_addr + "], vmem[" + base_addr + " + 1u], 0u, 0u);");
+    AppendLine("if (vf_end != 0u) vf_w.xy = uint2(xe_swap_word(vf_w.x, vf_end), "
+               "xe_swap_word(vf_w.y, vf_end));");
+  } else {
+    AppendLine("uint4 vf_w = uint4(0u);");
+    for (uint32_t w = 0; w < 4; ++w) {
+      if (!(needed_words & (1u << w))) continue;
+      int32_t word_off = instr.attributes.offset + static_cast<int32_t>(w);
+      std::string addr = word_off == 0
+                             ? "vfetch_addr"
+                             : ("uint(int(vfetch_addr) + " + std::to_string(word_off) + ")");
+      AppendLine(std::string("vf_w.") + CompChar(w) + " = xe_swap_word(vmem[" + addr + "], vf_end);");
+    }
   }
 
   AppendLine("float4 vf_val = float4(0.0f);");
@@ -1210,13 +1232,12 @@ static inline float xe_max(float a, float b) { return a >= b ? a : b; }
 static inline float4 xe_max(float4 a, float4 b) { return select(b, a, a >= b); }
 
 static inline uint xe_swap_word(uint w, uint endian) {
-  if (endian == 1u) {
-    return ((w & 0x00FF00FFu) << 8u) | ((w >> 8u) & 0x00FF00FFu);
-  } else if (endian == 2u) {
-    return ((w & 0x000000FFu) << 24u) | ((w & 0x0000FF00u) << 8u) |
-           ((w >> 8u) & 0x0000FF00u) | ((w >> 24u) & 0x000000FFu);
+  if (endian == 2u) {
+    return as_type<uint>(as_type<uchar4>(w).wzyx);
+  } else if (endian == 1u) {
+    return as_type<uint>(as_type<uchar4>(w).yxwz);
   } else if (endian == 3u) {
-    return (w << 16u) | (w >> 16u);
+    return as_type<uint>(as_type<ushort2>(w).yx);
   }
   return w;
 }
@@ -1242,22 +1263,22 @@ static inline float4 xe_cube(float3 v) {
 
   if (IsPixelShader()) {
     out += R"MSL(
-static inline float xe_pwl_gamma_ch(float x) {
-  float scale, bias;
-  if (x >= (128.0f / 1023.0f)) {
-    bool hi = x >= (512.0f / 1023.0f);
-    scale = hi ? (1023.0f / 8.0f) : (1023.0f / 4.0f);
-    bias = hi ? (128.0f / 255.0f) : (64.0f / 255.0f);
+static inline half xe_pwl_gamma_ch(half x) {
+  half scale, bias;
+  if (x >= half(128.0f / 1023.0f)) {
+    bool hi = x >= half(512.0f / 1023.0f);
+    scale = hi ? half(1023.0f / 8.0f) : half(1023.0f / 4.0f);
+    bias = hi ? half(128.0f / 255.0f) : half(64.0f / 255.0f);
   } else {
-    bool mid = x >= (64.0f / 1023.0f);
-    scale = mid ? (1023.0f / 2.0f) : 1023.0f;
-    bias = mid ? (32.0f / 255.0f) : 0.0f;
+    bool mid = x >= half(64.0f / 1023.0f);
+    scale = mid ? half(1023.0f / 2.0f) : half(1023.0f);
+    bias = mid ? half(32.0f / 255.0f) : half(0.0f);
   }
-  return trunc(x * scale) * (1.0f / 255.0f) + bias;
+  return trunc(x * scale) * half(1.0f / 255.0f) + bias;
 }
-static inline float3 xe_pwl_gamma(float3 c) {
+static inline half3 xe_pwl_gamma(half3 c) {
   c = saturate(c);
-  return float3(xe_pwl_gamma_ch(c.x), xe_pwl_gamma_ch(c.y), xe_pwl_gamma_ch(c.z));
+  return half3(xe_pwl_gamma_ch(c.x), xe_pwl_gamma_ch(c.y), xe_pwl_gamma_ch(c.z));
 }
 static inline float xe_depth24_trunc(float d) {
   uint u = as_type<uint>(d);
@@ -1388,7 +1409,7 @@ void MSLShaderTranslator::EmitPixelPrologue(std::string& out) const {
   out += "struct XePSOut {\n";
   for (uint32_t i = 0; i < 4; ++i) {
     if (color_mask & (1u << i)) {
-      out += "  float4 color" + std::to_string(i) + " [[color(" + std::to_string(i) + ")]];\n";
+      out += "  half4 color" + std::to_string(i) + " [[color(" + std::to_string(i) + ")]];\n";
     }
   }
   if (writes_depth) {
@@ -1496,11 +1517,13 @@ void MSLShaderTranslator::EmitPixelEpilogue(std::string& out) const {
   for (uint32_t i = 0; i < 4; ++i) {
     if (!(color_mask & (1u << i))) continue;
     std::string ci = "oC" + std::to_string(i);
-    out += "  " + ci + " *= sys.color_exp_bias[" + std::to_string(i) + "];\n";
+    out += "  half4 _hc" + std::to_string(i) + " = half4(" + ci + " * sys.color_exp_bias[" +
+           std::to_string(i) + "]);\n";
     out += "  if ((sys.flags & " +
            std::to_string(rg::DXBCShaderTranslator::kSysFlagConvertColor0ToGamma << i) +
-           "u) != 0u) " + ci + ".rgb = xe_pwl_gamma(" + ci + ".rgb);\n";
-    out += "  out.color" + std::to_string(i) + " = " + ci + ";\n";
+           "u) != 0u) _hc" + std::to_string(i) + ".rgb = xe_pwl_gamma(_hc" + std::to_string(i) +
+           ".rgb);\n";
+    out += "  out.color" + std::to_string(i) + " = _hc" + std::to_string(i) + ";\n";
   }
   if (writes_depth) {
     if (mod.pixel.depth_stencil_mode == Modification::DepthStencilMode::kFloat24Truncating) {

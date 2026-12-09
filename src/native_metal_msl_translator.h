@@ -15,7 +15,7 @@ namespace cosmic::metal {
 
 // Bump whenever emitted MSL source layout or semantics change to invalidate
 // cached MSL libraries and MTLBinaryArchive pipelines.
-inline constexpr uint32_t kMslTranslatorVersion = 1;
+inline constexpr uint32_t kMslTranslatorVersion = 2;
 
 inline constexpr uint32_t kMslMaxTextureBindings = 32;
 inline constexpr uint32_t kMslMaxSamplerBindings = 16;
@@ -71,6 +71,40 @@ class MSLShader : public rex::gpu::Shader {
             const uint32_t* ucode_dwords, size_t ucode_dword_count,
             std::endian ucode_source_endian = std::endian::big);
 
+  // Optional [[stage_in]] fast-path descriptor for native-endian vertex streams.
+  struct StageInAttribute {
+    uint32_t attr_index = 0;
+    uint32_t fetch_constant = 0;
+    uint32_t offset_bytes = 0;
+    uint32_t stride_bytes = 0;
+    rex::xenos::VertexFormat format = rex::xenos::VertexFormat::kUndefined;
+    bool is_signed = false;
+    bool is_integer = false;
+  };
+  static bool IsFormatStageInEligible(rex::xenos::VertexFormat fmt) {
+    switch (fmt) {
+      case rex::xenos::VertexFormat::k_8_8_8_8:
+      case rex::xenos::VertexFormat::k_16_16:
+      case rex::xenos::VertexFormat::k_16_16_16_16:
+      case rex::xenos::VertexFormat::k_16_16_FLOAT:
+      case rex::xenos::VertexFormat::k_16_16_16_16_FLOAT:
+      case rex::xenos::VertexFormat::k_32_FLOAT:
+      case rex::xenos::VertexFormat::k_32_32_FLOAT:
+      case rex::xenos::VertexFormat::k_32_32_32_FLOAT:
+      case rex::xenos::VertexFormat::k_32_32_32_32_FLOAT:
+        return true;
+      default:
+        return false;
+    }
+  }
+  const std::vector<StageInAttribute>& GetStageInAttributes() const { return stage_in_attributes_; }
+  void SetStageInAttributes(std::vector<StageInAttribute> attrs) {
+    stage_in_attributes_ = std::move(attrs);
+  }
+
+  const std::vector<rex::gpu::Shader::VertexBinding>& GetVertexBindings() const {
+    return vertex_bindings_;
+  }
   const std::vector<rex::gpu::DXBCShader::TextureBinding>& GetTextureBindingsAfterTranslation()
       const {
     return translated_texture_bindings_;
@@ -93,6 +127,7 @@ class MSLShader : public rex::gpu::Shader {
   }
 
  private:
+  std::vector<StageInAttribute> stage_in_attributes_;
   std::vector<rex::gpu::DXBCShader::TextureBinding> translated_texture_bindings_;
   std::vector<rex::gpu::DXBCShader::SamplerBinding> translated_sampler_bindings_;
 };
