@@ -2233,7 +2233,13 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  const TranslatedPair& shaders=*shaders_ptr;
  const bool allow_invalid = active_submission ? active_submission->allow_invalid_texture_fetches
                                                : GetXenosBoolSetting("gpu.xenos.allow_invalid_fetch_constants", true);
- std::array<id<MTLTexture>, 32> detiled_fetches{};
+ std::array<__unsafe_unretained id<MTLTexture>, 32> detiled_fetches{};
+ NSMutableArray<id<MTLTexture>>* draw_keepalive = nil;
+ auto retain_for_draw = [&](id<MTLTexture> tex) {
+   if (!tex) return;
+   if (!draw_keepalive) draw_keepalive = [NSMutableArray arrayWithCapacity:4];
+   [draw_keepalive addObject:tex];
+ };
  if(active_submission && !active_submission->guest_writes.empty()){
    const auto& settings = GetNativeMetalSettings();
    const bool gpu_detile = !debug_evidence && !verify_pixels && settings.texture_dump_dir.Get().empty() &&
@@ -2260,10 +2266,14 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      // Partial resolves contain GPU-produced pixels. Static HD assets use the regular loader.
      if (gpu_detile && partial && f.format == x::TextureFormat::k_8_8_8_8 && !dm && !mn && !mx &&
          bp && wm + 1 == w && hm + 1 == h && layout.packed_level != 0) {
-       detiled_fetches[slot] = DetilePendingPartialResolve(
+       id<MTLTexture> detiled = DetilePendingPartialResolve(
            d, q, memory, f, w, h, bp << 12, layout.base.row_pitch_bytes,
            layout.base.level_data_extent_bytes);
-       if (detiled_fetches[slot]) return true;
+       if (detiled) {
+         retain_for_draw(detiled);
+         detiled_fetches[slot] = detiled;
+         return true;
+       }
      }
      if(!active_submission->EnsureGuestMemoryReady(uint64_t(bp)<<12,layout.base.level_data_extent_bytes,e))return false;
      uint64_t extent=0;
@@ -2503,7 +2513,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  static std::map<void*,id<MTLTexture>> s_null_black;
  static void* s_last_null_dev = nullptr;
  static id<MTLTexture> s_last_null_tex = nil;
- auto get_null_black = [&]() -> id<MTLTexture> {
+ auto get_null_black = [&]() -> __unsafe_unretained id<MTLTexture> {
    void* dp_raw = (__bridge void*)d;
    if (dp_raw == s_last_null_dev && s_last_null_tex) return s_last_null_tex;
    auto& tex = s_null_black[dp_raw];
@@ -2520,7 +2530,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    s_last_null_tex = tex;
    return tex;
  };
- auto null_texture = get_null_black();
+ __unsafe_unretained id<MTLTexture> null_texture = get_null_black();
  if(!null_texture){e="null texture allocation failed";return false;}
 
  uint32_t scaled_texture_mask=0;
@@ -2528,7 +2538,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  uint32_t hd_replaced_mask=0;
  bool samples_resolved_rt = false;
  const auto upload_queue = defer_draw && GetNativeMetalSettings().private_guest_textures.Get() ? q : nil;
- auto load_texture_fetch = [&](uint32_t fetch_idx, id<MTLTexture> __strong& out_base, id<MTLTexture> __strong& out_view) -> bool {
+ auto load_texture_fetch = [&](uint32_t fetch_idx, __unsafe_unretained id<MTLTexture>& out_base, __unsafe_unretained id<MTLTexture>& out_view) -> bool {
    timing::Scope tex_lookup(timing::TextureLookupVerification);
    auto fetch = regs.GetTextureFetch(fetch_idx);
    const bool is_texture = (fetch.type == x::FetchConstantType::kTexture) ||
@@ -2729,6 +2739,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
                   levels:NSMakeRange(0,view_levels) slices:NSMakeRange(0,1)
                   swizzle:MTLTextureSwizzleChannelsMake(map(0),map(1),map(2),map(3))];
        if(!view){e="texture view allocation failed";return false;}
+       if (cached.view) retain_for_draw(cached.view);
        cached = {key, view};
      }
      resolved_view = cached.view;
@@ -2747,7 +2758,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    return true;
  };
 
- auto create_sampler = [&](const MslSamplerBinding& sb, bool& clamp_neg_lod, uint32_t* out_max_aniso = nullptr) -> id<MTLSamplerState> {
+ auto create_sampler = [&](const MslSamplerBinding& sb, bool& clamp_neg_lod, uint32_t* out_max_aniso = nullptr) -> __unsafe_unretained id<MTLSamplerState> {
    clamp_neg_lod = false;
    auto fetch=regs.GetTextureFetch(sb.fetch_constant);
    x::TextureFilter mag=sb.mag_filter==x::TextureFilter::kUseFetchConst?fetch.mag_filter:sb.mag_filter;
@@ -2841,16 +2852,16 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    return samp;
  };
 
- // Populate pixel shader bindings
- std::array<id<MTLTexture>, kMslMaxTextureBindings> msl_ps_textures{};
- std::array<id<MTLSamplerState>, kMslMaxSamplerBindings> msl_ps_samplers{};
+ // Populate pixel shader bindings (unretained: every texture/sampler is owned by a persistent cache or draw_keepalive)
+ std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_ps_textures{};
+ std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_ps_samplers{};
  std::array<float, kMslMaxSamplerBindings> msl_ps_lod_bias{};
- std::array<id<MTLTexture>, kMslMaxTextureBindings> msl_vs_textures{};
- std::array<id<MTLSamplerState>, kMslMaxSamplerBindings> msl_vs_samplers{};
+ std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_vs_textures{};
+ std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_vs_samplers{};
  std::array<float, kMslMaxSamplerBindings> msl_vs_lod_bias{};
 
  for (const auto& tb : pixel_textures) {
-   id<MTLTexture> base = nil, view = nil;
+   __unsafe_unretained id<MTLTexture> base = nil, view = nil;
    if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
    if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
      msl_ps_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
@@ -2859,7 +2870,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  for (const auto& sb : pixel_samplers) {
    bool clamp_neg_lod = false;
    uint32_t max_aniso_used = 1;
-   auto samp = create_sampler(sb, clamp_neg_lod, &max_aniso_used);
+   __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, clamp_neg_lod, &max_aniso_used);
    if (!samp) { e = "pixel sampler creation failed"; return false; }
    const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
    float bias = float(s_fetch.lod_bias) / 32.0f;
@@ -2895,7 +2906,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    }
  }
  for (const auto& tb : shaders.vertex_textures) {
-   id<MTLTexture> base = nil, view = nil;
+   __unsafe_unretained id<MTLTexture> base = nil, view = nil;
    if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
    if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
      msl_vs_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
@@ -2903,7 +2914,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  }
  for (const auto& sb : shaders.vertex_samplers) {
    bool clamp_neg_lod = false;
-   auto samp = create_sampler(sb, clamp_neg_lod);
+   __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, clamp_neg_lod);
    if (!samp) { e = "vertex sampler creation failed"; return false; }
    float bias = float(regs.GetTextureFetch(sb.fetch_constant).lod_bias) / 32.0f;
    if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
@@ -3134,22 +3145,14 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        return start < address + bytes && address < start + copy.size;
      });
      auto* entry = has_inline_overlay ? nullptr : active_submission->FindVertexUpload(key);
-     uint64_t source_hash = 0;
      const bool reused_key = entry && entry->generation == active_submission->vertex_upload_gen;
-     if (reused_key) {
-       source_hash = XXH3_64bits(source + address, bytes);
-       if (!entry->hash_computed) {
-         entry->hash = XXH3_64bits(destination + entry->offset, bytes);
-         entry->hash_computed = true;
-       }
-       if (source_hash == entry->hash) {
-         vertex_ring_offsets[slot] = entry->offset;
-         continue;
-       }
+     if (reused_key && std::memcmp(source + address, destination + entry->offset, bytes) == 0) {
+       vertex_ring_offsets[slot] = entry->offset;
+       continue;
      }
      if (entry) {
-       *entry = {key, active_submission->vertex_offset, source_hash,
-                 active_submission->vertex_upload_gen, reused_key};
+       *entry = {key, active_submission->vertex_offset, 0,
+                 active_submission->vertex_upload_gen, false};
      }
      const size_t offset = active_submission->vertex_offset;
      vertex_ring_offsets[slot] = offset;

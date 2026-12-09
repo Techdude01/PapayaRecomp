@@ -81,6 +81,7 @@ static std::mutex g_retirement_mutex;
 static std::vector<PendingRetirement> g_pending_retirements;
 static std::atomic<uint64_t> g_next_submit_id{0};
 static std::atomic<uint32_t> g_last_ring_wptr{0};
+static std::atomic<uint32_t> g_segment_kick_epoch{0};
 static thread_local uint32_t g_nxr_hook_depth = 0;
 static thread_local bool g_in_present_body = false;
 
@@ -236,6 +237,77 @@ using cosmic_destruct::ReadGuestU32;
     }                                                                              \
   }
 
+// Fast-path for pure shadow-only D3D setters (SetVertexShaderConstantF, SetPixelShaderConstantF)
+// that never write PM4 packets or call any sub-function. Skips NXR hooks unless trace/observer is on.
+#define BEN10_NXR_PURE_SHADOW_HOOK(address, call_id, telemetry_counter, on_enter_action) \
+  REX_EXTERN(PAPAYA_IMP_SUB(address));                                                   \
+  REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                    \
+    const bool full_track = ::native_x_renderer::detail::g_track_shadow_setters;         \
+    const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);            \
+    if (!full_track && !telem_active) [[likely]] {                                       \
+      PAPAYA_IMP_SUB(address)(ctx, base);                                                \
+      return;                                                                            \
+    }                                                                                    \
+    if (telem_active) {                                                                  \
+      uint64_t count = telemetry_counter.fetch_add(1, std::memory_order_relaxed);        \
+      on_enter_action;                                                                   \
+    }                                                                                    \
+    if (full_track) {                                                                    \
+      ++g_nxr_hook_depth;                                                                \
+      ::native_x_renderer::detail::Enter(::native_x_renderer::Call::k##call_id, ctx, base); \
+    }                                                                                    \
+    PAPAYA_IMP_SUB(address)(ctx, base);                                                  \
+    if (full_track) {                                                                    \
+      ::native_x_renderer::detail::Leave(::native_x_renderer::Call::k##call_id, ctx, base); \
+      --g_nxr_hook_depth;                                                                \
+    }                                                                                    \
+  }
+
+// Fast-path for D3D setters that write the device shadow and almost never emit PM4 packets.
+// Checks command_buffer_write before/after the guest call; only invokes StateTracker if packets were written.
+#define BEN10_NXR_SETTER_HOOK(address, call_id, telemetry_counter, on_enter_action)      \
+  REX_EXTERN(PAPAYA_IMP_SUB(address));                                                   \
+  REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                    \
+    const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;                 \
+    const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);            \
+    if (!nxr_active && !telem_active) [[likely]] {                                       \
+      PAPAYA_IMP_SUB(address)(ctx, base);                                                \
+      return;                                                                            \
+    }                                                                                    \
+    if (nxr_active && !::native_x_renderer::detail::g_track_shadow_setters &&            \
+        !telem_active && ::native_x_renderer::detail::g_tracker_initialized) [[likely]] { \
+      const uint32_t dev = ctx.r3.u32;                                                   \
+      const uint32_t wp_before =                                                         \
+          ReadGuestU32(base, dev + Ben10DeviceOffsets::kCommandBufferWrite);             \
+      const uint32_t kick_before = g_segment_kick_epoch.load(std::memory_order_relaxed); \
+      PAPAYA_IMP_SUB(address)(ctx, base);                                                \
+      const uint32_t wp_after =                                                          \
+          ReadGuestU32(base, dev + Ben10DeviceOffsets::kCommandBufferWrite);             \
+      if (wp_after == wp_before &&                                                       \
+          g_segment_kick_epoch.load(std::memory_order_relaxed) == kick_before) [[likely]] { \
+        return;                                                                          \
+      }                                                                                  \
+      if (g_nxr_hook_depth == 0) {                                                       \
+        ::native_x_renderer::detail::TrackSetterPackets(                                 \
+            ::native_x_renderer::Call::k##call_id, dev, wp_before + 4, wp_after + 4, base); \
+      }                                                                                  \
+      return;                                                                            \
+    }                                                                                    \
+    if (telem_active) {                                                                  \
+      uint64_t count = telemetry_counter.fetch_add(1, std::memory_order_relaxed);        \
+      on_enter_action;                                                                   \
+    }                                                                                    \
+    if (nxr_active) {                                                                    \
+      ++g_nxr_hook_depth;                                                                \
+      ::native_x_renderer::detail::Enter(::native_x_renderer::Call::k##call_id, ctx, base); \
+    }                                                                                    \
+    PAPAYA_IMP_SUB(address)(ctx, base);                                                  \
+    if (nxr_active) {                                                                    \
+      ::native_x_renderer::detail::Leave(::native_x_renderer::Call::k##call_id, ctx, base); \
+      --g_nxr_hook_depth;                                                                \
+    }                                                                                    \
+  }
+
 // 1. DrawIndexedVerticesUP (0x82480670)
 BEN10_NXR_HOOK(PAPAYA_ADDR_BEGIN_TILING, BeginTiling, g_telemetry.tiling_begin, {
   if (count < 8 || count % 300 == 0)
@@ -264,13 +336,53 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_END_TILING)) {
 }
 // Draw calls invoke this on crossing device+56; it flushes the old segment
 // and returns the new device+48 write pointer.
-BEN10_NXR_HOOK(PAPAYA_ADDR_KICK_SEGMENT, KickSegment, g_telemetry.kick_segment, {
-  if (count < 5) REXLOG_INFO("[D3D_HOOK] KickSegment #{} dev={:08X}", count + 1, ctx.r3.u32);
-})
+REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_KICK_SEGMENT));
+REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_KICK_SEGMENT)) {
+  const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;
+  const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);
+  if (!nxr_active && !telem_active) [[likely]] {
+    PAPAYA_IMP_SUB(PAPAYA_ADDR_KICK_SEGMENT)(ctx, base);
+    return;
+  }
+  g_segment_kick_epoch.fetch_add(1, std::memory_order_relaxed);
+  if (telem_active) {
+    uint64_t count = g_telemetry.kick_segment.fetch_add(1, std::memory_order_relaxed);
+    if (count < 5) REXLOG_INFO("[D3D_HOOK] KickSegment #{} dev={:08X}", count + 1, ctx.r3.u32);
+  }
+  if (nxr_active) {
+    ++g_nxr_hook_depth;
+    ::native_x_renderer::detail::Enter(::native_x_renderer::Call::kKickSegment, ctx, base);
+  }
+  PAPAYA_IMP_SUB(PAPAYA_ADDR_KICK_SEGMENT)(ctx, base);
+  if (nxr_active) {
+    ::native_x_renderer::detail::Leave(::native_x_renderer::Call::kKickSegment, ctx, base);
+    --g_nxr_hook_depth;
+  }
+}
 // Allocates the segment and updates the device's write pointer and limits.
-BEN10_NXR_HOOK(PAPAYA_ADDR_NEW_SEGMENT, NewSegment, g_telemetry.new_segment, {
-  if (count < 5) REXLOG_INFO("[D3D_HOOK] NewSegment #{} dev={:08X} dwords={}", count + 1, ctx.r3.u32, ctx.r4.u32);
-})
+REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_NEW_SEGMENT));
+REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_NEW_SEGMENT)) {
+  const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;
+  const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);
+  if (!nxr_active && !telem_active) [[likely]] {
+    PAPAYA_IMP_SUB(PAPAYA_ADDR_NEW_SEGMENT)(ctx, base);
+    return;
+  }
+  g_segment_kick_epoch.fetch_add(1, std::memory_order_relaxed);
+  if (telem_active) {
+    uint64_t count = g_telemetry.new_segment.fetch_add(1, std::memory_order_relaxed);
+    if (count < 5) REXLOG_INFO("[D3D_HOOK] NewSegment #{} dev={:08X} dwords={}", count + 1, ctx.r3.u32, ctx.r4.u32);
+  }
+  if (nxr_active) {
+    ++g_nxr_hook_depth;
+    ::native_x_renderer::detail::Enter(::native_x_renderer::Call::kNewSegment, ctx, base);
+  }
+  PAPAYA_IMP_SUB(PAPAYA_ADDR_NEW_SEGMENT)(ctx, base);
+  if (nxr_active) {
+    ::native_x_renderer::detail::Leave(::native_x_renderer::Call::kNewSegment, ctx, base);
+    --g_nxr_hook_depth;
+  }
+}
 
 // 82480670 begins an inline draw and returns a buffer; 82480B08 copies the
 // caller's vertices into it and commits the command buffer afterwards.
@@ -307,7 +419,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_DRAW_INDEXED_VERTICES, DrawIndexedVertices, g_telemet
 })
 
 // 4. SetRenderTarget (0x82480040)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_RENDER_TARGET, SetRenderTarget, g_telemetry.set_render_target, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_RENDER_TARGET, SetRenderTarget, g_telemetry.set_render_target, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetRenderTarget #{} dev={:08X} idx={} surface={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
@@ -315,7 +427,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_RENDER_TARGET, SetRenderTarget, g_telemetry.set_r
 })
 
 // 5. SetDepthStencilSurface (0x82480390)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_DEPTH_STENCIL, SetDepthStencilSurface, g_telemetry.set_depth_stencil, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_DEPTH_STENCIL, SetDepthStencilSurface, g_telemetry.set_depth_stencil, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetDepthStencil #{} dev={:08X} surface={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -349,7 +461,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_CLEAR_F, ClearF, g_telemetry.clear_f, {
 })
 
 // 7. SetViewport (0x8247FCA8)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VIEWPORT, SetViewport, g_telemetry.set_viewport, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_VIEWPORT, SetViewport, g_telemetry.set_viewport, {
   if (count < 10 || (count % 1000 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetViewport #{} dev={:08X} vp_ptr={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -357,7 +469,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VIEWPORT, SetViewport, g_telemetry.set_viewport, 
 })
 
 // 8. SetScissorRect (0x8247FF00)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_SCISSOR_RECT, SetScissorRect, g_telemetry.set_scissor, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_SCISSOR_RECT, SetScissorRect, g_telemetry.set_scissor, {
   if (count < 10 || (count % 1000 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetScissorRect #{} dev={:08X} rect_ptr={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -365,7 +477,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_SCISSOR_RECT, SetScissorRect, g_telemetry.set_sci
 })
 
 // 9. SetVertexShader (0x8247B2E8)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VERTEX_SHADER, SetVertexShader, g_telemetry.set_vertex_shader, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_VERTEX_SHADER, SetVertexShader, g_telemetry.set_vertex_shader, {
   if (count < 10) {
     REXLOG_INFO("[D3D_HOOK] SetVertexShader #{} dev={:08X} shader={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -373,7 +485,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VERTEX_SHADER, SetVertexShader, g_telemetry.set_v
 })
 
 // 10. SetPixelShader (0x8247B128)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_PIXEL_SHADER, SetPixelShader, g_telemetry.set_pixel_shader, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_PIXEL_SHADER, SetPixelShader, g_telemetry.set_pixel_shader, {
   if (count < 10) {
     REXLOG_INFO("[D3D_HOOK] SetPixelShader #{} dev={:08X} shader={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -381,7 +493,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_PIXEL_SHADER, SetPixelShader, g_telemetry.set_pix
 })
 
 // 11. SetVertexShaderConstantF (0x8247AF40)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VS_CONST_F, SetVertexShaderConstantF, g_telemetry.set_vs_constant_f, {
+BEN10_NXR_PURE_SHADOW_HOOK(PAPAYA_ADDR_SET_VS_CONST_F, SetVertexShaderConstantF, g_telemetry.set_vs_constant_f, {
   if (count < 10) {
     REXLOG_INFO("[D3D_HOOK] SetVSConstantF #{} dev={:08X} start={} count={}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
@@ -389,7 +501,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VS_CONST_F, SetVertexShaderConstantF, g_telemetry
 })
 
 // 12. SetPixelShaderConstantF (0x8247B018)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_PS_CONST_F, SetPixelShaderConstantF, g_telemetry.set_ps_constant_f, {
+BEN10_NXR_PURE_SHADOW_HOOK(PAPAYA_ADDR_SET_PS_CONST_F, SetPixelShaderConstantF, g_telemetry.set_ps_constant_f, {
   if (count < 10) {
     REXLOG_INFO("[D3D_HOOK] SetPSConstantF #{} dev={:08X} start={} count={}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
@@ -397,7 +509,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_PS_CONST_F, SetPixelShaderConstantF, g_telemetry.
 })
 
 // 13. SetStreamSource (0x8247F700)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_STREAM_SOURCE, SetStreamSource, g_telemetry.set_stream_source, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_STREAM_SOURCE, SetStreamSource, g_telemetry.set_stream_source, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetStreamSource #{} dev={:08X} stream={} buf={:08X} stride={}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r7.u32);
@@ -405,7 +517,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_STREAM_SOURCE, SetStreamSource, g_telemetry.set_s
 })
 
 // 14. SetIndices (0x8247F8A8)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_INDICES, SetIndices, g_telemetry.set_indices, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_INDICES, SetIndices, g_telemetry.set_indices, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetIndices #{} dev={:08X} ib={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -413,7 +525,7 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_SET_INDICES, SetIndices, g_telemetry.set_indices, {
 })
 
 // 15. SetTexture (0x824846E0)
-BEN10_NXR_HOOK(PAPAYA_ADDR_SET_TEXTURE, SetTexture, g_telemetry.set_texture, {
+BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_TEXTURE, SetTexture, g_telemetry.set_texture, {
   if (count < 10) {
     REXLOG_INFO("[D3D_HOOK] SetTexture #{} dev={:08X} sampler={} tex={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
