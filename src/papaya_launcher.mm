@@ -7,6 +7,7 @@
 
 #include "game_data_paths.h"
 #include "launcher_webview.h"
+#include "native_metal_version.h"
 #include "papaya_catalog.h"
 #include "product_settings.h"
 
@@ -43,6 +44,10 @@ std::filesystem::path FindRepoRoot(const std::filesystem::path& exe_dir) {
   return exe_dir;
 }
 
+bool IsPapayaDev() {
+  return [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.papaya.launcher.dev"];
+}
+
 std::filesystem::path PapayaAppSupportDir(const std::filesystem::path& exe_dir) {
   const auto home = HomeDir();
   if (home.empty()) return exe_dir / "papaya-data";
@@ -61,6 +66,13 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
     return cosmic::settings::DefaultHdTextureDumpDir();
   }
   return PapayaAppSupportDir(exe_dir) / "hd-textures" / (game_id + "-dump");
+}
+
+std::filesystem::path ActivePsoArchivePath() {
+  const auto home = HomeDir();
+  if (home.empty()) return {};
+  return home / "Library/Caches/Papaya" /
+         ("pso_cache_msl_v" + std::to_string(cosmic::metal::kMslTranslatorVersion) + ".metallib");
 }
 
 }  // namespace
@@ -90,7 +102,7 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
   cosmic::launcher::MultiGameConfig mg;
   mg.brand_name = "PAPAYA";
   mg.brand_sub = "";
-  mg.window_title = "Papaya";
+  mg.window_title = IsPapayaDev() ? "Papaya Dev" : "Papaya";
   mg.selected_id = std::string(papaya::kCatalog[0].id);
   {
     std::ifstream in(last_game_file);
@@ -130,6 +142,38 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
         return false;
       }
 
+      NSMutableDictionary* env =
+          [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+      std::string dyld = self->exe_dir_.string();
+      if (NSString* existing = env[@"DYLD_LIBRARY_PATH"]; existing.length > 0) {
+        dyld += ":" + std::string(existing.UTF8String);
+      }
+      env[@"DYLD_LIBRARY_PATH"] = [NSString stringWithUTF8String:dyld.c_str()];
+
+      // Deterministic first-launch / version-bump PSO pre-caching so menus and
+      // early gameplay launch warm with zero cold-compile stutters.
+      if (id == "cosmic_destruct") {
+        std::error_code pso_ec;
+        const auto pso_path = ActivePsoArchivePath();
+        if (!pso_path.empty() &&
+            (!std::filesystem::is_regular_file(pso_path, pso_ec) ||
+             std::filesystem::file_size(pso_path, pso_ec) == 0)) {
+          NSTask* precache = [[NSTask alloc] init];
+          precache.executableURL =
+              [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
+          precache.arguments = @[
+            @"--cosmic.launcher=false",
+            @"--cosmic.precache_shaders=true",
+            [NSString stringWithFormat:@"--title.game_root=%s", root.c_str()],
+          ];
+          precache.environment = env;
+          NSError* pre_err = nil;
+          if ([precache launchAndReturnError:&pre_err]) {
+            [precache waitUntilExit];
+          }
+        }
+      }
+
       NSTask* task = [[NSTask alloc] init];
       task.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
 
@@ -142,14 +186,6 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
         [args addObject:[NSString stringWithFormat:@"--%s=%s", cvar.name.c_str(), cvar.value.c_str()]];
       }
       task.arguments = args;
-
-      NSMutableDictionary* env =
-          [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
-      std::string dyld = self->exe_dir_.string();
-      if (NSString* existing = env[@"DYLD_LIBRARY_PATH"]; existing.length > 0) {
-        dyld += ":" + std::string(existing.UTF8String);
-      }
-      env[@"DYLD_LIBRARY_PATH"] = [NSString stringWithUTF8String:dyld.c_str()];
       if (plan.metal_hud.has_value()) {
         env[@"MTL_HUD_ENABLED"] = *plan.metal_hud ? @"1" : @"0";
       }

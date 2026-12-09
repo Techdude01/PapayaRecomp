@@ -412,12 +412,10 @@ if(PAPAYA_ENABLE_BETA_GAMES AND
     if(APPLE)
         target_link_libraries(vilgax_attacks PRIVATE cosmic_native_metal)
         target_link_options(vilgax_attacks PRIVATE
+            -Wl,-dead_strip_dylibs
             -Wl,-unexported_symbol,"*glslang*"
             -Wl,-unexported_symbol,"*TPoolAllocator*"
         )
-        get_filename_component(_papaya_dxil_dir "${COSMICR_DXILCONV_LIB}" DIRECTORY)
-        get_filename_component(_papaya_msc_dir "${COSMICR_METAL_IRCONVERTER_LIB}" DIRECTORY)
-        set_property(TARGET vilgax_attacks APPEND PROPERTY BUILD_RPATH "${_papaya_dxil_dir};${_papaya_msc_dir}")
     endif()
     target_include_directories(vilgax_attacks PRIVATE
         "${NATIVEX_ROOT}/NativeXRenderer/src"

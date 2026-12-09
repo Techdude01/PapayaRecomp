@@ -540,6 +540,14 @@ void WarmupPsoBinaryArchive(void* device_ptr) {
   });
 }
 
+void FlushPsoBinaryArchive() {
+  auto& inst = PsoBinaryArchiveCache::Instance();
+  if (!inst.io_queue || !inst.initialized.load(std::memory_order_acquire)) return;
+  dispatch_sync(inst.io_queue, ^{
+    inst.Flush();
+  });
+}
+
 namespace {
 
 std::atomic<uint64_t> s_hd_textures_dumped{0};

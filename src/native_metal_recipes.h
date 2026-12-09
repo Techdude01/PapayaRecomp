@@ -28,6 +28,7 @@ struct Snapshot {
 };
 
 Snapshot Load();
+Snapshot LoadSeed(const std::filesystem::path& path);
 void RecordBlob(uint64_t hash, std::span<const uint32_t> words);
 void RecordPair(Pair pair);
 void RecordPipeline(Pipeline pipeline);

@@ -203,6 +203,44 @@ Snapshot Load() {
   return snapshot;
 }
 
+Snapshot LoadSeed(const std::filesystem::path& path) {
+  Snapshot out;
+  int sfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (sfd < 0) return out;
+  struct stat st{};
+  if (fstat(sfd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(kHeader)) ||
+      st.st_size > kMaxFile) {
+    close(sfd);
+    return out;
+  }
+  std::array<uint32_t, 2> header{};
+  if (pread(sfd, header.data(), sizeof(header), 0) != sizeof(header) || header != kHeader) {
+    close(sfd);
+    return out;
+  }
+  off_t pos = sizeof(header);
+  while (st.st_size - pos >= static_cast<off_t>(sizeof(Prefix))) {
+    Prefix p{};
+    if (pread(sfd, &p, sizeof(p), pos) != sizeof(p) || !p.length ||
+        p.length > kMaxPayload || p.length > st.st_size - pos - static_cast<off_t>(sizeof(p)))
+      break;
+    Bytes bytes(p.length);
+    if (pread(sfd, bytes.data(), bytes.size(), pos + sizeof(p)) != static_cast<ssize_t>(p.length) ||
+        XXH3_64bits_withSeed(bytes.data(), bytes.size(), uint32_t(p.kind)) != p.checksum)
+      break;
+    if (p.kind == Kind::pair) {
+      Pair pair{};
+      if (Decode(bytes, pair)) out.pairs.push_back(pair);
+    } else if (p.kind == Kind::pipeline) {
+      Pipeline pipe{};
+      if (Decode(bytes, pipe)) out.pipelines.push_back(pipe);
+    }
+    pos += sizeof(p) + p.length;
+  }
+  close(sfd);
+  return out;
+}
+
 void RecordBlob(uint64_t hash, std::span<const uint32_t> words) {
   if (words.empty() || words.size() > (kMaxPayload - 12) / 4) return;
   Enqueue([hash, copy = std::vector<uint32_t>(words.begin(), words.end())](Store& s) mutable {

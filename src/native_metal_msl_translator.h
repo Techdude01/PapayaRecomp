@@ -8,12 +8,9 @@
 #include <rex/xenos/state.h>
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/pipeline/shader/translator.h"
+#include "native_metal_version.h"
 
 namespace cosmic::metal {
-
-// Bump whenever emitted MSL source layout or semantics change to invalidate
-// cached MSL libraries and MTLBinaryArchive pipelines.
-inline constexpr uint32_t kMslTranslatorVersion = 4;
 
 inline constexpr uint32_t kMslMaxTextureBindings = 32;
 inline constexpr uint32_t kMslMaxSamplerBindings = 16;

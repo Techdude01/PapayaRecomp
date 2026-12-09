@@ -179,6 +179,9 @@ bool WarmupMetalFunctions(void* device, const TranslatedPair& shaders);
 bool WarmupMetalPixelMsl(void* device, const std::string& pixel_msl);
 bool WarmupMetalPipeline(void* device, const recipes::Pipeline& recipe, const TranslatedPair& shaders);
 void WarmupPsoBinaryArchive(void* device_ptr);
+void FlushPsoBinaryArchive();
+bool RunMetalShaderPrecache(const std::filesystem::path& game_root,
+                            const std::vector<uint32_t>& scales);
 
 void RecordRenderTargetAudit(const char* kind, uint32_t guest_addr, uint32_t guest_w,
                              uint32_t guest_h, uint32_t host_w, uint32_t host_h,

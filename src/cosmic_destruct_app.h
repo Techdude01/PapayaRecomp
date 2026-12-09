@@ -54,6 +54,8 @@
 namespace cosmic::metal {
 void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
                           const std::vector<uint32_t>& scales);
+bool RunMetalShaderPrecache(const std::filesystem::path& game_root,
+                            const std::vector<uint32_t>& scales);
 void FlushMetalWarmupWrites();
 void WarmupPsoBinaryArchive(void* device_ptr);
 }  // namespace cosmic::metal
@@ -132,6 +134,8 @@ class CosmicSettings final : public rex::SettingOwner {
               "[Diag] 1-based Metal present index to capture (0 = disabled)");
   REX_SETTING(bool, capture_frame_exit, false,
               "[Diag] Request clean shutdown after capture_frame_path is written");
+  REX_SETTING(bool, precache_shaders, false,
+              "[App] Pre-compile Metal shaders & PSO binary archive from game shaders and exit");
 };
 
 }  // namespace cosmic
@@ -426,6 +430,20 @@ class CosmicDestructApp : public rex::app::TitleApp {
     // Direct launch (no launcher): apply saved user preferences for any setting not
     // overridden by environment or CLI.
     ApplySavedConfigDirect();
+    if (GetTitleRuntime().GetTitlePaths().game_root.Get().empty()) {
+      const char* home = std::getenv("HOME");
+      const auto resolved = cosmic::ResolveGameDataRoot(
+          {}, rex::platform::GetExecutableFolder(), home ? home : "", game_.game_dir_name);
+      if (!resolved.empty()) {
+        (void)GetTitleRuntime().GetTitlePaths().game_root.Set(resolved);
+      }
+    }
+    if (cosmic_settings_.precache_shaders.Get()) {
+      const auto game_root =
+          std::filesystem::path(GetTitleRuntime().GetTitlePaths().game_root.Get());
+      const bool ok = cosmic::metal::RunMetalShaderPrecache(game_root, {1, 2, 3, 15});
+      std::_Exit(ok ? 0 : 1);
+    }
     if (!HiddenWindowEnabled()) {
       if (auto nw = GetUI().GetNativeWindow(); nw && nw->window) {
         cosmic::launcher::ShowHostWindow(nw->window, ReadBoolSetting("ui.fullscreen", false));
@@ -434,14 +452,6 @@ class CosmicDestructApp : public rex::app::TitleApp {
     if ((metal_guest_selected_ || ReadBoolSetting("nxr.enabled", false)) &&
         GetGraphics().HasDriver()) {
       GetGraphics().SetHostRendering(false);
-    }
-    if (GetTitleRuntime().GetTitlePaths().game_root.Get().empty()) {
-      const char* home = std::getenv("HOME");
-      const auto resolved = cosmic::ResolveGameDataRoot(
-          {}, rex::platform::GetExecutableFolder(), home ? home : "", game_.game_dir_name);
-      if (!resolved.empty()) {
-        (void)GetTitleRuntime().GetTitlePaths().game_root.Set(resolved);
-      }
     }
     return rex::Ok();
   }

@@ -3,32 +3,55 @@
 #include "native_metal_recipes.h"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <bit>
+#include <chrono>
 #include <fstream>
+#include <mach-o/dyld.h>
 #include <map>
 #include <pthread.h>
+#include <set>
 #include <thread>
 #include <unordered_set>
 #include <xxhash.h>
 
 namespace cosmic::metal {
 namespace {
-using PixelPrograms = std::vector<std::vector<uint32_t>>;
 
-PixelPrograms ReadPixelPrograms(const std::filesystem::path& game_root, uint64_t& program_set) {
-  PixelPrograms programs;
-  if (game_root.empty()) return programs;
-  std::unordered_set<uint64_t> seen;
+std::filesystem::path ResolveSeedRecipePath() {
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size == 0) return {};
+  std::string buf(size, '\0');
+  if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+  std::error_code ec;
+  auto exe = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+  if (ec || exe.empty()) return {};
+  auto dir = exe.parent_path();
+  for (const auto& candidate : {
+           dir / "../Resources/cosmic_destruct_pso_seed.bin",
+           dir / "../../../app-resources/cosmic_destruct_pso_seed.bin",
+       }) {
+    if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+  }
+  return {};
+}
+
+// Reads all authentic guest .vsc / .psc microcode blobs from the user's own
+// game/global/shaders/ directory, indexed by XXH3_64bits hash.
+void LoadGameShaderBlobs(const std::filesystem::path& game_root,
+                         std::map<uint64_t, std::vector<uint32_t>>& blobs) {
+  if (game_root.empty()) return;
   std::error_code ec;
   std::filesystem::directory_iterator it(game_root / "global/shaders", ec), end;
   for (; !ec && it != end; it.increment(ec)) {
-    if (it->path().extension() != ".psc") continue;
+    const auto ext = it->path().extension();
+    if (ext != ".psc" && ext != ".vsc") continue;
     std::ifstream file(it->path(), std::ios::binary | std::ios::ate);
     const std::streamoff size = file.tellg();
     uint32_t header[7];
     if (size < std::streamoff(sizeof(header)) ||
-        !file.seekg(0).read(reinterpret_cast<char*>(header), sizeof(header))) continue;
+        !file.seekg(0).read(reinterpret_cast<char*>(header), sizeof(header)))
+      continue;
     const uint32_t section_start = std::byteswap(header[1]);
     const uint32_t section_size = std::byteswap(header[2]);
     const uint32_t descriptor_start = std::byteswap(header[6]);
@@ -37,37 +60,61 @@ PixelPrograms ReadPixelPrograms(const std::filesystem::path& game_root, uint64_t
         uint64_t(section_start) + section_size != uint64_t(size) ||
         descriptor_start < sizeof(header) ||
         uint64_t(descriptor_start) + sizeof(descriptor) > section_start ||
-        !file.seekg(descriptor_start).read(reinterpret_cast<char*>(descriptor), sizeof(descriptor))) continue;
-    // The descriptor gives the microcode's offset within the data section and its byte length.
+        !file.seekg(descriptor_start)
+             .read(reinterpret_cast<char*>(descriptor), sizeof(descriptor)))
+      continue;
     const uint32_t offset = std::byteswap(descriptor[0]);
     const uint32_t length = std::byteswap(descriptor[1]);
     if (!length || length % sizeof(uint32_t) || length > 4 * 1024 * 1024 ||
-        uint64_t(offset) + length > section_size) continue;
+        uint64_t(offset) + length > section_size)
+      continue;
     std::vector<uint32_t> words(length / 4);
-    if (!file.seekg(uint64_t(section_start) + offset).read(reinterpret_cast<char*>(words.data()), length)) continue;
-    if (seen.insert(XXH3_64bits(words.data(), length)).second) programs.push_back(std::move(words));
+    if (!file.seekg(uint64_t(section_start) + offset)
+             .read(reinterpret_cast<char*>(words.data()), length))
+      continue;
+    const uint64_t h = XXH3_64bits(words.data(), length);
+    blobs.try_emplace(h, std::move(words));
   }
-  if (ec || programs.empty()) return {};
-  std::vector<uint64_t> hashes(seen.begin(), seen.end());
-  std::sort(hashes.begin(), hashes.end());
-  program_set = XXH3_64bits(hashes.data(), hashes.size() * sizeof(uint64_t));
-  return programs;
 }
-}  // namespace
 
-void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
-                          const std::vector<uint32_t>& scales) {
-  if (scales.empty()) return;
-  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+void MergeSeedIntoSnapshot(const std::filesystem::path& game_root, recipes::Snapshot& snapshot,
+                           bool always_load_game_blobs) {
+  const auto seed_path = ResolveSeedRecipePath();
+  if (!seed_path.empty()) {
+    auto seed = recipes::LoadSeed(seed_path);
+    std::set<recipes::Pair> pair_set(snapshot.pairs.begin(), snapshot.pairs.end());
+    for (const auto& p : seed.pairs) {
+      if (pair_set.insert(p).second) snapshot.pairs.push_back(p);
+    }
+    std::set<recipes::Pipeline> pipe_set(snapshot.pipelines.begin(), snapshot.pipelines.end());
+    for (const auto& pl : seed.pipelines) {
+      if (pipe_set.insert(pl).second) snapshot.pipelines.push_back(pl);
+    }
+  }
+  bool missing_blob = always_load_game_blobs;
+  if (!missing_blob) {
+    for (const auto& p : snapshot.pairs) {
+      if (!snapshot.blobs.contains(p.vh) || (p.has_ps && !snapshot.blobs.contains(p.ph))) {
+        missing_blob = true;
+        break;
+      }
+    }
+  }
+  if (missing_blob) {
+    LoadGameShaderBlobs(game_root, snapshot.blobs);
+  }
+}
+
+void RunWarmupImpl(void* device, const std::filesystem::path& game_root,
+                   const std::vector<uint32_t>& scales, bool blocking_precache) {
+  if (!device || scales.empty()) return;
+  const qos_class_t qos = blocking_precache ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
+  pthread_set_qos_class_self_np(qos, 0);
   const auto started = std::chrono::steady_clock::now();
   const uint32_t scale = scales.front();
   WarmupGuestColorDetile(device);
-  const auto cached_pixels = PreloadMetalShaderLibraries();
-  const auto snapshot = recipes::Load();
-  uint64_t program_set = 0;
-  auto pixels = ReadPixelPrograms(game_root, program_set);
-  if (!pixels.empty() && HasPretranslatedPixelShaders(scale, program_set)) pixels.clear();
-  std::vector<std::vector<uint64_t>> pixel_keys(pixels.size());
+  auto snapshot = recipes::Load();
+  MergeSeedIntoSnapshot(game_root, snapshot, blocking_precache);
 
   using Programs = std::tuple<uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, bool>;
   std::map<Programs, size_t> pair_index;
@@ -79,7 +126,6 @@ void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
       if (p.render_scale != replay_scale) continue;
       pair_jobs.push_back(i);
       pair_index.try_emplace(Programs{replay_scale, p.vh, p.vmod, p.ph, p.pmod, bool(p.has_ps)}, i);
-      // A draw may omit a side-effect-free fragment function for a masked target.
       pair_index.try_emplace(Programs{replay_scale, p.vh, p.vmod, 0, 0, false}, i);
     }
   }
@@ -87,58 +133,83 @@ void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
     auto match = pair_index.find({p.render_scale, p.vh, p.vmod, p.ph, p.pmod, bool(p.flags & 1)});
     if (match != pair_index.end()) pipelines[match->second].push_back(&p);
   }
+
   std::atomic<size_t> next{0};
-  std::atomic<size_t> pairs_ready{0}, pipelines_ready{0}, pixels_ready{0};
-  const size_t count = pair_jobs.size() + pixels.size();
+  std::atomic<size_t> pairs_ready{0}, pipelines_ready{0};
+  const size_t count = pair_jobs.size();
   auto work = [&] {
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_set_qos_class_self_np(qos, 0);
     for (;;) {
       size_t i = next.fetch_add(1, std::memory_order_relaxed);
       if (i >= count) return;
       @autoreleasepool {
-        if (i >= pair_jobs.size()) {
-          const size_t pixel = i - pair_jobs.size();
-          std::vector<std::string> msl_sources;
-          if (PretranslatePixelShaderMsl(pixels[pixel], scale, msl_sources)) {
-            bool all_ok = true;
-            for (const auto& src : msl_sources) {
-              if (!WarmupMetalPixelMsl(device, src)) all_ok = false;
+        const size_t pair_idx = pair_jobs[i];
+        const auto& recipe = snapshot.pairs[pair_idx];
+        if (const auto* shaders = ReplayShaderPair(recipe, snapshot)) {
+          if (WarmupMetalFunctions(device, *shaders)) {
+            ++pairs_ready;
+            if (blocking_precache) {
+              if (auto it = snapshot.blobs.find(recipe.vh); it != snapshot.blobs.end()) {
+                recipes::RecordBlob(recipe.vh, it->second);
+              }
+              if (recipe.has_ps) {
+                if (auto it = snapshot.blobs.find(recipe.ph); it != snapshot.blobs.end()) {
+                  recipes::RecordBlob(recipe.ph, it->second);
+                }
+              }
+              recipes::RecordPair(recipe);
             }
-            if (all_ok) ++pixels_ready;
           }
-        } else {
-          const size_t pair = pair_jobs[i];
-          if (const auto* shaders = ReplayShaderPair(snapshot.pairs[pair], snapshot)) {
-            if (WarmupMetalFunctions(device, *shaders)) ++pairs_ready;
-            for (const auto* p : pipelines[pair]) {
-              if (WarmupMetalPipeline(device, *p, *shaders)) ++pipelines_ready;
-            }
+          for (const auto* p : pipelines[pair_idx]) {
+            if (WarmupMetalPipeline(device, *p, *shaders)) ++pipelines_ready;
           }
         }
       }
     }
   };
+  const size_t max_threads = blocking_precache
+      ? std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency()))
+      : size_t(6);
   std::vector<std::jthread> workers;
-  for (size_t i = 1; i < std::min<size_t>(6, count); ++i) workers.emplace_back(work);
+  for (size_t i = 1; i < std::min(max_threads, count); ++i) workers.emplace_back(work);
   work();
   workers.clear();
 
-  std::vector<uint64_t> library_keys;
-  for (const auto& keys : pixel_keys) library_keys.insert(library_keys.end(), keys.begin(), keys.end());
-  std::sort(library_keys.begin(), library_keys.end());
-  library_keys.erase(std::unique(library_keys.begin(), library_keys.end()), library_keys.end());
-  if (pixels_ready == pixels.size()) SavePretranslatedPixelShaders(scale, program_set, library_keys);
-  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - started).count();
-  std::fprintf(stderr, "[METAL_WARMUP] scale=%u replay_scales=%zu disk_pixels=%zu psc_ready=%zu/%zu "
-                       "psc_libraries=%zu pairs_ready=%zu pipelines_ready=%zu elapsed_ms=%lld\n",
-               scale, scales.size(), cached_pixels, pixels_ready.load(), pixels.size(),
-               library_keys.size(), pairs_ready.load(), pipelines_ready.load(),
+  if (blocking_precache) {
+    FlushPsoBinaryArchive();
+    recipes::Flush();
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+          .count();
+  std::fprintf(stderr,
+               "[%s] scale=%u replay_scales=%zu blobs=%zu pairs_ready=%zu/%zu "
+               "pipelines_ready=%zu elapsed_ms=%lld\n",
+               blocking_precache ? "METAL_PRECACHE" : "METAL_WARMUP", scale, scales.size(),
+               snapshot.blobs.size(), pairs_ready.load(), count, pipelines_ready.load(),
                static_cast<long long>(elapsed_ms));
 }
 
+}  // namespace
+
+void RunMetalShaderWarmup(void* device, const std::filesystem::path& game_root,
+                          const std::vector<uint32_t>& scales) {
+  RunWarmupImpl(device, game_root, scales, /*blocking_precache=*/false);
+}
+
+bool RunMetalShaderPrecache(const std::filesystem::path& game_root,
+                            const std::vector<uint32_t>& scales) {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) return false;
+    RunWarmupImpl((__bridge void*)device, game_root, scales, /*blocking_precache=*/true);
+    return true;
+  }
+}
+
 void FlushMetalWarmupWrites() {
-  FlushMetalShaderWrites();
+  FlushPsoBinaryArchive();
   recipes::Flush();
 }
+
 }  // namespace cosmic::metal

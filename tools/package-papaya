@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Package Papaya.app (multi-game Ben 10 / Papaya Studio launcher + both game binaries)
-# and install it into /Applications/Papaya.app (removing cosmicR.app from /Applications).
+# or an isolated Papaya Dev.app in the build directory with PAPAYA_DEV=1.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRESET="${PRESET:-mac-arm64-release}"
 BUILD="${BUILD_DIR:-$ROOT/out/build/$PRESET}"
 RES="$ROOT/app-resources"
+DEV="${PAPAYA_DEV:-0}"
 APP="$BUILD/Papaya.app"
+if [[ "$DEV" == "1" ]]; then
+  APP="$BUILD/Papaya Dev.app"
+fi
 MACOS="$APP/Contents/MacOS"
 RESOURCES="$APP/Contents/Resources"
 
@@ -23,7 +27,11 @@ if [[ ! -f "$RES/PapayaIcon.icns" || ! -f "$RES/PapayaInfo.plist" ]]; then
   echo "missing app-resources/PapayaIcon.icns or PapayaInfo.plist" >&2
   exit 1
 fi
-if [[ "${PAPAYA_DEV:-0}" != "1" && -f "$BUILD/CMakeCache.txt" ]] && grep -q '^PAPAYA_ENABLE_BETA_GAMES:BOOL=ON$' "$BUILD/CMakeCache.txt"; then
+BETA_GAMES=0
+if [[ -f "$BUILD/CMakeCache.txt" ]] && grep -q '^PAPAYA_ENABLE_BETA_GAMES:BOOL=ON$' "$BUILD/CMakeCache.txt"; then
+  BETA_GAMES=1
+fi
+if [[ "$DEV" != "1" && "$BETA_GAMES" == "1" ]]; then
   echo "error: $BUILD was configured with PAPAYA_ENABLE_BETA_GAMES=ON, but PAPAYA_DEV!=1." >&2
   echo "Reconfigure with -DPAPAYA_ENABLE_BETA_GAMES=OFF for a Release build, or pass PAPAYA_DEV=1." >&2
   exit 1
@@ -36,7 +44,7 @@ mkdir -p "$MACOS" "$RESOURCES" "$MACOS/logs"
 cp "$BUILD/papaya" "$MACOS/papaya"
 cp "$BUILD/cosmic_destruct" "$MACOS/cosmic_destruct"
 chmod +x "$MACOS/papaya" "$MACOS/cosmic_destruct"
-if [[ "${PAPAYA_DEV:-0}" == "1" && -x "$BUILD/vilgax_attacks" ]]; then
+if [[ "$BETA_GAMES" == "1" && -x "$BUILD/vilgax_attacks" ]]; then
   cp "$BUILD/vilgax_attacks" "$MACOS/vilgax_attacks"
   chmod +x "$MACOS/vilgax_attacks"
 fi
@@ -57,8 +65,17 @@ done
 # Direct Xenos -> Native Metal MSL needs no external shader converter dylibs.
 
 # Bundle metadata & icon
-cp "$RES/PapayaInfo.plist" "$APP/Contents/Info.plist"
+INFO="$APP/Contents/Info.plist"
+cp "$RES/PapayaInfo.plist" "$INFO"
+if [[ "$DEV" == "1" ]]; then
+  plutil -replace CFBundleIdentifier -string com.papaya.launcher.dev "$INFO"
+  plutil -replace CFBundleName -string "Papaya Dev" "$INFO"
+  plutil -replace CFBundleDisplayName -string "Papaya Dev" "$INFO"
+fi
 cp "$RES/PapayaIcon.icns" "$RESOURCES/PapayaIcon.icns"
+if [[ -f "$RES/cosmic_destruct_pso_seed.bin" ]]; then
+  cp "$RES/cosmic_destruct_pso_seed.bin" "$RESOURCES/cosmic_destruct_pso_seed.bin"
+fi
 echo -n "APPL????" > "$APP/Contents/PkgInfo"
 
 # Bundle HD texture tools
@@ -148,11 +165,14 @@ EOF
 codesign --force --deep --sign - --entitlements "$ENT" "$APP" >/dev/null
 rm -f "$ENT"
 
-# Replace cosmicR.app / CosmicDestruct.app in /Applications with Papaya.app
-rm -f /Applications/cosmicR.app /Applications/CosmicDestruct.app
-ln -sfn "$APP" /Applications/Papaya.app
-
 echo "Packaged $APP"
-echo "  Installed: /Applications/Papaya.app -> $APP"
-echo "  Removed:   /Applications/cosmicR.app"
+if [[ "$DEV" == "1" ]]; then
+  ln -sfn "$APP" "/Applications/Papaya Dev.app"
+  echo "  Installed: /Applications/Papaya Dev.app -> $APP"
+else
+  # Replace the legacy Applications entries only when packaging the release.
+  rm -f /Applications/cosmicR.app /Applications/CosmicDestruct.app
+  ln -sfn "$APP" /Applications/Papaya.app
+  echo "  Installed: /Applications/Papaya.app -> $APP"
+fi
 ls -la "$MACOS" | grep -E "papaya|cosmic_destruct|vilgax_attacks"
