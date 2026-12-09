@@ -418,16 +418,16 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_DRAW_INDEXED_VERTICES, DrawIndexedVertices, g_telemet
   }
 })
 
-// 4. SetRenderTarget (0x82480040)
-BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_RENDER_TARGET, SetRenderTarget, g_telemetry.set_render_target, {
+// 4. SetRenderTarget (0x82480040) — infrequent (~10/frame) and may write window/scissor packets across a segment kick.
+BEN10_NXR_HOOK(PAPAYA_ADDR_SET_RENDER_TARGET, SetRenderTarget, g_telemetry.set_render_target, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetRenderTarget #{} dev={:08X} idx={} surface={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
   }
 })
 
-// 5. SetDepthStencilSurface (0x82480390)
-BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_DEPTH_STENCIL, SetDepthStencilSurface, g_telemetry.set_depth_stencil, {
+// 5. SetDepthStencilSurface (0x82480390) — infrequent and may write packets across a segment kick.
+BEN10_NXR_HOOK(PAPAYA_ADDR_SET_DEPTH_STENCIL, SetDepthStencilSurface, g_telemetry.set_depth_stencil, {
   if (count < 10 || (count % 500 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetDepthStencil #{} dev={:08X} surface={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
@@ -460,16 +460,16 @@ BEN10_NXR_HOOK(PAPAYA_ADDR_CLEAR_F, ClearF, g_telemetry.clear_f, {
   }
 })
 
-// 7. SetViewport (0x8247FCA8)
-BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_VIEWPORT, SetViewport, g_telemetry.set_viewport, {
+// 7. SetViewport (0x8247FCA8) — infrequent and writes scissor/viewport packets that may cross a segment kick.
+BEN10_NXR_HOOK(PAPAYA_ADDR_SET_VIEWPORT, SetViewport, g_telemetry.set_viewport, {
   if (count < 10 || (count % 1000 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetViewport #{} dev={:08X} vp_ptr={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
   }
 })
 
-// 8. SetScissorRect (0x8247FF00)
-BEN10_NXR_SETTER_HOOK(PAPAYA_ADDR_SET_SCISSOR_RECT, SetScissorRect, g_telemetry.set_scissor, {
+// 8. SetScissorRect (0x8247FF00) — infrequent and writes scissor packets that may cross a segment kick.
+BEN10_NXR_HOOK(PAPAYA_ADDR_SET_SCISSOR_RECT, SetScissorRect, g_telemetry.set_scissor, {
   if (count < 10 || (count % 1000 == 0)) {
     REXLOG_INFO("[D3D_HOOK] SetScissorRect #{} dev={:08X} rect_ptr={:08X}",
                 count + 1, ctx.r3.u32, ctx.r4.u32);
