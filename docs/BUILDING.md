@@ -30,7 +30,7 @@ Already cloned? `git submodule update --init --recursive`.
 
 ### External renderer dependencies (fresh clone)
 
-`external/nativex/` and `out/research/macXenos` are gitignored local checkouts
+`external/nativex/` is a gitignored local checkout
 (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for licenses):
 
 1. **NativeXRenderer & DiligentCore:**
@@ -38,10 +38,7 @@ Already cloned? `git submodule update --init --recursive`.
    git clone -b cosmicr-main https://github.com/Techdude01/NativeXRenderer.git external/nativex/NativeXRenderer
    git clone --recursive -b cosmicr https://github.com/Techdude01/DiligentCore.git external/nativex/DiligentCore
    ```
-   *(DiligentCore carries cosmicR's `AsyncSubmissionApple.mm` and Vulkan present-timing additions on branch `cosmicr`.)*
-2. **Apple Metal Shader Converter & `macXenos` (`dxilconv`):**
-   - Install Apple's official [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) (installs to `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter*`, which CMake detects automatically).
-   - Clone [`macXenos`](https://github.com/bourbonicfisky/macXenos) (and build `dxilconv`), then either place it at `out/research/macXenos` or pass `-DCOSMICR_MACXENOS=/path/to/macXenos` (and optionally `-DCOSMICR_DXILCONV_LIB=...` / `-DCOSMICR_METAL_IRCONVERTER_LIB=...`) to CMake.
+   *(DiligentCore carries cosmicR's `AsyncSubmissionApple.mm` and Vulkan present-timing additions on branch `cosmicr`. Native Metal translates Xenos microcode directly to Metal Shading Language with zero external shader converter libraries.)*
 
 ## 2. Place and verify game data
 

@@ -5,7 +5,6 @@
 
 cmake_minimum_required(VERSION 3.25)
 project(cosmic_destruct LANGUAGES CXX)
-option(COSMICR_MSC_SPIKE "Build offline shader fixture extraction (no game integration)" OFF)
 if(APPLE)
     enable_language(OBJCXX)
 endif()

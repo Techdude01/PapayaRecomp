@@ -41,7 +41,7 @@ ARTIFACT_BUDGET = 20 * 1024**3
 STORAGE_RESERVE = 64 * 1024**2
 CAPTURE_STAGES = {"resolve_source", "resolve_destination", "front_guest", "present", "swapchain"}
 # Legacy launch controls must not silently override a named profile.
-LAUNCH_ENV = "PRESET BUILD_DIR OPEN_APP REFRESH GAME_DATA_ROOT FULLSCREEN RESOLUTION_SCALE DIAG_DIR EXTRA_ARGS INPUT_TRACE RECORD_INPUT REPLAY_INPUT VISIBLE BASELINE BASELINE_DIR BASELINE_INTERVAL_FRAMES BASELINE_INTERVAL_LEAD ALLOW_BATTERY LAUNCH_MODE MUTE_AUDIO MTL_HUD_ENABLED COSMICR_HUD_CONTROL VK_ICD_FILENAMES VK_DRIVER_FILES KOSMICKRISP_LIB NATIVE_X_SCALE LAUNCH_ARGS_FILE LAUNCH_RECEIPT LAUNCH_STDOUT LAUNCH_MANAGED PACKAGE_IDENTITY_PATH START_LAUNCHER PINK_CAPTURE REQUIRE_METAL_CONVERTERS".split()
+LAUNCH_ENV = "PRESET BUILD_DIR OPEN_APP REFRESH GAME_DATA_ROOT FULLSCREEN RESOLUTION_SCALE DIAG_DIR EXTRA_ARGS INPUT_TRACE RECORD_INPUT REPLAY_INPUT VISIBLE BASELINE BASELINE_DIR BASELINE_INTERVAL_FRAMES BASELINE_INTERVAL_LEAD ALLOW_BATTERY LAUNCH_MODE MUTE_AUDIO MTL_HUD_ENABLED COSMICR_HUD_CONTROL VK_ICD_FILENAMES VK_DRIVER_FILES KOSMICKRISP_LIB NATIVE_X_SCALE LAUNCH_ARGS_FILE LAUNCH_RECEIPT LAUNCH_STDOUT LAUNCH_MANAGED PACKAGE_IDENTITY_PATH START_LAUNCHER PINK_CAPTURE".split()
 CANDIDATES = {
     "native_x_renderer_aa_scratch_cache": [False, True],
     "native_x_renderer_batch_vertex_requests": [False, True],
@@ -212,8 +212,6 @@ def launch_environment(profile: dict, directory: Path, trace: Path, game: Path, 
                 "LAUNCH_RECEIPT": str(directory / "launch.json"), "LAUNCH_STDOUT": str(directory / "process.log"),
                 "LAUNCH_MANAGED": "1", "PACKAGE_IDENTITY_PATH": str(directory / "build-identity.json")})
     env["KOSMICKRISP_LIB"] = str(ROOT / current_driver_pin()["artifact"])
-    if profile.get("metal_guest") and profile.get("cpu_sample_seconds"):
-        env["REQUIRE_METAL_CONVERTERS"] = "1"
     env["START_LAUNCHER"] = str(int(profile.get("launcher_ui", False)))
     if profile.get("launcher_ui", False):
         # Enable Apple's HUD capability before Metal starts; the launcher owns

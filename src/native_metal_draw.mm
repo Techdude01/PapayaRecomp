@@ -533,11 +533,10 @@ void ClearTextureCache() {
 void WarmupPsoBinaryArchive(void* device_ptr) {
   if (!device_ptr) return;
   id<MTLDevice> d = (__bridge id<MTLDevice>)device_ptr;
-  const bool is_msl = GetNativeMetalSettings().direct_msl_shaders.Get();
-  dispatch_queue_t q = PsoBinaryArchiveCache::Instance(is_msl).Queue();
+  dispatch_queue_t q = PsoBinaryArchiveCache::Instance().Queue();
   if (!q) return;
   dispatch_async(q, ^{
-    (void)PsoBinaryArchiveCache::Instance(is_msl).EnsureArchive(d);
+    (void)PsoBinaryArchiveCache::Instance().EnsureArchive(d);
   });
 }
 
@@ -1913,34 +1912,6 @@ id<MTLDepthStencilState> GetDepthStencilState(id<MTLDevice> d,const x::RegisterF
   return state;
 }
 }  // namespace
-// Persistent zero-copy Metal buffer mapped over guest physical memory.
-// Synchronous draw execution means guest memory is consistent during the command.
-struct DrawResourceSlot {
-  id<MTLBuffer> system = nil;
-  id<MTLBuffer> vfb = nil;
-  id<MTLBuffer> pfb = nil;
-  id<MTLBuffer> bool_loop = nil;
-  id<MTLBuffer> fetches = nil;
-  id<MTLBuffer> pind = nil;
-  id<MTLBuffer> vind = nil;
-  id<MTLBuffer> views = nil;
-  id<MTLBuffer> samplers = nil;
-  id<MTLBuffer> table = nil;
-  id<MTLBuffer> root = nil;
-  id<MTLBuffer> visibility = nil;
-  id<MTLBuffer> dma_indices = nil;
-
-  std::vector<__unsafe_unretained id<MTLTexture>> descriptor_views;
-  std::vector<std::pair<__unsafe_unretained id<MTLSamplerState>,float>> descriptor_samplers;
-  std::vector<__unsafe_unretained id<MTLResource>> bound_resources;
-  std::vector<uint32_t> pind_values;
-  std::vector<uint32_t> vind_values;
-  uint32_t prev_pind_used = 0;
-  uint32_t prev_vind_used = 0;
-  std::array<std::pair<uint32_t, uint32_t>, 128> pixel_fetch_slots{};
-  std::array<std::pair<uint32_t, uint32_t>, 128> vertex_fetch_slots{};
-};
-
 struct IndexAllocation {
   id<MTLBuffer> buffer = nil;
   size_t offset = 0;
@@ -2436,7 +2407,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  static const std::vector<MslSamplerBinding> s_empty_pixel_samplers;
  const auto& pixel_textures = coverage_only ? s_empty_pixel_textures : shaders.pixel_textures;
  const auto& pixel_samplers = coverage_only ? s_empty_pixel_samplers : shaders.pixel_samplers;
- const bool untextured = pixel_textures.empty() && pixel_samplers.empty();
  bool is_planar = (pixel_textures.size() == 6 && pixel_samplers.size() == 3);
  if (is_planar) {
    for (const auto& tb : pixel_textures) {
@@ -2502,12 +2472,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      planar_draw_idx = s_planar_draw_index++;
    }
  }
- static std::array<std::vector<DrawResourceSlot>,SubmissionBatch::kFrames> s_draw_pools;
- auto& s_draw_pool=s_draw_pools[active_submission?active_submission->batch_id%SubmissionBatch::kFrames:0];
- static uint64_t s_last_batch_id = UINT64_MAX;
- static size_t s_current_slot_index = 0;
- static id<MTLBuffer> s_null_buf = nil;
- if (!s_null_buf) s_null_buf = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
  static id<MTLBuffer> s_quad_index_buf = nil;
  if (!s_quad_index_buf) {
    constexpr uint32_t kMaxQuads = 16384;
@@ -2525,42 +2489,6 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
                                      length:qidx.size() * sizeof(uint16_t)
                                     options:MTLResourceStorageModeShared];
  }
-
- const bool use_ring_scratch = defer_draw && active_submission;
- static DrawResourceSlot s_ring_scratch;
- DrawResourceSlot* pool_slot_ptr = &s_ring_scratch;
- if (!use_ring_scratch) {
-   uint64_t current_batch_id = active_submission ? active_submission->batch_id : 0;
-   if (!defer_draw) {
-     s_current_slot_index = 0;
-   } else {
-     if (current_batch_id != s_last_batch_id) {
-       s_last_batch_id = current_batch_id;
-       s_current_slot_index = 0;
-     }
-   }
-   size_t slot_idx = s_current_slot_index++;
-   if (s_draw_pool.size() <= slot_idx) s_draw_pool.resize(slot_idx + 1);
-   pool_slot_ptr = &s_draw_pool[slot_idx];
- }
- auto& pool_slot = *pool_slot_ptr;
-
- auto& descriptor_views = pool_slot.descriptor_views; descriptor_views.clear();
- auto& descriptor_samplers = pool_slot.descriptor_samplers; descriptor_samplers.clear();
- auto& bound_resources = pool_slot.bound_resources; bound_resources.clear();
- auto& pind_values = pool_slot.pind_values;
- if (pind_values.size() < 256) pind_values.resize(256, 0);
- if (pool_slot.prev_pind_used > 0) {
-   std::memset(pind_values.data(), 0, std::min<size_t>(pool_slot.prev_pind_used, pind_values.size()) * sizeof(uint32_t));
-   pool_slot.prev_pind_used = 0;
- }
- auto& vind_values = pool_slot.vind_values;
- if (vind_values.size() < 256) vind_values.resize(256, 0);
- if (pool_slot.prev_vind_used > 0) {
-   std::memset(vind_values.data(), 0, std::min<size_t>(pool_slot.prev_vind_used, vind_values.size()) * sizeof(uint32_t));
-   pool_slot.prev_vind_used = 0;
- }
- uint32_t max_pind_used = 0, max_vind_used = 0;
  uint32_t addr=0,w=0,h=0,sw=0;
  nlohmann::json guest_texture_json,plane_evidence;
 
@@ -2767,18 +2695,17 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    auto base=guest_texture?guest_texture:(__bridge id<MTLTexture>)PrepareResolvedSampling(dp,qp,*source,w,h,e);
    if(!base)return false;
    id<MTLTexture> resolved_view = nil;
-   if (shaders.is_msl && sw == x::REXGPU_SWIZZLE_RGBA &&
+   if (sw == x::REXGPU_SWIZZLE_RGBA &&
        base.textureType == MTLTextureType2D &&
        base.pixelFormat == view_format &&
        base.mipmapLevelCount == view_levels) {
      resolved_view = base;
    } else {
-     const MTLTextureType expected_view_type = shaders.is_msl ? MTLTextureType2D : MTLTextureType2DArray;
-     const ViewKey key{(__bridge void*)base, uint32_t(view_format) | (shaders.is_msl ? (1u << 31) : 0u), view_levels, sw};
+     const ViewKey key{(__bridge void*)base, uint32_t(view_format), view_levels, sw};
      std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
      auto& cached = s_texture_views[TupleHash{}(key) % s_texture_views.size()];
      if (!cached.view || cached.key != key) {
-       auto view = [base newTextureViewWithPixelFormat:view_format textureType:expected_view_type
+       auto view = [base newTextureViewWithPixelFormat:view_format textureType:MTLTextureType2D
                   levels:NSMakeRange(0,view_levels) slices:NSMakeRange(0,1)
                   swizzle:MTLTextureSwizzleChannelsMake(map(0),map(1),map(2),map(3))];
        if(!view){e="texture view allocation failed";return false;}
@@ -2897,75 +2824,25 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  std::array<id<MTLSamplerState>, kMslMaxSamplerBindings> msl_vs_samplers{};
  std::array<float, kMslMaxSamplerBindings> msl_vs_lod_bias{};
 
- if (shaders.is_msl) {
-   for (const auto& tb : pixel_textures) {
-     id<MTLTexture> base = nil, view = nil;
-     if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
-     if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
-       msl_ps_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
-     }
-   }
-   for (const auto& sb : pixel_samplers) {
-     bool clamp_neg_lod = false;
-     uint32_t max_aniso_used = 1;
-     auto samp = create_sampler(sb, clamp_neg_lod, &max_aniso_used);
-     if (!samp) { e = "pixel sampler creation failed"; return false; }
-     const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
-     float bias = float(s_fetch.lod_bias) / 32.0f;
-     if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
-     if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
-       msl_ps_samplers[sb.bindless_descriptor_index] = samp;
-       msl_ps_lod_bias[sb.bindless_descriptor_index] = bias;
-     }
-   }
-   for (const auto& tb : shaders.vertex_textures) {
-     id<MTLTexture> base = nil, view = nil;
-     if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
-     if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
-       msl_vs_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
-     }
-   }
-   for (const auto& sb : shaders.vertex_samplers) {
-     bool clamp_neg_lod = false;
-     auto samp = create_sampler(sb, clamp_neg_lod);
-     if (!samp) { e = "vertex sampler creation failed"; return false; }
-     float bias = float(regs.GetTextureFetch(sb.fetch_constant).lod_bias) / 32.0f;
-     if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
-     if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
-       msl_vs_samplers[sb.bindless_descriptor_index] = samp;
-       msl_vs_lod_bias[sb.bindless_descriptor_index] = bias;
-     }
-   }
- } else {
- if (!pixel_textures.empty()) {
-   auto& pixel_fetch_slots = pool_slot.pixel_fetch_slots;
-   for (const auto& tb : pixel_textures) {
-     if (tb.fetch_constant < pixel_fetch_slots.size()) pixel_fetch_slots[tb.fetch_constant].first = UINT32_MAX;
-   }
-   for(const auto& tb:pixel_textures){
-     if(tb.fetch_constant >= pixel_fetch_slots.size() || pixel_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
-       id<MTLTexture> base=nil,view=nil;
-       if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
-       bound_resources.push_back(base);
-       uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
-       uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
-       if (tb.fetch_constant < pixel_fetch_slots.size()) pixel_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
-     }
-     auto slots = tb.fetch_constant < pixel_fetch_slots.size() ? pixel_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
-     if(tb.bindless_descriptor_index>=pind_values.size())pind_values.resize(tb.bindless_descriptor_index+1,0);
-     pind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
-     max_pind_used = std::max(max_pind_used, tb.bindless_descriptor_index + 1u);
+ for (const auto& tb : pixel_textures) {
+   id<MTLTexture> base = nil, view = nil;
+   if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
+   if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
+     msl_ps_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
    }
  }
- for(const auto& sb:pixel_samplers){
+ for (const auto& sb : pixel_samplers) {
    bool clamp_neg_lod = false;
    uint32_t max_aniso_used = 1;
-   auto samp=create_sampler(sb, clamp_neg_lod, &max_aniso_used);
-   if(!samp){e="pixel sampler creation failed";return false;}
-   uint32_t s_slot=uint32_t(descriptor_samplers.size());
+   auto samp = create_sampler(sb, clamp_neg_lod, &max_aniso_used);
+   if (!samp) { e = "pixel sampler creation failed"; return false; }
    const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
-   float bias=float(s_fetch.lod_bias)/32.0f;
+   float bias = float(s_fetch.lod_bias) / 32.0f;
    if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
+   if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
+     msl_ps_samplers[sb.bindless_descriptor_index] = samp;
+     msl_ps_lod_bias[sb.bindless_descriptor_index] = bias;
+   }
    if (UpscaleAuditState::Enabled()) {
      auto& audit = UpscaleAuditState::Get();
      const bool is_hd = (sb.fetch_constant < 32 && ((hd_replaced_mask & (1u << sb.fetch_constant)) != 0));
@@ -2991,47 +2868,24 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
            max_aniso_used, base_map, is_hd});
      }
    }
-   descriptor_samplers.emplace_back(samp,bias);
-   if(sb.bindless_descriptor_index>=pind_values.size())pind_values.resize(sb.bindless_descriptor_index+1,0);
-   pind_values[sb.bindless_descriptor_index]=s_slot;
-   max_pind_used = std::max(max_pind_used, sb.bindless_descriptor_index + 1u);
  }
- pool_slot.prev_pind_used = max_pind_used;
-
- // Populate vertex shader bindings
- if (!shaders.vertex_textures.empty()) {
-   auto& vertex_fetch_slots = pool_slot.vertex_fetch_slots;
-   for (const auto& tb : shaders.vertex_textures) {
-     if (tb.fetch_constant < vertex_fetch_slots.size()) vertex_fetch_slots[tb.fetch_constant].first = UINT32_MAX;
-   }
-   for(const auto& tb:shaders.vertex_textures){
-     if(tb.fetch_constant >= vertex_fetch_slots.size() || vertex_fetch_slots[tb.fetch_constant].first == UINT32_MAX){
-       id<MTLTexture> base=nil,view=nil;
-       if(!load_texture_fetch(tb.fetch_constant,base,view))return false;
-       bound_resources.push_back(base);
-       uint32_t u_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(view);
-       uint32_t s_slot=uint32_t(descriptor_views.size());descriptor_views.push_back(null_texture);
-       if (tb.fetch_constant < vertex_fetch_slots.size()) vertex_fetch_slots[tb.fetch_constant]={u_slot,s_slot};
-     }
-     auto slots = tb.fetch_constant < vertex_fetch_slots.size() ? vertex_fetch_slots[tb.fetch_constant] : std::pair<uint32_t,uint32_t>{0,0};
-     if(tb.bindless_descriptor_index>=vind_values.size())vind_values.resize(tb.bindless_descriptor_index+1,0);
-     vind_values[tb.bindless_descriptor_index]=tb.is_signed?slots.second:slots.first;
-     max_vind_used = std::max(max_vind_used, tb.bindless_descriptor_index + 1u);
+ for (const auto& tb : shaders.vertex_textures) {
+   id<MTLTexture> base = nil, view = nil;
+   if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
+   if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
+     msl_vs_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
    }
  }
- for(const auto& sb:shaders.vertex_samplers){
+ for (const auto& sb : shaders.vertex_samplers) {
    bool clamp_neg_lod = false;
-   auto samp=create_sampler(sb, clamp_neg_lod);
-   if(!samp){e="vertex sampler creation failed";return false;}
-   uint32_t s_slot=uint32_t(descriptor_samplers.size());
-   float bias=float(regs.GetTextureFetch(sb.fetch_constant).lod_bias)/32.0f;
+   auto samp = create_sampler(sb, clamp_neg_lod);
+   if (!samp) { e = "vertex sampler creation failed"; return false; }
+   float bias = float(regs.GetTextureFetch(sb.fetch_constant).lod_bias) / 32.0f;
    if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
-   descriptor_samplers.emplace_back(samp,bias);
-   if(sb.bindless_descriptor_index>=vind_values.size())vind_values.resize(sb.bindless_descriptor_index+1,0);
-   vind_values[sb.bindless_descriptor_index]=s_slot;
-   max_vind_used = std::max(max_vind_used, sb.bindless_descriptor_index + 1u);
- }
- pool_slot.prev_vind_used = max_vind_used;
+   if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
+     msl_vs_samplers[sb.bindless_descriptor_index] = samp;
+     msl_vs_lod_bias[sb.bindless_descriptor_index] = bias;
+   }
  }
 
  if(planar&&debug_evidence){std::ofstream metadata(dir/"planes.json");metadata<<plane_evidence.dump(2);metadata.close();if(!metadata){e="plane metadata write failed";return false;}}

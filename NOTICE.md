@@ -23,8 +23,7 @@ a way to obtain the game.
 | Component | Role | License |
 | --- | --- | --- |
 | [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) | Static PowerPC recompiler, Xbox 360 kernel, audio, input, and Xenos GPU runtime | BSD-3-Clause (portions derived from [Xenia](https://github.com/xenia-project/xenia)) |
-| [Xenia](https://github.com/xenia-project/xenia) / macXenos | Xbox 360 kernel, memory, threading, Xenos GPU models, and DXBC→DXIL→Metal shader converter integration | BSD-3-Clause |
-| [Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) | DXIL-to-Metal AIR translation runtime (`metal_irconverter_runtime`) used by the Native Metal renderer | Apple Metal Shader Converter License |
+| [Xenia](https://github.com/xenia-project/xenia) | Xbox 360 kernel, memory, threading, and Xenos GPU hardware/microcode models | BSD-3-Clause |
 | [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) | PPC codegen analysis and instruction translation references | See upstream repository |
 | NativeXRenderer & [Diligent Engine](https://github.com/DiligentGraphics/DiligentEngine) (DiligentCore) | D3D hook/command-queue front-end and secondary Vulkan renderer backend | Apache-2.0 (DiligentCore) |
 | [FidelityFX SDK](https://github.com/rexglue/FidelityFX-SDK) | Spatial/temporal upscaling (optional Vulkan path) | MIT, © 2024 Advanced Micro Devices, Inc. |

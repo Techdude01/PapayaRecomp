@@ -26,8 +26,6 @@ bool TestRecipeReplay(id<MTLDevice> device) {
   std::printf("[msl-test] Loaded %zu shader blobs and %zu recipe pairs from shader_recipes.bin\n",
               snapshot.blobs.size(), snapshot.pairs.size());
 
-  (void)GetNativeMetalSettings().direct_msl_shaders.Set(true);
-
   size_t translated = 0;
   size_t compiled_vs = 0;
   size_t compiled_ps = 0;

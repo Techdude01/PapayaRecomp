@@ -84,8 +84,6 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Perf] Retire guest GPU fences natively on the Metal executor");
   REX_SETTING(rex::u32, retirement_delay_us, 0,
               "[Perf] Optional coalescing delay in microseconds before flushing pure retirement packets");
-  REX_SETTING(bool, direct_msl_shaders, true,
-              "[Perf] Translate Xenos shader microcode directly to native Metal MSL");
 
   // --- [Diagnostic / Capture / Probe] (traces, probes, telemetry) ---
   REX_SETTING(bool, capture_gameplay_frame, false,

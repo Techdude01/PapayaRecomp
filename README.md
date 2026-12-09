@@ -101,8 +101,7 @@ Explore [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) or browse the full [docs in
 
 Papaya stands on the shoulders of upstream open-source Xbox 360 and shader tooling:
 - [ReXGlue](https://github.com/rexglue/rexglue-sdk) — static PowerPC recompiler and Xbox 360 runtime
-- [Xenia](https://github.com/xenia-project/xenia) & macXenos — Xbox 360 kernel, threading, and Xenos GPU foundations
-- DirectXShaderCompiler (`dxilconv`) & Apple's Metal Shader Converter — Xbox shader translation to Metal
+- [Xenia](https://github.com/xenia-project/xenia) — Xbox 360 kernel, threading, and Xenos GPU foundations
 - NativeXRenderer — D3D command-queue front-end and rendering integration
 
 Papaya is an unofficial, non-profit community project and is not affiliated with or endorsed by Cartoon Network, D3Publisher, or Papaya Studio.
