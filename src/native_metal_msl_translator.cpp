@@ -65,6 +65,7 @@ void MSLShaderTranslator::Reset() {
   uses_grad_ = false;
   uses_lod_reg_ = false;
   uses_cube_ = false;
+  uses_cube_fetch_ = false;
   indent_level_ = 1;
   in_exec_conditional_ = false;
   exec_cond_type_ = rg::ParsedExecInstruction::Type::kUnconditional;
@@ -784,13 +785,83 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
     return;
   }
 
-  if (instr.opcode != ucode::FetchOpcode::kTextureFetch) {
-    EmitTranslationError("Unsupported texture fetch opcode in Stage 0 MSLShaderTranslator");
+  if (instr.opcode == ucode::FetchOpcode::kGetTextureBorderColorFrac) {
+    EmitStoreResult(instr.result, "float4(0.0f)", false);
+    return;
+  }
+  if (instr.opcode == ucode::FetchOpcode::kGetTextureGradients) {
+    uint32_t used = instr.result.GetUsedResultComponents();
+    if (!used) {
+      EmitStoreResult(instr.result, "float4(0.0f)", false);
+      return;
+    }
+    AppendLine("{");
+    ++indent_level_;
+    AppendLine("float2 _gc = " + FormatOperand(instr.operands[0], 2) + ";");
+    if (IsPixelShader()) {
+      AppendLine("float2 _gx = dfdx(_gc), _gy = dfdy(_gc);");
+      AppendLine("float4 tf_val = float4(_gx.x, _gx.y, _gy.x, _gy.y);");
+    } else {
+      AppendLine("float4 tf_val = float4(0.0f);");
+    }
+    EmitStoreResult(instr.result, "tf_val", false);
+    --indent_level_;
+    AppendLine("}");
+    return;
+  }
+  if (instr.opcode == ucode::FetchOpcode::kGetTextureWeights) {
+    uint32_t used = instr.result.GetUsedResultComponents();
+    if (!used) {
+      EmitStoreResult(instr.result, "float4(0.0f)", false);
+      return;
+    }
+    uint32_t fc = instr.operands[1].storage_index;
+    AppendLine("{");
+    ++indent_level_;
+    AppendLine("float3 _wc = " + FormatOperand(instr.operands[0], 3) + ";");
+    if (!instr.attributes.unnormalized_coordinates) {
+      AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
+      if (instr.dimension == x::FetchOpDimension::k1D) {
+        AppendLine("_wc.x *= float((tf_w2 & 0xFFFFFFu) + 1u);");
+      } else if (instr.dimension == x::FetchOpDimension::k3DOrStacked) {
+        AppendLine("_wc *= float3(float((tf_w2 & 0x7FFu) + 1u), float(((tf_w2 >> 11u) & 0x7FFu) + 1u), float(((tf_w2 >> 22u) & 0x3FFu) + 1u));");
+      } else {
+        AppendLine("_wc.xy *= float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
+      }
+    }
+    AppendLine("float4 tf_val = float4(fract(_wc - 0.5f), 0.0f);");
+    EmitStoreResult(instr.result, "tf_val", false);
+    --indent_level_;
+    AppendLine("}");
+    return;
+  }
+  if (instr.opcode == ucode::FetchOpcode::kGetTextureComputedLOD) {
+    uint32_t used = instr.result.GetUsedResultComponents();
+    if (!used) {
+      EmitStoreResult(instr.result, "float4(0.0f)", false);
+      return;
+    }
+    uint32_t fc = instr.operands[1].storage_index;
+    AppendLine("{");
+    ++indent_level_;
+    if (IsPixelShader()) {
+      AppendLine("float2 _lc = " + FormatOperand(instr.operands[0], 2) + ";");
+      AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
+      AppendLine("float2 _lsz = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
+      AppendLine("float2 _dx = dfdx(_lc * _lsz), _dy = dfdy(_lc * _lsz);");
+      AppendLine("float _lod = 0.5f * log2(max(dot(_dx, _dx), dot(_dy, _dy)));");
+      AppendLine("float4 tf_val = float4(_lod, 0.0f, 0.0f, 0.0f);");
+    } else {
+      AppendLine("float4 tf_val = float4(0.0f);");
+    }
+    EmitStoreResult(instr.result, "tf_val", false);
+    --indent_level_;
+    AppendLine("}");
     return;
   }
 
-  if (instr.dimension != x::FetchOpDimension::k2D) {
-    EmitTranslationError("Only tfetch2D is supported in Stage 0 MSLShaderTranslator");
+  if (instr.opcode != ucode::FetchOpcode::kTextureFetch) {
+    EmitTranslationError("Unsupported texture fetch opcode in MSLShaderTranslator");
     return;
   }
 
@@ -807,51 +878,122 @@ void MSLShaderTranslator::ProcessTextureFetchInstruction(
       fc, instr.attributes.mag_filter, instr.attributes.min_filter,
       instr.attributes.mip_filter, instr.attributes.aniso_filter);
 
-  AppendLine("{");
-  ++indent_level_;
-  AppendLine("float2 tf_uv = " + FormatOperand(instr.operands[0], 2) + ";");
-  bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f);
-  if (instr.attributes.unnormalized_coordinates || has_offset) {
-    AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
-    AppendLine("float2 tf_size = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
-    if (instr.attributes.unnormalized_coordinates) {
-      AppendLine("tf_uv /= tf_size;");
-    }
-    if (has_offset) {
-      AppendLine("tf_uv += float2(" + FormatFloat(instr.attributes.offset_x) + ", " +
-                 FormatFloat(instr.attributes.offset_y) + ") / tf_size;");
-    }
-  }
-
   std::string tex_name = "tex_" + std::to_string(tex_idx);
   std::string samp_name = "samp_" + std::to_string(samp_idx);
+  std::string bias_expr = "sys.lod_bias[" + std::to_string(samp_idx) + "u]";
+  if (instr.attributes.lod_bias != 0.0f) {
+    bias_expr = "(" + bias_expr + " + " + FormatFloat(instr.attributes.lod_bias) + ")";
+  }
+
+  AppendLine("{");
+  ++indent_level_;
   std::string sample_call;
-  if (instr.attributes.use_register_gradients) {
-    uses_grad_ = true;
-    sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, gradient2d(xe_grad_h.xy, xe_grad_v.xy))";
-  } else if (IsVertexShader()) {
-    if (instr.attributes.use_register_lod) {
+  if (instr.dimension == x::FetchOpDimension::k1D) {
+    AppendLine("float tf_u = " + FormatOperandComponent(instr.operands[0], 0) + ";");
+    bool has_offset = (instr.attributes.offset_x != 0.0f);
+    if (instr.attributes.unnormalized_coordinates || has_offset) {
+      AppendLine("float tf_w = float((fetches[" + std::to_string(fc * 6u + 2u) + "u] & 0xFFFFFFu) + 1u);");
+      if (instr.attributes.unnormalized_coordinates) AppendLine("tf_u /= tf_w;");
+      if (has_offset) AppendLine("tf_u += " + FormatFloat(instr.attributes.offset_x) + " / tf_w;");
+    }
+    sample_call = tex_name + ".sample(" + samp_name + ", tf_u)";
+  } else if (instr.dimension == x::FetchOpDimension::kCube) {
+    uses_cube_fetch_ = true;
+    AppendLine("float3 tf_stf = " + FormatOperand(instr.operands[0], 3) + ";");
+    bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f);
+    if (instr.attributes.unnormalized_coordinates || has_offset) {
+      AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
+      AppendLine("float2 tf_size = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
+      if (instr.attributes.unnormalized_coordinates) AppendLine("tf_stf.xy /= tf_size;");
+      if (has_offset) {
+        AppendLine("tf_stf.xy += float2(" + FormatFloat(instr.attributes.offset_x) + ", " +
+                   FormatFloat(instr.attributes.offset_y) + ") / tf_size;");
+      }
+    }
+    AppendLine("float3 tf_dir = xe_cube_dir(tf_stf);");
+    if (instr.attributes.use_register_gradients) {
+      uses_grad_ = true;
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_dir, gradientcube(xe_grad_h, xe_grad_v))";
+    } else if (IsVertexShader() || !instr.attributes.use_computed_lod) {
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_dir, level(" +
+                    (instr.attributes.use_register_lod ? ("xe_lod + " + FormatFloat(instr.attributes.lod_bias)) : "0.0f") + "))";
+    } else if (instr.attributes.use_register_lod) {
+      uses_lod_reg_ = true;
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_dir, level(xe_lod + " +
+                    FormatFloat(instr.attributes.lod_bias) + "))";
+    } else {
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_dir, bias(" + bias_expr + "))";
+    }
+  } else if (instr.dimension == x::FetchOpDimension::k3DOrStacked) {
+    AppendLine("float3 tf_uvw = " + FormatOperand(instr.operands[0], 3) + ";");
+    bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f ||
+                       instr.attributes.offset_z != 0.0f);
+    if (instr.attributes.unnormalized_coordinates || has_offset) {
+      AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
+      AppendLine("float3 tf_size = float3(float((tf_w2 & 0x7FFu) + 1u), float(((tf_w2 >> 11u) & 0x7FFu) + 1u), float(((tf_w2 >> 22u) & 0x3FFu) + 1u));");
+      if (instr.attributes.unnormalized_coordinates) AppendLine("tf_uvw /= tf_size;");
+      if (has_offset) {
+        AppendLine("tf_uvw += float3(" + FormatFloat(instr.attributes.offset_x) + ", " +
+                   FormatFloat(instr.attributes.offset_y) + ", " +
+                   FormatFloat(instr.attributes.offset_z) + ") / tf_size;");
+      }
+    }
+    if (instr.attributes.use_register_gradients) {
+      uses_grad_ = true;
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uvw, gradient3d(xe_grad_h, xe_grad_v))";
+    } else if (IsVertexShader() || !instr.attributes.use_computed_lod) {
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uvw, level(" +
+                    (instr.attributes.use_register_lod ? ("xe_lod + " + FormatFloat(instr.attributes.lod_bias)) : "0.0f") + "))";
+    } else if (instr.attributes.use_register_lod) {
+      uses_lod_reg_ = true;
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uvw, level(xe_lod + " +
+                    FormatFloat(instr.attributes.lod_bias) + "))";
+    } else {
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uvw, bias(" + bias_expr + "))";
+    }
+  } else {
+    // k2D
+    AppendLine("float2 tf_uv = " + FormatOperand(instr.operands[0], 2) + ";");
+    bool has_offset = (instr.attributes.offset_x != 0.0f || instr.attributes.offset_y != 0.0f);
+    if (instr.attributes.unnormalized_coordinates || has_offset) {
+      AppendLine("uint tf_w2 = fetches[" + std::to_string(fc * 6u + 2u) + "u];");
+      AppendLine("float2 tf_size = float2(float((tf_w2 & 0x1FFFu) + 1u), float(((tf_w2 >> 13u) & 0x1FFFu) + 1u));");
+      if (instr.attributes.unnormalized_coordinates) {
+        AppendLine("tf_uv /= tf_size;");
+      }
+      if (has_offset) {
+        AppendLine("tf_uv += float2(" + FormatFloat(instr.attributes.offset_x) + ", " +
+                   FormatFloat(instr.attributes.offset_y) + ") / tf_size;");
+      }
+    }
+    if (instr.attributes.use_register_gradients) {
+      uses_grad_ = true;
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, gradient2d(xe_grad_h.xy, xe_grad_v.xy))";
+    } else if (IsVertexShader()) {
+      if (instr.attributes.use_register_lod) {
+        uses_lod_reg_ = true;
+        sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(xe_lod + " +
+                      FormatFloat(instr.attributes.lod_bias) + "))";
+      } else {
+        sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(0.0f))";
+      }
+    } else if (instr.attributes.use_register_lod) {
       uses_lod_reg_ = true;
       sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(xe_lod + " +
                     FormatFloat(instr.attributes.lod_bias) + "))";
-    } else {
+    } else if (!instr.attributes.use_computed_lod) {
       sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(0.0f))";
+    } else {
+      sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, bias(" + bias_expr + "))";
     }
-  } else if (instr.attributes.use_register_lod) {
-    uses_lod_reg_ = true;
-    sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(xe_lod + " +
-                  FormatFloat(instr.attributes.lod_bias) + "))";
-  } else if (!instr.attributes.use_computed_lod) {
-    sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, level(0.0f))";
-  } else {
-    std::string bias_expr = "sys.lod_bias[" + std::to_string(samp_idx) + "u]";
-    if (instr.attributes.lod_bias != 0.0f) {
-      bias_expr = "(" + bias_expr + " + " + FormatFloat(instr.attributes.lod_bias) + ")";
-    }
-    sample_call = tex_name + ".sample(" + samp_name + ", tf_uv, bias(" + bias_expr + "))";
   }
 
   AppendLine("float4 tf_val = " + sample_call + ";");
+  AppendLine("uint tf_signs = (sys.texture_swizzled_signs[" + std::to_string(fc >> 2) + "u] >> " +
+             std::to_string((fc & 3u) * 8u) + "u) & 0xFFu;");
+  AppendLine("if (tf_signs != 0u) tf_val = xe_apply_tex_signs(tf_val, tf_signs);");
+  AppendLine("int tf_ea = int(fetches[" + std::to_string(fc * 6u + 3u) + "u] << 13u) >> 26;");
+  AppendLine("if (tf_ea != 0) tf_val *= exp2(float(tf_ea));");
   EmitStoreResult(instr.result, "tf_val", false);
   --indent_level_;
   AppendLine("}");
@@ -1207,6 +1349,7 @@ struct MSLSystemConstants {
   uint vertex_index_endian;
   float4 color_exp_bias;
   float lod_bias[16];
+  uint texture_swizzled_signs[8];
 };
 
 struct MSLBoolLoopConstants {
@@ -1242,6 +1385,46 @@ static inline uint xe_swap_word(uint w, uint endian) {
   return w;
 }
 )MSL";
+
+  if (uses_tfetch_) {
+    out += R"MSL(
+static inline float xe_pwl_gamma_to_linear(float x) {
+  x = saturate(x);
+  if (x < (64.0f / 255.0f)) return x * (255.0f / 1023.0f);
+  if (x < (96.0f / 255.0f)) return (x - 32.0f / 255.0f) * (510.0f / 1023.0f);
+  if (x < (192.0f / 255.0f)) return (x - 64.0f / 255.0f) * (1020.0f / 1023.0f);
+  return (x - 128.0f / 255.0f) * (2040.0f / 1023.0f);
+}
+static inline float xe_apply_tex_sign_ch(float v, uint s) {
+  if (s == 2u) return v * 2.0f - 1.0f;
+  if (s == 3u) return xe_pwl_gamma_to_linear(v);
+  return v;
+}
+static inline float4 xe_apply_tex_signs(float4 v, uint signs) {
+  return float4(xe_apply_tex_sign_ch(v.x, signs & 3u),
+                xe_apply_tex_sign_ch(v.y, (signs >> 2u) & 3u),
+                xe_apply_tex_sign_ch(v.z, (signs >> 4u) & 3u),
+                xe_apply_tex_sign_ch(v.w, (signs >> 6u) & 3u));
+}
+)MSL";
+  }
+
+  if (uses_cube_fetch_) {
+    out += R"MSL(
+static inline float3 xe_cube_dir(float3 stf) {
+  float2 tc = stf.xy * 2.0f - 1.0f;
+  uint face = min(uint(floor(stf.z)), 5u);
+  switch (face) {
+    case 0u: return float3( 1.0f, -tc.y, -tc.x);
+    case 1u: return float3(-1.0f, -tc.y,  tc.x);
+    case 2u: return float3( tc.x,  1.0f,  tc.y);
+    case 3u: return float3( tc.x, -1.0f, -tc.y);
+    case 4u: return float3( tc.x, -tc.y,  1.0f);
+    default: return float3(-tc.x, -tc.y, -1.0f);
+  }
+}
+)MSL";
+  }
 
   if (uses_cube_) {
     out += R"MSL(
@@ -1328,7 +1511,11 @@ void MSLShaderTranslator::EmitVertexPrologue(std::string& out) const {
   out += "    constant uint* fetches [[buffer(3)]],\n";
   out += "    device const uint* vmem [[buffer(4)]]";
   for (const auto& tb : texture_bindings_) {
-    out += ",\n    texture2d<float> tex_" + std::to_string(tb.bindless_descriptor_index) +
+    const char* tex_type = tb.dimension == x::FetchOpDimension::k1D            ? "texture1d<float>"
+                           : tb.dimension == x::FetchOpDimension::kCube        ? "texturecube<float>"
+                           : tb.dimension == x::FetchOpDimension::k3DOrStacked ? "texture3d<float>"
+                                                                               : "texture2d<float>";
+    out += std::string(",\n    ") + tex_type + " tex_" + std::to_string(tb.bindless_descriptor_index) +
            " [[texture(" + std::to_string(tb.bindless_descriptor_index) + ")]]";
   }
   for (const auto& sb : sampler_bindings_) {
@@ -1368,11 +1555,11 @@ void MSLShaderTranslator::EmitVertexEpilogue(std::string& out) const {
   const auto mod = GetModification();
   const uint32_t interp_mask = GetInterpolatorMask();
 
-  out += "  if ((sys.flags & " + std::to_string(rg::DXBCShaderTranslator::kSysFlagWNotReciprocal) +
+  out += "  if ((sys.flags & " + std::to_string(kSysFlagWNotReciprocal) +
          "u) == 0u) oPos.w = 1.0f / oPos.w;\n";
-  out += "  if ((sys.flags & " + std::to_string(rg::DXBCShaderTranslator::kSysFlagXYDividedByW) +
+  out += "  if ((sys.flags & " + std::to_string(kSysFlagXYDividedByW) +
          "u) != 0u) oPos.xy *= oPos.w;\n";
-  out += "  if ((sys.flags & " + std::to_string(rg::DXBCShaderTranslator::kSysFlagZDividedByW) +
+  out += "  if ((sys.flags & " + std::to_string(kSysFlagZDividedByW) +
          "u) != 0u) oPos.z *= oPos.w;\n";
 
   out += "  XeStageIO out{};\n";
@@ -1431,7 +1618,11 @@ void MSLShaderTranslator::EmitPixelPrologue(std::string& out) const {
   out += "    constant float4* fc [[buffer(2)]],\n";
   out += "    constant uint* fetches [[buffer(3)]]";
   for (const auto& tb : texture_bindings_) {
-    out += ",\n    texture2d<float> tex_" + std::to_string(tb.bindless_descriptor_index) +
+    const char* tex_type = tb.dimension == x::FetchOpDimension::k1D            ? "texture1d<float>"
+                           : tb.dimension == x::FetchOpDimension::kCube        ? "texturecube<float>"
+                           : tb.dimension == x::FetchOpDimension::k3DOrStacked ? "texture3d<float>"
+                                                                               : "texture2d<float>";
+    out += std::string(",\n    ") + tex_type + " tex_" + std::to_string(tb.bindless_descriptor_index) +
            " [[texture(" + std::to_string(tb.bindless_descriptor_index) + ")]]";
   }
   for (const auto& sb : sampler_bindings_) {
@@ -1468,10 +1659,10 @@ void MSLShaderTranslator::EmitPixelPrologue(std::string& out) const {
     } else {
       out += "  float pg_x = abs(pg_xy.x);\n";
       out += "  if ((sys.flags & " +
-             std::to_string(rg::DXBCShaderTranslator::kSysFlagPrimitivePolygonal) +
+             std::to_string(kSysFlagPrimitivePolygonal) +
              "u) != 0u && !front_facing) pg_x = -pg_x;\n";
       out += "  float pg_z = as_type<float>(((sys.flags >> " +
-             std::to_string(rg::DXBCShaderTranslator::kSysFlagPrimitiveLineShift) +
+             std::to_string(kSysFlagPrimitiveLineShift) +
              "u) & 1u) << 31u);\n";
       out += "  " + pgr + " = float4(pg_x, abs(pg_xy.y), pg_z, 0.0f);\n";
     }
@@ -1504,7 +1695,7 @@ void MSLShaderTranslator::EmitPixelEpilogue(std::string& out) const {
       mod.pixel.depth_stencil_mode != Modification::DepthStencilMode::kEarlyHint) {
     out += "  {\n";
     out += "    uint af = (sys.flags >> " +
-           std::to_string(rg::DXBCShaderTranslator::kSysFlagAlphaPassIfLessShift) + "u) & 7u;\n";
+           std::to_string(kSysFlagAlphaPassIfLessShift) + "u) & 7u;\n";
     out += "    if (af != 7u) {\n";
     out += "      float a = oC0.w, ref = sys.alpha_test_reference;\n";
     out += "      bool pass = (af == 5u) ? (a != ref) : ((((af & 1u) != 0u) && (a < ref)) || "
@@ -1520,7 +1711,7 @@ void MSLShaderTranslator::EmitPixelEpilogue(std::string& out) const {
     out += "  half4 _hc" + std::to_string(i) + " = half4(" + ci + " * sys.color_exp_bias[" +
            std::to_string(i) + "]);\n";
     out += "  if ((sys.flags & " +
-           std::to_string(rg::DXBCShaderTranslator::kSysFlagConvertColor0ToGamma << i) +
+           std::to_string(kSysFlagConvertColor0ToGamma << i) +
            "u) != 0u) _hc" + std::to_string(i) + ".rgb = xe_pwl_gamma(_hc" + std::to_string(i) +
            ".rgb);\n";
     out += "  out.color" + std::to_string(i) + " = _hc" + std::to_string(i) + ";\n";
@@ -1530,7 +1721,7 @@ void MSLShaderTranslator::EmitPixelEpilogue(std::string& out) const {
       out += "  out.depth = xe_depth24_trunc(oDepth);\n";
     } else {
       out += "  out.depth = ((sys.flags & " +
-             std::to_string(rg::DXBCShaderTranslator::kSysFlagDepthFloat24) +
+             std::to_string(kSysFlagDepthFloat24) +
              "u) != 0u) ? (oDepth * 0.5f) : oDepth;\n";
     }
   }

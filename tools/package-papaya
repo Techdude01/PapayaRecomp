@@ -54,24 +54,7 @@ for dylib in "$ROOT/external/rexglue-sdk/out/mac-arm64"/lib*.dylib "$BUILD"/lib*
   fi
 done
 
-# Metal shader converter dylibs
-cache_file="$BUILD/CMakeCache.txt"
-macxenos=""
-dxilconv=""
-metalirconverter=""
-if [[ -f "$cache_file" ]]; then
-  macxenos="$(sed -n 's/^COSMICR_MACXENOS:PATH=//p' "$cache_file")"
-  dxilconv="$(sed -n 's/^COSMICR_DXILCONV_LIB:FILEPATH=//p' "$cache_file")"
-  metalirconverter="$(sed -n 's/^COSMICR_METAL_IRCONVERTER_LIB:FILEPATH=//p' "$cache_file")"
-fi
-MSC_ROOT="${macxenos:-$ROOT/out/research/macXenos}/third_party"
-dxilconv="${dxilconv:-$MSC_ROOT/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib}"
-if [[ -z "$metalirconverter" ]]; then
-  metalirconverter="$MSC_ROOT/metal-shader-converter/lib/libmetalirconverter.dylib"
-  [[ -f /usr/local/lib/libmetalirconverter.dylib ]] && metalirconverter=/usr/local/lib/libmetalirconverter.dylib
-fi
-cp "$dxilconv" "$MACOS/libdxilconv.dylib"
-cp "$metalirconverter" "$MACOS/libmetalirconverter.dylib"
+# Direct Xenos -> Native Metal MSL needs no external shader converter dylibs.
 
 # Bundle metadata & icon
 cp "$RES/PapayaInfo.plist" "$APP/Contents/Info.plist"

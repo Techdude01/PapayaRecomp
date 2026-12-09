@@ -1,6 +1,6 @@
 # Priority 6 Specification: Direct Xenos Microcode to Native Metal MSL
 
-- **Status:** In Progress (Architecture & Implementation Spec — Stage 0 Bring-Up)
+- **Status:** Implemented (Stages 0–3 Complete on `feat/priority-6-direct-msl`)
 - **Target Branch / Worktree:** `feat/priority-6-direct-msl` (branched from `main` at `09ca532`)
 - **Primary Targets:** `cosmic_destruct` (*Ben 10: Cosmic Destruction*), `vilgax_attacks` (*Ben 10: Alien Force: Vilgax Attacks*, beta), and `Papaya.app`
 

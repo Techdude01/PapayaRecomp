@@ -145,11 +145,7 @@ std::filesystem::path GameHdDumpDir(const std::filesystem::path& exe_dir, const 
 
       NSMutableDictionary* env =
           [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
-      auto dxil_dir =
-          repo_root_ / "out/research/macXenos/third_party/DirectXShaderCompiler/build_dxilconv_macos/lib";
-      auto msc_dir = repo_root_ / "out/research/macXenos/third_party/metal-shader-converter/lib";
-      std::string dyld = self->exe_dir_.string() + ":" + dxil_dir.string() + ":" +
-                         msc_dir.string() + ":/usr/local/lib";
+      std::string dyld = self->exe_dir_.string();
       if (NSString* existing = env[@"DYLD_LIBRARY_PATH"]; existing.length > 0) {
         dyld += ":" + std::string(existing.UTF8String);
       }

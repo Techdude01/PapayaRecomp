@@ -6,8 +6,6 @@
 
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/state.h>
-#include "gpu/xenos/pipeline/shader/dxbc.h"
-#include "gpu/xenos/pipeline/shader/dxbc_translator.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/pipeline/shader/translator.h"
 
@@ -15,10 +13,95 @@ namespace cosmic::metal {
 
 // Bump whenever emitted MSL source layout or semantics change to invalidate
 // cached MSL libraries and MTLBinaryArchive pipelines.
-inline constexpr uint32_t kMslTranslatorVersion = 2;
+inline constexpr uint32_t kMslTranslatorVersion = 3;
 
 inline constexpr uint32_t kMslMaxTextureBindings = 32;
 inline constexpr uint32_t kMslMaxSamplerBindings = 16;
+
+// System constant flag bit positions (layout-compatible with Xenos draw state).
+enum MslSysFlag : uint32_t {
+  kSysFlagSharedMemoryIsUAVShift = 0,
+  kSysFlagXYDividedByWShift = 1,
+  kSysFlagZDividedByWShift = 2,
+  kSysFlagWNotReciprocalShift = 3,
+  kSysFlagPrimitivePolygonalShift = 4,
+  kSysFlagPrimitiveLineShift = 5,
+  kSysFlagDepthFloat24Shift = 6,
+  kSysFlagAlphaPassIfLessShift = 7,
+  kSysFlagAlphaPassIfEqualShift = 8,
+  kSysFlagAlphaPassIfGreaterShift = 9,
+  kSysFlagConvertColor0ToGammaShift = 10,
+  kSysFlagConvertColor1ToGammaShift = 11,
+  kSysFlagConvertColor2ToGammaShift = 12,
+  kSysFlagConvertColor3ToGammaShift = 13,
+
+  kSysFlagXYDividedByW = 1u << kSysFlagXYDividedByWShift,
+  kSysFlagZDividedByW = 1u << kSysFlagZDividedByWShift,
+  kSysFlagWNotReciprocal = 1u << kSysFlagWNotReciprocalShift,
+  kSysFlagPrimitivePolygonal = 1u << kSysFlagPrimitivePolygonalShift,
+  kSysFlagPrimitiveLine = 1u << kSysFlagPrimitiveLineShift,
+  kSysFlagDepthFloat24 = 1u << kSysFlagDepthFloat24Shift,
+  kSysFlagConvertColor0ToGamma = 1u << kSysFlagConvertColor0ToGammaShift,
+};
+
+struct MslTextureBinding {
+  uint32_t bindless_descriptor_index = 0;  // Metal [[texture(N)]] slot index [0..31]
+  uint32_t fetch_constant = 0;
+  rex::xenos::FetchOpDimension dimension = rex::xenos::FetchOpDimension::k2D;
+  bool is_signed = false;
+};
+
+struct MslSamplerBinding {
+  uint32_t bindless_descriptor_index = 0;  // Metal [[sampler(N)]] slot index [0..15]
+  uint32_t fetch_constant = 0;
+  rex::xenos::TextureFilter mag_filter = rex::xenos::TextureFilter::kUseFetchConst;
+  rex::xenos::TextureFilter min_filter = rex::xenos::TextureFilter::kUseFetchConst;
+  rex::xenos::TextureFilter mip_filter = rex::xenos::TextureFilter::kUseFetchConst;
+  rex::xenos::AnisoFilter aniso_filter = rex::xenos::AnisoFilter::kUseFetchConst;
+};
+
+// Bit-compatible with persisted shader_recipes.bin modification keys.
+union MslModification {
+  enum class DepthStencilMode : uint32_t {
+    kNoModifiers = 0,
+    kEarlyHint = 1,
+    kFloat24Truncating = 2,
+    kFloat24Rounding = 3,
+  };
+
+  uint64_t value = 0;
+  struct VertexShaderModification {
+    uint32_t interpolator_mask : rex::xenos::kMaxInterpolators;
+    uint32_t user_clip_plane_count : 3;
+    uint32_t user_clip_plane_cull : 1;
+    uint32_t vertex_kill_and : 1;
+    uint32_t output_point_size : 1;
+    uint32_t dynamic_addressable_register_count : 8;
+    uint32_t point_ps_ucp_mode : 2;
+    rex::gpu::Shader::HostVertexShaderType host_vertex_shader_type
+        : rex::gpu::Shader::kHostVertexShaderTypeBitCount;
+  } vertex;
+  struct PixelShaderModification {
+    uint32_t interpolator_mask : rex::xenos::kMaxInterpolators;
+    uint32_t interpolators_centroid : rex::xenos::kMaxInterpolators;
+    uint32_t param_gen_enable : 1;
+    uint32_t param_gen_interpolator : 4;
+    uint32_t param_gen_point : 1;
+    uint32_t dynamic_addressable_register_count : 8;
+    DepthStencilMode depth_stencil_mode : 2;
+  } pixel;
+
+  explicit MslModification(uint64_t modification_value = 0) : value(modification_value) {}
+
+  uint32_t GetVertexClipDistanceCount() const {
+    return vertex.user_clip_plane_cull ? 0 : vertex.user_clip_plane_count;
+  }
+  uint32_t GetVertexCullDistanceCount() const {
+    return (vertex.user_clip_plane_cull ? vertex.user_clip_plane_count : 0) +
+           vertex.vertex_kill_and;
+  }
+};
+static_assert(sizeof(MslModification) == sizeof(uint64_t));
 
 // Compact system constant block bound at [[buffer(0)]] for both VS and PS.
 // Must match the MSL struct definition emitted by MSLShaderTranslator.
@@ -51,8 +134,11 @@ struct alignas(16) MSLSystemConstants {
 
   // Indexed by compacted Metal sampler binding index [0..15].
   float lod_bias[kMslMaxSamplerBindings] = {};
+
+  // Post-swizzle TextureSign bytes (1 byte per fetch constant [0..31]).
+  uint32_t texture_swizzled_signs[8] = {};
 };
-static_assert(sizeof(MSLSystemConstants) == 272, "MSLSystemConstants layout mismatch");
+static_assert(sizeof(MSLSystemConstants) == 304, "MSLSystemConstants layout mismatch");
 
 class MSLShader : public rex::gpu::Shader {
  public:
@@ -105,18 +191,15 @@ class MSLShader : public rex::gpu::Shader {
   const std::vector<rex::gpu::Shader::VertexBinding>& GetVertexBindings() const {
     return vertex_bindings_;
   }
-  const std::vector<rex::gpu::DXBCShader::TextureBinding>& GetTextureBindingsAfterTranslation()
-      const {
+  const std::vector<MslTextureBinding>& GetTextureBindingsAfterTranslation() const {
     return translated_texture_bindings_;
   }
-  const std::vector<rex::gpu::DXBCShader::SamplerBinding>& GetSamplerBindingsAfterTranslation()
-      const {
+  const std::vector<MslSamplerBinding>& GetSamplerBindingsAfterTranslation() const {
     return translated_sampler_bindings_;
   }
 
-  void SetTranslatedBindings(
-      std::vector<rex::gpu::DXBCShader::TextureBinding> textures,
-      std::vector<rex::gpu::DXBCShader::SamplerBinding> samplers) {
+  void SetTranslatedBindings(std::vector<MslTextureBinding> textures,
+                             std::vector<MslSamplerBinding> samplers) {
     translated_texture_bindings_ = std::move(textures);
     translated_sampler_bindings_ = std::move(samplers);
   }
@@ -128,13 +211,13 @@ class MSLShader : public rex::gpu::Shader {
 
  private:
   std::vector<StageInAttribute> stage_in_attributes_;
-  std::vector<rex::gpu::DXBCShader::TextureBinding> translated_texture_bindings_;
-  std::vector<rex::gpu::DXBCShader::SamplerBinding> translated_sampler_bindings_;
+  std::vector<MslTextureBinding> translated_texture_bindings_;
+  std::vector<MslSamplerBinding> translated_sampler_bindings_;
 };
 
 class MSLShaderTranslator final : public rex::gpu::ShaderTranslator {
  public:
-  using Modification = rex::gpu::DXBCShaderTranslator::Modification;
+  using Modification = MslModification;
 
   MSLShaderTranslator();
   ~MSLShaderTranslator() override = default;
@@ -221,6 +304,7 @@ class MSLShaderTranslator final : public rex::gpu::ShaderTranslator {
   bool uses_grad_ = false;
   bool uses_lod_reg_ = false;
   bool uses_cube_ = false;
+  bool uses_cube_fetch_ = false;
 
   int indent_level_ = 1;
   bool in_exec_conditional_ = false;
@@ -234,8 +318,8 @@ class MSLShaderTranslator final : public rex::gpu::ShaderTranslator {
 
   std::string body_;
   std::string emitted_source_;
-  std::vector<rex::gpu::DXBCShader::TextureBinding> texture_bindings_;
-  std::vector<rex::gpu::DXBCShader::SamplerBinding> sampler_bindings_;
+  std::vector<MslTextureBinding> texture_bindings_;
+  std::vector<MslSamplerBinding> sampler_bindings_;
 };
 
 }  // namespace cosmic::metal
