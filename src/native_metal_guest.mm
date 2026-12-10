@@ -9,7 +9,7 @@
 #include "native_metal_present.h"
 #include "native_metal_edram.h"
 #include "native_metal_timing.h"
-#include "native_metal_classifier.h"
+#include "native_metal_oracle.h"
 #include "native_metal_tiling.h"
 #include "native_metal_census.h"
 #include "native_metal_deferred_clear.h"
@@ -23,7 +23,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <fstream>
-#include <map>
+#include <optional>
 #include <unordered_set>
 #include <tuple>
 #include <atomic>
@@ -31,7 +31,6 @@
 #include <cmath>
 #include <thread>
 #include <rex/logging/log_category.h>
-#include <nlohmann/json.hpp>
 
 namespace cosmic::metal {
 namespace rg = rex::gpu;
@@ -86,58 +85,13 @@ struct GuestExecutor::Impl {
   bool direct_single_color_resolve=false;
   timing::ExecutorGapTracker gap_tracker;
   std::atomic<uint64_t> cpu_notification_calls{0};
-  uint32_t capture_steady_presents = 0;
-  bool capture_open = false;
-  bool capture_attempted = false;
+  oracle::OracleHarness oracle;
   void AdvanceGpuCapture(bool present_ok, uint32_t draws_in_frame) {
-    auto manager = [MTLCaptureManager sharedCaptureManager];
-    const auto path = directory/"gameplay.gputrace";
-    const uint32_t target_frame = GetNativeMetalSettings().capture_gpu_frame_index.Get();
-    auto receipt = [&](std::string error) {
-      const auto pending = directory/"gpu-frame-capture.json.tmp";
-      std::ofstream out(pending);
-      out << nlohmann::json{{"success",error.empty()},{"error",error},
-                            {"frame",presents},{"draws",draws_in_frame},
-                            {"capture",path.filename().string()},
-                            {"scope",GetNativeMetalSettings().capture_device.Get() ? "device" : "queue"}}.dump(2) << '\n';
-      out.close();
-      std::error_code ec;
-      if (out) std::filesystem::rename(pending,directory/"gpu-frame-capture.json",ec);
-      if (!out || ec) std::fprintf(stderr,"could not publish Metal capture receipt: %s\n",ec.message().c_str());
-    };
-    if (capture_open) {
-      [manager stopCapture];
-      capture_open = false;
-      if (!present_ok || (target_frame == 0 && draws_in_frame < 200))
-        receipt("GPU capture ended outside the steady gameplay workload");
-      else
-        receipt(std::filesystem::exists(path) ? "" : "Metal did not write the GPU trace document");
-      return;
-    }
-    if (capture_attempted || !present_ok) return;
-    if (target_frame > 0) {
-      if (presents + 1 < target_frame) return;
-    } else {
-      if (draws_in_frame < 200) {
-        capture_steady_presents = 0;
-        return;
-      }
-      if (++capture_steady_presents < 25) return;
-    }
-    capture_attempted = true;
-    if (![manager supportsDestination:MTLCaptureDestinationGPUTraceDocument]) {
-      receipt("Metal GPU trace documents are unavailable");
-      return;
-    }
-    std::error_code rm_ec;
-    std::filesystem::remove_all(path, rm_ec);
-    auto descriptor = [MTLCaptureDescriptor new];
-    descriptor.captureObject = GetNativeMetalSettings().capture_device.Get() ? (id)device : (id)queue;
-    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
-    descriptor.outputURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-    NSError* failure = nil;
-    capture_open = [manager startCaptureWithDescriptor:descriptor error:&failure];
-    if (!capture_open) receipt(failure.localizedDescription.UTF8String ?: "Metal capture startup failed");
+    oracle.AdvanceGpuCapture(directory, (__bridge void*)device, (__bridge void*)queue,
+                             presents, present_ok, draws_in_frame);
+  }
+  bool TimingTraceEnabled() const {
+    return GetNativeMetalSettings().timing_trace.Get() || retain_all || !fast_path;
   }
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
@@ -168,10 +122,7 @@ struct GuestExecutor::Impl {
   id<MTLTexture> light_scene_depth = nil;
   id<MTLRenderPipelineState> light_upsample_pso = nil;
   MTLPixelFormat light_upsample_format = MTLPixelFormatInvalid;
-  struct LightAudit {
-    unsigned draws = 0, stencil_tests = 0, depth_writes = 0, groups = 0;
-    unsigned interrupted = 0, resolves = 0, reconstructed = 0;
-  } light_audit;
+  oracle::LightAuditSnapshot light_audit;
 
   bool UpsampleLighting(id<MTLTexture> destination, std::string& error) {
     if (!light_upsample_pso || light_upsample_format != destination.pixelFormat) {
@@ -349,47 +300,10 @@ fragment half4 light_fragment(float4 position [[position]],
     half_res_light_source_color = src_color;
     return true;
   }
-  uint64_t census_started_frame = UINT64_MAX;
-  uint64_t census_exported_frame = UINT64_MAX;
   void ExportCensus() {
-    if (!census || !census->IsEnabled() || directory.empty()) return;
-    auto frames = census->SnapshotFrames();
-    std::sort(frames.begin(), frames.end(), [](const auto& a, const auto& b) {
-      return a.guest_frame_id < b.guest_frame_id;
-    });
-    std::ofstream output(directory/"gpu-census.jsonl", std::ios::app);
-    for (const auto& f : frames) {
-      if (census_exported_frame != UINT64_MAX && f.guest_frame_id <= census_exported_frame) continue;
-      nlohmann::json encoders=nlohmann::json::array();
-      for (const auto& e : f.encoders) encoders.push_back({
-        {"kind",unsigned(e.kind)},{"role",unsigned(e.role)},{"break_reason",unsigned(e.break_reason)},
-        {"size",{e.target.width,e.target.height}},{"samples",e.target.sample_count},
-        {"color_format",e.target.color_pixel_format},{"depth_format",e.target.depth_pixel_format},
-        {"load",{e.target.color_load_action,e.target.depth_load_action,e.target.stencil_load_action}},
-        {"store",{e.target.color_store_action,e.target.depth_store_action,e.target.stencil_store_action}}});
-      output << nlohmann::json({{"type","frame"},{"frame",f.guest_frame_id},
-        {"encoders",encoders},{"encoder_count",f.total_encoders},{"encoder_overflow",f.encoder_record_overflow},
-        {"resolves",f.total_resolves},{"logical_texture_bytes",f.total_logical_texture_bytes},
-        {"logical_ram_bytes",f.total_logical_ram_bytes},{"deferred_clears",f.deferred_clears_recorded},
-        {"merged_clears",f.deferred_clears_merged_into_draw},
-        {"materialized_clears",f.deferred_clears_materialized_standalone}}).dump() << '\n';
-      census_exported_frame=f.guest_frame_id;
+    if (census && census->IsEnabled()) {
+      oracle.ExportCensusJsonl(directory, *census);
     }
-    for (const auto& r : census->DrainCompletedSubmissions()) {
-      output << nlohmann::json({{"type","submission"},{"submission",r.submission_id},
-        {"frame",r.guest_frame_id},{"present",r.present_id},{"session",r.session_epoch},
-        {"presentation",r.is_presentation},{"gpu_start_ns",r.gpu_start_ns},{"gpu_end_ns",r.gpu_end_ns},
-        {"gpu_duration_ns",r.gpu_duration_ns},{"status",r.command_buffer_status},
-        {"cpu_submit_ns",r.cpu_submit_ns}}).dump() << '\n';
-    }
-    for (const auto& event : census->DrainPresentEvents()) {
-      constexpr const char* stages[] = {"guest_present", "drawable_submit", "drawable_callback"};
-      output << nlohmann::json({{"type",stages[unsigned(event.stage)]},
-        {"frame",event.guest_frame_id},{"present",event.present_id},
-        {"cpu_time_ns",event.cpu_time_ns},{"displayed_time_ns",event.displayed_time_ns}}).dump() << '\n';
-    }
-    output << nlohmann::json({{"type","checkpoint"},
-      {"dropped_records",census->DroppedSubmissionCount()}}).dump() << '\n';
   }
   std::atomic<uint64_t> retirements_seen{0};
   std::atomic<uint64_t> retirements_published{0};
@@ -440,10 +354,7 @@ fragment half4 light_fragment(float4 position [[position]],
   uint64_t timing_frame=0;
   uint64_t last_edram_skipped=0,last_edram_touched=0;
   std::array<uint64_t,6> last_edram_work{};
-  std::map<std::pair<uint64_t,uint64_t>,bool> probe_captured;
-  uint32_t active_probe_frame=UINT32_MAX;
-  bool probe_quad_captured=false;
-  bool ProbeFrame() const { return present_commands == active_probe_frame; }
+  bool ProbeFrame() const { return oracle.ProbeFrame(present_commands); }
   GuestFrameStats live_stats;
   uint64_t stats_swap_count=0;
   std::mutex stats_mutex;
@@ -455,54 +366,41 @@ fragment half4 light_fragment(float4 position [[position]],
   size_t submit_interval_next = 0;
   size_t submit_interval_count = 0;
   std::string last_error;
-  SignatureTracker tracker;
   void WriteResult(bool ok,const std::string& error,const std::vector<std::string>& unmet={}) {
-    if(directory.empty())return;
-    std::ofstream result(directory/"metal-guest.json");
-    nlohmann::json unmet_json = nlohmann::json::array();
-    for (const auto& u : unmet) unmet_json.push_back(u);
-    result<<nlohmann::json({
-       {"success",ok&&presents>0},
-       {"render_scale",render_scale},
-      {"milestone_complete",false},
-      {"synthetic",false},
-      {"guest_commands",sequence},
-      {"first_unsupported",error},
-      {"unmet_requirements",unmet_json},
-      {"draws",draws},
-      {"present_commands_completed",present_commands},
-      {"presented",presents},
-      {"signature_summary",tracker.SummaryJson()},
-      {"evidence_retention",retain_all?"all":"first-4-per-kind+window-captured-presents+failure"},
-      {"pruned_files",pruned_files},
-      {"pruned_bytes",pruned_bytes}
-    }).dump(2)<<'\n';
+    oracle.WriteResultJson(directory, ok, error, render_scale, sequence, draws,
+                           present_commands, presents, retain_all, unmet);
   }
   void WriteTiming(bool complete,const std::string& error) {
+    const bool trace_enabled = TimingTraceEnabled();
+    if (!trace_enabled) {
+      if (complete) {
+        auto now = timing::Clock::now();
+        double interval = timing::Milliseconds(now - frame_start);
+        ++stats_swap_count;
+        if (interval > 0.0) {
+          submit_intervals[submit_interval_next] = interval;
+          submit_interval_next = (submit_interval_next + 1) % kSubmitIntervalRing;
+          if (submit_interval_count < kSubmitIntervalRing) ++submit_interval_count;
+          double sum = 0.0;
+          for (size_t i = 0; i < submit_interval_count; ++i) sum += submit_intervals[i];
+          const double mean_interval = submit_interval_count ? sum / double(submit_interval_count) : interval;
+          std::lock_guard<std::mutex> lock(stats_mutex);
+          live_stats.submit_frame_time_ms = mean_interval;
+          live_stats.submit_fps = mean_interval > 0.0 ? 1000.0 / mean_interval : 0.0;
+          live_stats.submit_count = stats_swap_count;
+        }
+        frame_start = now;
+      }
+      ++timing_frame;
+      light_audit = {};
+      if (census && census->IsEnabled() && (!complete || timing_frame % 120 == 0)) {
+        FlushTiming();
+      }
+      return;
+    }
     auto ser_start=timing::Clock::now();
     auto now=timing::Clock::now();double interval=timing::Milliseconds(now-frame_start);
-    const bool trace_enabled = GetNativeMetalSettings().timing_trace.Get() || retain_all || !fast_path;
-    if (trace_enabled) {
-    nlohmann::json wall=nlohmann::json::object(),calls=nlohmann::json::object();
-    for(unsigned i=0;i<timing::Count;++i){wall[std::string(timing::names[i])]=frame_timing.wall_ms[i];calls[std::string(timing::names[i])]=frame_timing.calls[i];}
     double accounted=0;for(unsigned i=timing::Draw;i<=timing::Prune;++i)accounted+=frame_timing.wall_ms[i];
-    nlohmann::json resources=nlohmann::json::array();
-    for(size_t i=0;i<frame_timing.resource_stat_count;++i){const auto& r=frame_timing.resource_stats[i];
-      resources.push_back({{"address",r.address},{"mip_address",r.mip_address},{"format",r.format},
-        {"width",r.width},{"height",r.height},{"pitch",r.pitch},{"endian",r.endian},{"tiled",r.tiled},
-        {"rejection",unsigned(r.rejection)},{"producer_sequence",r.producer_sequence},{"calls",r.calls},
-        {"hash_changed",r.hash_changed},{"hashed_bytes",r.hashed_bytes},{"decoded_bytes",r.decoded_bytes},{"uploaded_bytes",r.uploaded_bytes}});
-    }
-    nlohmann::json depth_traces=nlohmann::json::array();
-    for(size_t i=0;i<frame_timing.depth_producer_trace_count;++i){const auto& d=frame_timing.depth_producer_traces[i];
-      depth_traces.push_back({{"sequence",d.sequence},{"source_surface_info",d.source_surface_info},{"source_info",d.source_info},
-        {"source_size",{d.source_width,d.source_height}},{"source_samples",d.source_samples},
-        {"captured_surface_size",{d.captured_width,d.captured_height}},{"tiled",d.tiled},
-        {"tiling_size",{d.tiling_width,d.tiling_height}},{"has_source_rect",d.has_source_rect},{"source_rect_xywh",d.source_rect},
-        {"has_dest_point",d.has_dest_point},{"dest_point",d.dest_point},{"dest_base",d.dest_base},
-        {"dest_pitch",d.dest_pitch},{"dest_height",d.dest_height},{"selected_sample",d.selected_sample},
-        {"coverage_before_ltrb",d.coverage_before},{"coverage_after_ltrb",d.coverage_after}});
-    }
     auto skipped=cleared_edram.skipped_unknown_updates(),touched=cleared_edram.span_words_touched();
     const auto skipped_delta=skipped>=last_edram_skipped?skipped-last_edram_skipped:skipped;
     const auto touched_delta=touched>=last_edram_touched?touched-last_edram_touched:touched;
@@ -511,13 +409,9 @@ fragment half4 light_fragment(float4 position [[position]],
       cleared_edram.backing_flag_bytes_written(),cleared_edram.backing_value_bytes_written(),
       cleared_edram.backing_initialization_bytes(),cleared_edram.flag_words_scanned(),
       cleared_edram.uniform_tiles_updated(),cleared_edram.tile_materializations()};
-    constexpr std::array<const char*,6> edram_work_names={
-      "flag_store_bytes","value_store_bytes","initialization_bytes","flag_words_scanned",
-      "uniform_tile_updates","tile_materializations"};
-    nlohmann::json edram_deltas=nlohmann::json::object(),edram_totals=nlohmann::json::object();
+    std::array<uint64_t,6> edram_deltas{};
     for(size_t i=0;i<edram_work.size();++i){
-      edram_deltas[edram_work_names[i]]=edram_work[i]>=last_edram_work[i]?edram_work[i]-last_edram_work[i]:edram_work[i];
-      edram_totals[edram_work_names[i]]=edram_work[i];
+      edram_deltas[i]=edram_work[i]>=last_edram_work[i]?edram_work[i]-last_edram_work[i]:edram_work[i];
     }
     last_edram_work=edram_work;
     double total_gaps = gap_tracker.inter_command_gap_ms + gap_tracker.post_present_gap_ms;
@@ -528,97 +422,17 @@ fragment half4 light_fragment(float4 position [[position]],
     uint64_t notif_bytes = cpu_notification_bytes.exchange(0, std::memory_order_relaxed);
     GuestFrameStats live_snapshot;
     { std::lock_guard<std::mutex> lock(stats_mutex); live_snapshot=live_stats; }
-    timing_buffer+=nlohmann::json({{"metric_schema",3},{"render_scale",render_scale},{"resource_events",resources},
-      {"edram_work_schema",2},{"edram_work",edram_deltas},{"edram_work_totals",edram_totals},
-      {"balanced_lights",{{"draws",light_audit.draws},{"stencil_tests",light_audit.stencil_tests},
-        {"depth_writes",light_audit.depth_writes},{"groups",light_audit.groups},{"interrupted",light_audit.interrupted},
-        {"resolves",light_audit.resolves},{"reconstructed",light_audit.reconstructed}}},
-      {"depth_producer_traces",depth_traces},{"depth_producer_traces_dropped",frame_timing.depth_producer_traces_dropped},
-      {"edram_skipped_unknown_updates",skipped_delta},{"edram_span_words_touched",touched_delta},
-      {"edram_skipped_unknown_updates_total",skipped},{"edram_span_words_touched_total",touched},
-      {"frame",timing_frame++},{"last_sequence",sequence-1},{"complete_present",complete},{"error",error},
-      {"interval_ms",interval},{"guest_present_fps",complete&&interval>0?1000/interval:0},{"first_interval",timing_frame==1},
-      {"cpu_wall_ms_inclusive",wall},{"calls",calls},{"snapshot_bytes",frame_timing.snapshot_bytes},
-      {"outside_executor_ms",outside_total},
-      {"outside_executor_balance_ms",outside_balance},
-      {"outside_executor_residual_ms",residual},
-      {"inter_command_gap_ms",gap_tracker.inter_command_gap_ms},
-      {"post_present_gap_ms",gap_tracker.post_present_gap_ms},
-      {"timing_serialization_ms",last_timing_serialization_ms},
-      {"previous_frame_timing_serialization_ms",last_timing_serialization_ms},
-      {"cpu_invalidation_calls",notif_calls},
-      {"cpu_invalidation_bytes",notif_bytes},
-      {"gpu_execution_ms",frame_timing.gpu_execution_ms},
-      {"gpu_envelope_ms",frame_timing.gpu_execution_ms},
-      {"gpu_envelope_semantics","Overlapping in-flight executor envelope (sum of GPUStartTime..GPUEndTime attributed when waited); not exclusive per-frame GPU time. See gpu_submission_streams for union/busy."},
-      {"executor_command_buffer_envelope_ms",frame_timing.gpu_execution_ms},
-      {"displayed_fps",live_snapshot.fps},
-      {"displayed_frame_time_ms",live_snapshot.frame_time_ms},
-      {"displayed_frame_count",live_snapshot.frame_count},
-      {"displayed_coalesced_count",live_snapshot.coalesced_count},
-      {"displayed_interval_ms",live_snapshot.displayed_interval_ms},
-      {"guest_submit_fps",live_snapshot.submit_fps},
-      {"guest_submit_frame_time_ms",live_snapshot.submit_frame_time_ms},
-      {"guest_submit_frame_count",live_snapshot.submit_count},
-      {"gpu_completed_buffers",frame_timing.gpu_completed_buffers},
-      {"gpu_timestamped_buffers",frame_timing.gpu_timestamped_buffers},
-      {"gpu_scope","executor buffers only; excludes drawable submission on UI thread"},
-      {"flushes_sync",frame_timing.flushes_sync},{"flushes_async",frame_timing.flushes_async},{"flushes_ring_wrap",frame_timing.flushes_ring_wrap},{"draws_deferred",frame_timing.draws_deferred},{"draws_synchronous",frame_timing.draws_synchronous},
-      {"counters", {
-        {"pending_gpu_fallback_syncs",frame_timing.counters.pending_gpu_fallback_syncs},
-        {"gpu_partial_resolve_detiles",frame_timing.counters.gpu_partial_resolve_detiles},
-        {"direct_single_color_resolves",frame_timing.counters.direct_single_color_resolves},
-        {"resolve_crop_blits",frame_timing.counters.resolve_crop_blits},
-        {"resolve_crop_bytes",frame_timing.counters.resolve_crop_bytes},
-        {"depth_stores_discarded",frame_timing.counters.depth_stores_discarded},
-        {"stencil_stores_discarded",frame_timing.counters.stencil_stores_discarded},
-        {"resource_table_dropped_entries",frame_timing.counters.resource_table_dropped_entries},
-        {"resource_table_dropped_bytes",frame_timing.counters.resource_table_dropped_bytes},
-        {"guest_texture_hits", frame_timing.counters.guest_texture_hits},
-        {"guest_texture_verification_hits", frame_timing.counters.guest_texture_verification_hits},
-        {"guest_texture_hash_calls", frame_timing.counters.guest_texture_hash_calls},
-        {"guest_texture_hashed_bytes", frame_timing.counters.guest_texture_hashed_bytes},
-        {"guest_texture_decode_bytes", frame_timing.counters.guest_texture_decode_bytes},
-        {"guest_texture_upload_bytes", frame_timing.counters.guest_texture_upload_bytes},
-        {"guest_texture_private_uploads", frame_timing.counters.guest_texture_private_uploads},
-        {"constant_ring_overflows", frame_timing.counters.constant_ring_overflows},
-        {"r8_decode_upload_calls", frame_timing.counters.r8_decode_upload_calls},
-        {"r8_decode_bytes", frame_timing.counters.r8_decode_bytes},
-        {"r8_upload_bytes", frame_timing.counters.r8_upload_bytes},
-        {"index_decoded_bytes", frame_timing.counters.index_decoded_bytes},
-        {"index_converted_bytes", frame_timing.counters.index_converted_bytes},
-        {"new_metal_allocations", frame_timing.counters.new_metal_allocations},
-        {"scratch_capacity_growth", frame_timing.counters.scratch_capacity_growth},
-        {"ownership_intervals", frame_timing.counters.ownership_intervals},
-        {"ownership_intervals_highwater", frame_timing.counters.ownership_intervals_highwater},
-        {"shader_cache_hits", frame_timing.counters.shader_cache_hits},
-        {"shader_cache_misses", frame_timing.counters.shader_cache_misses},
-        {"shader_cache_borrowed_hits", frame_timing.counters.shader_cache_borrowed_hits},
-        {"pso_skips", frame_timing.counters.pso_skips},
-        {"dss_skips", frame_timing.counters.dss_skips},
-        {"viewport_skips", frame_timing.counters.viewport_skips},
-        {"scissor_skips", frame_timing.counters.scissor_skips},
-        {"residency_skips", frame_timing.counters.residency_skips},
-        {"total_draws", frame_timing.counters.total_draws},
-        {"total_primitives", frame_timing.counters.total_primitives},
-        {"total_indices", frame_timing.counters.total_indices},
-        {"unique_textures", frame_timing.counters.unique_textures},
-        {"unique_shaders", frame_timing.counters.unique_shaders},
-        {"depth_offset_builds", frame_timing.counters.depth_offset_builds},
-        {"depth_offset_hits", frame_timing.counters.depth_offset_hits},
-        {"stencil_view_creations", frame_timing.counters.stencil_view_creations},
-        {"stencil_view_hits", frame_timing.counters.stencil_view_hits},
-        {"clear_state_creations", frame_timing.counters.clear_state_creations},
-        {"clear_state_hits", frame_timing.counters.clear_state_hits}
-      }},
-      {"note","CPU scopes are inclusive; child scopes overlap. GPU time overlaps CPU waits. Diagnostic, not benchmark."}}).dump();
-    timing_buffer+='\n';
+    timing_buffer+=oracle.FormatTimingRecord(oracle::TimingRecordInput{
+      render_scale, timing_frame++, sequence-1, complete, error, interval,
+      outside_total, outside_balance, residual, gap_tracker.inter_command_gap_ms,
+      gap_tracker.post_present_gap_ms, last_timing_serialization_ms,
+      notif_calls, notif_bytes, frame_timing, live_snapshot, light_audit,
+      skipped_delta, touched_delta, skipped, touched, edram_deltas, edram_work});
     // Managed hidden runs end with SIGTERM. Publish a bounded checkpoint so
     // they can observe completion without depending on C++ destruction.
     if(!fast_path||retain_all||!complete||timing_frame%120==0){
       FlushTiming();
       if(fast_path && complete && timing_frame%120==0)WriteResult(true,{});
-    }
     }
     if(complete){
       ++stats_swap_count;
@@ -668,8 +482,17 @@ fragment half4 light_fragment(float4 position [[position]],
     id<MTLBuffer> gpu = nil;
     uint64_t last_use = 0;
   };
-  std::map<OffsetKey, ColorOffsets> color_offsets;
-  std::map<OffsetKey, ColorOffsets> unbounded_color_offsets;
+  struct OffsetKeyHash {
+    size_t operator()(const OffsetKey& key) const noexcept {
+      return std::apply([](auto... fields) {
+        size_t hash = 0;
+        ((hash = (hash ^ size_t(fields)) * 1099511628211ull), ...);
+        return hash;
+      }, key);
+    }
+  };
+  std::unordered_map<OffsetKey, ColorOffsets, OffsetKeyHash> color_offsets;
+  std::unordered_map<OffsetKey, ColorOffsets, OffsetKeyHash> unbounded_color_offsets;
   size_t cached_offset_bytes = 0;
   uint64_t offset_use = 0;
 
@@ -695,7 +518,17 @@ fragment half4 light_fragment(float4 position [[position]],
     cached_offset_bytes += bytes;
     return entry;
   }
-  std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>,bool> resolved_write_coverage;
+  using WriteCoverageKey = std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>;
+  struct WriteCoverageHash {
+    size_t operator()(const WriteCoverageKey& key) const noexcept {
+      return std::apply([](auto... fields) {
+        size_t hash = 0;
+        ((hash = (hash ^ size_t(fields)) * 1099511628211ull), ...);
+        return hash;
+      }, key);
+    }
+  };
+  std::unordered_map<WriteCoverageKey, bool, WriteCoverageHash> resolved_write_coverage;
   rex::xenos::RegisterFile registers{};
   std::vector<ResolvedTexture> resolved;
   std::vector<id<MTLTexture>> resolved_owners;
@@ -806,30 +639,11 @@ fragment half4 light_fragment(float4 position [[position]],
       }
       return true;
     }
-    // Record actual GPU results, not the requested clear value or a black
-    // allocation default. Every native sample must agree for this narrow seam.
-    std::vector<uint32_t> words;
-    uint32_t value=0;
-    for(uint32_t sample=0;sample<t.sampleCount;++sample){
-      if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)t,r,t.sampleCount>1?int32_t(sample):-1,false,words,error))return false;
-      if(!sample)value=words.front();
-      if(!std::all_of(words.begin(),words.end(),[&](uint32_t w){return w==value;})){
-        error="guest clear readback is not uniform across pixels/samples";return false;
-      }
-    }
-    cleared_edram.Update(EdramLayout(s),r.x,r.y,r.width,r.height,true,value);
-    return true;
+    return oracle.ReadbackUniformClearColor(
+        (__bridge void*)device, (__bridge void*)queue, (__bridge void*)t, r,
+        cleared_edram, EdramLayout(s), error);
   }
-  // Bounded diagnostic retention (see header). Pruning runs only after a
-  // command succeeded, so the failing command's evidence is never removed.
-  static constexpr uint32_t kRetainedPerKind=4;
   bool retain_all=false;
-  std::map<unsigned,uint32_t> kind_counts;
-  uint64_t pruned_bytes=0,pruned_files=0;
-  void Remove(const std::filesystem::path& p){
-    std::error_code ec;if(!std::filesystem::is_regular_file(p,ec))return;
-    auto n=std::filesystem::file_size(p,ec);if(std::filesystem::remove(p,ec)){pruned_bytes+=n;++pruned_files;}
-  }
   bool fast_path = false;
   bool defer_color_resolve = false;
   bool query_active = false;
@@ -918,26 +732,9 @@ fragment half4 light_fragment(float4 position [[position]],
     target.logical_source = nullptr;
     return true;
   }
-  void Prune(const Command& c,uint64_t seq){
-    if(fast_path&&!retain_all)return;
-    if(retain_all||++kind_counts[unsigned(c.type)]<=kRetainedPerKind)return;
-    const auto s=std::to_string(seq);
-    switch(c.type){
-      case Command::Type::kClear:for(int i=0;i<4;++i)Remove(directory/("clear-"+s+"-rt"+std::to_string(i)+".rgba"));break;
-      case Command::Type::kResolve:
-        for(const char* k:{"color-resolve-","depth-resolve-"}){Remove(directory/(k+s+".packed"));Remove(directory/(k+s+".writes"));}
-        for(int i=0;i<2;++i)for(const char* k:{"-color-sample","-depth-sample"})Remove(directory/("post-resolve-"+s+k+std::to_string(i)+".packed"));
-        break;
-      case Command::Type::kDraw:
-        for(const char* f:{"target-before.rgba","target-after.rgba","target-before.packed","target-after.packed"})Remove(directory/("draw-"+s)/f);
-        break;
-      case Command::Type::kPresent:{
-        auto d=directory/("present-"+s);std::error_code ec;
-        if(std::filesystem::exists(d/"window.png",ec)||std::filesystem::exists(d/"window-positive.png",ec)||std::filesystem::exists(d/"window-content.png",ec)||std::filesystem::exists(d/"window-video.png",ec)||std::filesystem::exists(d/"window-title.png",ec))break;
-        for(const char* f:{"drawable.bgra","drawable.ppm","front-buffer.rgba"})Remove(d/f);
-        break;}
-      default:break;
-    }
+  void Prune(const Command& c, uint64_t seq) {
+    if (fast_path && !retain_all) return;
+    oracle.PruneEvidence(directory, c, seq, retain_all);
   }
   bool RetainResolved(const Command& c,const std::vector<uint32_t>& words,uint32_t dx,uint32_t dy,uint32_t region_width,uint32_t region_height,std::string& error){
     uint32_t address=c.dest_base&0x1fffffff,pitch=c.dest_pitch&0x3fff,dh=(c.dest_pitch>>16)&0x3fff;
@@ -986,56 +783,27 @@ fragment half4 light_fragment(float4 position [[position]],
     timing::Scope setup(timing::DrawExecutorSetup);
     if(!c.programs[0]||!c.programs[1]||!guest_memory){error="draw lacks guest programs or guest memory";return false;}
     const uint32_t probe_start=GetNativeMetalSettings().scene_probe_frame.Get();
-    if(active_probe_frame==UINT32_MAX && probe_start!=UINT32_MAX && present_commands>=probe_start &&
-       c.surfaces[0] && (!GetNativeMetalSettings().scene_probe_require_depth.Get()||c.surfaces[4]) && c.surfaces[0].width>=1280)active_probe_frame=present_commands;
+    if(oracle.active_probe_frame==UINT32_MAX && probe_start!=UINT32_MAX && present_commands>=probe_start &&
+       c.surfaces[0] && (!GetNativeMetalSettings().scene_probe_require_depth.Get()||c.surfaces[4]) && c.surfaces[0].width>=1280)
+      oracle.active_probe_frame=present_commands;
     const bool probe=ProbeFrame();
     const bool geometry_capture=probe && c.surfaces[0].msaa()!=0;
-    auto probe_key=std::make_pair(c.programs[0]->hash,c.programs[1]->hash);
+    const uint64_t probe_key=c.programs[0]->hash ^ (c.programs[1]->hash * 1099511628211ull);
     const auto probe_init=registers.Get<reg::VGT_DRAW_INITIATOR>();
-    const bool probe_quad=probe && c.surfaces[0].msaa() && probe_init.num_indices==4 && probe_init.source_select==xenos::SourceSelect::kAutoIndex && !probe_quad_captured;
-    const bool capture=probe && c.surfaces[0] && ((probe_captured.size()<4 && !probe_captured.contains(probe_key)) || probe_quad);
-    if(probe_quad)probe_quad_captured=true;
-    if(capture)probe_captured[probe_key]=true;
+    const bool probe_quad=probe && c.surfaces[0].msaa() && probe_init.num_indices==4 && probe_init.source_select==xenos::SourceSelect::kAutoIndex && !oracle.probe_quad_captured;
+    const bool capture=probe && c.surfaces[0] && ((oracle.probe_captured.size()<4 && !oracle.probe_captured.contains(probe_key)) || probe_quad);
+    if(probe_quad)oracle.probe_quad_captured=true;
+    if(capture)oracle.probe_captured[probe_key]=true;
     // Preserve authentic inputs before any unsupported-state guard. Otherwise a
     // blocked draw loses the inline vertices needed to reproduce its contract.
     if(!fast_path || retain_all || capture || geometry_capture) {
-    const auto inputs=directory/("draw-input-"+std::to_string(sequence));
-    std::filesystem::create_directories(inputs);
-    auto save=[&](const std::filesystem::path& name,const void* bytes,size_t size){
-      std::ofstream f(inputs/name,std::ios::binary);f.write(static_cast<const char*>(bytes),size);f.close();return bool(f);
-    };
-    if(!save("registers.bin",registers.values,sizeof(registers.values)) ||
-       !save("vertex.ucode.be",c.programs[0]->ucode.data(),c.programs[0]->ucode.size()*4) ||
-       !save("pixel.ucode.be",c.programs[1]->ucode.data(),c.programs[1]->ucode.size()*4)) {
-      error="draw input evidence write failed";return false;
-    }
-    nlohmann::json inline_inputs=nlohmann::json::array();
-    for(uint32_t i=0;i<c.copy_count;++i){
-      if(i>=c.copies.size()||uint64_t(c.copies[i].offset)+c.copies[i].size>c.data.size()){error="draw input copy bounds invalid";return false;}
-      auto name="inline-"+std::to_string(i)+".bin";
-      if(!save(name,c.data.data()+c.copies[i].offset,c.copies[i].size)){error="draw inline evidence write failed";return false;}
-      inline_inputs.push_back({{"address",c.copies[i].address},{"size",c.copies[i].size},{"file",name}});
-    }
-    std::ofstream metadata(inputs/"inputs.json");
-    metadata<<nlohmann::json({{"synthetic",false},{"sequence",sequence},{"vertex_hash",c.programs[0]->hash},{"pixel_hash",c.programs[1]->hash},{"copies",inline_inputs}}).dump(2);
-    metadata.close();if(!metadata){error="draw input metadata write failed";return false;}
+      if (!oracle.CaptureDrawInputEvidence(directory, sequence, c, registers, error)) return false;
     }
     ScopedTiledDrawWindow tiled_window(registers,tiled,width,height);
     for(uint32_t i=0;i<c.copy_count;++i)
       if(i>=c.copies.size()||uint64_t(c.copies[i].offset)+c.copies[i].size>c.data.size()){error="draw input copy bounds invalid";return false;}
     if(geometry_capture){
-      const auto geometry_dir=directory/("draw-"+std::to_string(sequence));std::filesystem::create_directories(geometry_dir);
-      auto snapshot=[&](uint32_t address,size_t bytes,const std::string& file){
-        if(uint64_t(address)+bytes>(512ull<<20)||bytes>(4u<<20))return false;
-        std::vector<uint8_t> data(guest_memory+address,guest_memory+address+bytes);
-        for(uint32_t i=0;i<c.copy_count;++i){const auto& copy=c.copies[i];const uint64_t start=copy.address&0x1fffffffu;const uint64_t lo=std::max<uint64_t>(start,address),hi=std::min<uint64_t>(start+copy.size,uint64_t(address)+bytes);if(lo<hi)std::memcpy(data.data()+lo-address,c.data.data()+copy.offset+lo-start,hi-lo);}
-        std::ofstream out(geometry_dir/file,std::ios::binary);out.write(reinterpret_cast<const char*>(data.data()),data.size());out.close();return bool(out);
-      };
-      nlohmann::json ranges=nlohmann::json::array();
-      const TranslatedPair* layout=FindOrTranslateGuestPair(registers,c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,{},error,false,render_scale);if(!layout)return false;
-      for(uint32_t slot=0;slot<96;++slot){if(!(layout->vertex_constants.vertex_fetch_bitmap[slot/32]&(1u<<(slot%32))))continue;auto f=registers.GetVertexFetch(slot);if(f.type!=xenos::FetchConstantType::kVertex||!f.size)continue;uint32_t address=f.address<<2,bytes=f.size<<2;auto file="vertex-fetch-"+std::to_string(slot)+".bin";if(snapshot(address,bytes,file))ranges.push_back({{"slot",slot},{"address",address},{"size",bytes},{"file",file}});}
-      std::ofstream range_file(geometry_dir/"vertex-fetches.json");range_file<<ranges.dump(2);range_file.close();if(!range_file){error="probe geometry ranges write failed";return false;}
-      if(probe_init.source_select==xenos::SourceSelect::kDMA && !snapshot(registers[xenos::Register::VGT_DMA_BASE]&0x1fffffffu,size_t(probe_init.num_indices)*(probe_init.index_size==xenos::IndexFormat::kInt16?2:4),"indices-guest.bin")){error="probe geometry index capture failed";return false;}
+      if (!oracle.CaptureProbeGeometry(directory, sequence, c, registers, guest_memory, render_scale, error)) return false;
     }
     if(!c.surfaces[0] && c.surfaces[4]){
       for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="stencil-only draw has unsupported color attachments";return false;}
@@ -1091,27 +859,13 @@ fragment half4 light_fragment(float4 position [[position]],
                       false, 0, false, 0, error)) return false;
         undefined = false;
       }
-      std::vector<uint32_t> inherited;
-      if((!fast_path || retain_all) && cleared_edram.Read(EdramLayout(s0),draw_rs.GuestCoord(uint32_t(target.width)),draw_rs.GuestCoord(uint32_t(target.height)),inherited)){
-        if(draw_rs.IsScaled()){
-          std::vector<uint32_t> host_words(target.width*target.height);
-          const size_t guest_width=draw_rs.GuestCoord(uint32_t(target.width));
-          for(size_t y=0;y<target.height;++y)for(size_t x=0;x<target.width;++x)
-            host_words[y*target.width+x]=inherited[draw_rs.GuestCoord(uint32_t(y))*guest_width+draw_rs.GuestCoord(uint32_t(x))];
-          inherited=std::move(host_words);
+      if (!fast_path || retain_all) {
+        if (!oracle.VerifyAndTransferEdramInheritance(
+                directory, sequence, (__bridge void*)device, (__bridge void*)queue,
+                (__bridge void*)target, c.surfaces[0].msaa(), EdramLayout(s0),
+                render_scale, cleared_edram, undefined, error)) {
+          return false;
         }
-        auto upload=[device newBufferWithBytes:inherited.data() length:inherited.size()*4 options:MTLResourceStorageModeShared];
-        auto command=BatchCommand(queue);auto blit=[command blitCommandEncoder];
-        if(!upload||!command||!blit){error="EDRAM clear transfer allocation failed";return false;}
-        [blit copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:target.width*4 sourceBytesPerImage:inherited.size()*4 sourceSize:MTLSizeMake(target.width,target.height,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-        [blit endEncoding];if(!Complete(command,error))return false;
-        std::vector<uint32_t> verified;
-        if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)target,{0,0,uint32_t(target.width),uint32_t(target.height)},-1,false,verified,error))return false;
-        if(verified!=inherited){error="EDRAM inherited clear readback mismatch";return false;}
-        std::ofstream evidence(directory/("draw-"+std::to_string(sequence)+"-edram-inheritance.json"));
-        evidence<<nlohmann::json({{"source","completed guest clear GPU readback at physical EDRAM words"},{"texels",inherited.size()},{"all_words_known",true},{"readback_matches",true},{"destination_msaa",c.surfaces[0].msaa()}}).dump(2);
-        evidence.close();if(!evidence){error="EDRAM transfer evidence write failed";return false;}
-        undefined=false;
       }
     }
     // Depth surfaces are created on first use; they ride along with the draw
@@ -1124,8 +878,11 @@ fragment half4 light_fragment(float4 position [[position]],
     }
     if(undefined){
       // Guest-undefined new allocation: make lack of coverage observable.
-      if(!FillRect((__bridge void*)device,(__bridge void*)queue,(__bridge void*)target,{0,0,uint32_t(target.width),uint32_t(target.height)},{1,0,1,1},false,0,false,0,error))return false;
-      std::ofstream(directory/("draw-"+std::to_string(sequence)+"-undefined-target-sentinel.txt"))<<"rgba8=ff00ffff\nreason=never-written guest target; diagnostic only\n";
+      if (!oracle.RecordUndefinedTargetSentinel(directory, sequence, (__bridge void*)device,
+                                                (__bridge void*)queue, (__bridge void*)target,
+                                                error)) {
+        return false;
+      }
     }
     for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="multiple render targets unsupported";return false;}
     if(c.surfaces[4] && (c.surfaces[4].format()!=0 || c.surfaces[4].msaa()>2)){error="depth attachment format/MSAA unsupported";return false;}
@@ -1194,50 +951,20 @@ fragment half4 light_fragment(float4 position [[position]],
     if(!ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)exec_target,guest_memory,registers,
         c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,dir,result,error,!fast_path||retain_all||capture,need_measure,(__bridge void*)exec_depth,probe,exec_scale,is_deferred_point_light))return false;
     timing::Scope attachment_tracking(timing::DrawAttachmentTracking);
-    if(probe){
-      std::vector<uint32_t> pixels;
-      if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)target,{0,0,uint32_t(target.width),uint32_t(target.height)},-1,false,pixels,error))return false;
-      uint64_t nonblack=0;for(auto v:pixels)nonblack+=(v&0xffffffu)!=0;
-      auto dc=rg::draw_state::GetNormalizedDepthControl(registers);
-      nlohmann::json row={{"sequence",sequence},{"vs",c.programs[0]->hash},{"ps",c.programs[1]->hash},{"samples",result.passing_samples},{"nonblack",nonblack},{"size",{target.width,target.height}},{"msaa",target.sampleCount},{"surface",c.surfaces[0].info},{"has_depth",bool(depth_tex)},{"depth_control",dc.value},{"raster",registers[xenos::Register::PA_SU_SC_MODE_CNTL]},{"color_mask",registers[xenos::Register::RB_COLOR_MASK]},{"captured",capture}};
-      if(capture){
-        std::ofstream raw(dir/"probe-color.rgba",std::ios::binary);raw.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*4);raw.close();if(!raw){error="scene probe color write failed";return false;}
-        if(depth_tex){std::vector<uint32_t> z;if(!ReadDepthSample((__bridge void*)device,(__bridge void*)queue,(__bridge void*)depth_tex,0,depth_tex.width,depth_tex.height,z,error))return false;
-        auto mm=std::minmax_element(z.begin(),z.end());row["depth_min"]=*mm.first;row["depth_max"]=*mm.second;}
-        if(target.sampleCount>1){
-          // Diagnostic controls render into private scratch color only. Never
-          // replace guest pixels, and disable depth writes on the borrowed depth.
-          row["controls"]=nlohmann::json::array();
-          for(unsigned variant=0;variant<6;++variant){
-            auto test_regs=registers;
-            test_regs[xenos::Register::RB_DEPTHCONTROL]&=~4u;
-            if(variant==0||variant>=2)test_regs[xenos::Register::RB_COLORCONTROL]&=~8u;
-            if(variant>=1)test_regs[xenos::Register::RB_DEPTHCONTROL]&=~7u;
-            if(variant>=3)test_regs[xenos::Register::PA_SU_SC_MODE_CNTL]&=~3u;
-            if(variant==4)test_regs[xenos::Register::RB_SURFACE_INFO]&=~(3u<<16);
-            if(variant==5){
-              test_regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL]=0x80000000u;
-              test_regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR]=uint32_t(target.width)|(uint32_t(target.height)<<16);
-              test_regs[xenos::Register::PA_SC_SCREEN_SCISSOR_TL]=0;
-              test_regs[xenos::Register::PA_SC_SCREEN_SCISSOR_BR]=uint32_t(target.width)|(uint32_t(target.height)<<16);
-            }
-            auto td=[MTLTextureDescriptor new];td.width=target.width;td.height=target.height;td.pixelFormat=target.pixelFormat;td.sampleCount=target.sampleCount;td.textureType=target.textureType;td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
-            auto scratch=[device newTextureWithDescriptor:td];if(!scratch){error="scene probe scratch allocation failed";return false;}
-            if(!FillRect((__bridge void*)device,(__bridge void*)queue,(__bridge void*)scratch,{0,0,uint32_t(target.width),uint32_t(target.height)},{0,0,0,0},false,0,false,0,error))return false;
-            DrawResult measured;std::string test_error;
-            bool ok=ExecuteDraw((__bridge void*)device,(__bridge void*)queue,(__bridge void*)scratch,guest_memory,test_regs,c.programs[0]->hash,c.programs[0]->ucode,c.programs[1]->hash,c.programs[1]->ucode,resolved,copies,{},measured,test_error,false,false,variant==0?(__bridge void*)depth_tex:nullptr,true,render_scale);
-            row["controls"].push_back({{"variant",variant},{"success",ok},{"error",test_error},{"samples",measured.passing_samples}});
-          }
-        }
+    if (probe) {
+      if (!oracle.EvaluateSceneProbe(directory, sequence, (__bridge void*)device, (__bridge void*)queue,
+                                     (__bridge void*)target, (__bridge void*)depth_tex, c, registers,
+                                     guest_memory, resolved, copies, result, capture, dir,
+                                     render_scale, error)) {
+        return false;
       }
-      std::ofstream log(directory/"scene-probe.jsonl",std::ios::app);log<<row.dump()<<'\n';log.close();if(!log){error="scene probe write failed";return false;}
     }
     const bool accepted=!undefined || result.changed_pixels==target.width*target.height || target.sampleCount>1;
-    if(!fast_path||retain_all){std::ofstream validation(dir/"draw-validation.json");
-    validation<<nlohmann::json({{"target_initialized_before",!undefined},{"gpu_completed",true},
-      {"changed_pixels",result.changed_pixels},{"passing_samples",result.passing_samples},
-      {"accepted",accepted},{"rule","initialized attachments may retain identical values; undefined attachments must replace every sentinel texel"}}).dump(2);
-    validation.close();if(!validation){error="draw validation evidence write failed";return false;}}
+    if (!fast_path || retain_all) {
+      if (!oracle.WriteDrawValidationEvidence(dir, undefined, result, accepted, error)) {
+        return false;
+      }
+    }
     // Completion is not a color difference: identical writes and guest culling
     // are valid on initialized attachments. Keep undefined data fail-closed.
     if(undefined && target.sampleCount==1 && result.changed_pixels!=target.width*target.height){error="draw left diagnostic sentinel/undefined destination texels; resolve/present prohibited";return false;}
@@ -1517,7 +1244,7 @@ fragment half4 light_fragment(float4 position [[position]],
     if(!ReadColor((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,rect,sample,(c.dest_info>>24)&1,words,error))return false;
     if(!RetainResolved(c,words,dx,dy,w,h,error))return false;
     timing::Scope writeback_timing(timing::ResolveWriteback);
-    if(retain_all || (!fast_path && kind_counts[unsigned(c.type)] < kRetainedPerKind)) {
+    if(retain_all || (!fast_path && oracle.kind_counts[unsigned(c.type)] < oracle::OracleHarness::kRetainedPerKind)) {
       std::ofstream packed(directory/("color-resolve-"+std::to_string(sequence)+".packed"),std::ios::binary);
       packed.write(reinterpret_cast<const char*>(words.data()),words.size()*4);
       std::ofstream writes(directory/("color-resolve-"+std::to_string(sequence)+".writes"),std::ios::binary);
@@ -1603,7 +1330,7 @@ fragment half4 light_fragment(float4 position [[position]],
       cleared_edram.Update(EdramLayout(EffectiveSurface(c.surfaces[4])),
                            rect.x,rect.y,rect.width,rect.height,false);
     }
-    if(retain_all || (!fast_path && kind_counts[unsigned(c.type)] < kRetainedPerKind)) {
+    if(retain_all || (!fast_path && oracle.kind_counts[unsigned(c.type)] < oracle::OracleHarness::kRetainedPerKind)) {
       timing::Scope post_timing(timing::PostResolveEvidence);
       for(uint32_t s=0;s<source.sampleCount;++s){
         std::vector<uint32_t> colors;
@@ -1662,7 +1389,7 @@ fragment half4 light_fragment(float4 position [[position]],
       std::vector<uint32_t> offsets;
       uint32_t max_offset = 0;
     };
-    static std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>, DepthOffsetEntry> s_depth_offsets;
+    static std::unordered_map<OffsetKey, DepthOffsetEntry, OffsetKeyHash> s_depth_offsets;
     auto& entry = s_depth_offsets[{uint32_t(dx), uint32_t(dy), pitch, uint32_t(w), uint32_t(h)}];
     if (entry.offsets.empty()) {
       timing::CountDepthOffsetBuild();
@@ -1689,7 +1416,7 @@ fragment half4 light_fragment(float4 position [[position]],
       timing::Scope encode_timing(timing::ResolveCpuValidationEncoding);
       auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
       if(!resolve_guest_buffer){error="GPU depth resolve guest-memory mapping failed";return false;}
-      static std::map<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,uint32_t>, id<MTLBuffer>> s_gpu_depth_offsets;
+      static std::unordered_map<OffsetKey, id<MTLBuffer>, OffsetKeyHash> s_gpu_depth_offsets;
       auto& gpu_offsets = s_gpu_depth_offsets[{uint32_t(dx), uint32_t(dy), pitch, uint32_t(w), uint32_t(h)}];
       if(!gpu_offsets) gpu_offsets = [device newBufferWithBytes:offsets.data() length:offsets.size()*4 options:MTLResourceStorageModeShared];
       const bool defer_depth = defer_color_resolve;
@@ -1833,7 +1560,7 @@ fragment half4 light_fragment(float4 position [[position]],
     if(!ReadDepthSample((__bridge void*)device,(__bridge void*)queue,
         (__bridge void*)source,depth_sample,w,h,words,error,x,y))return false;
     timing::Scope writeback_timing(timing::ResolveWriteback);
-    if(retain_all || (!fast_path && kind_counts[unsigned(c.type)] < kRetainedPerKind)) {
+    if(retain_all || (!fast_path && oracle.kind_counts[unsigned(c.type)] < oracle::OracleHarness::kRetainedPerKind)) {
       std::ofstream linear(directory/("depth-resolve-"+std::to_string(sequence)+".packed"),std::ios::binary);
       linear.write(reinterpret_cast<const char*>(words.data()),words.size()*4);
       std::ofstream writes(directory/("depth-resolve-"+std::to_string(sequence)+".writes"),std::ios::binary);
@@ -2248,11 +1975,10 @@ fragment half4 light_fragment(float4 position [[position]],
         if(!fast_path||retain_all)
           if(!ReadFrontBufferPixels(f,{guest_memory,0x20000000u},rgba,error))return false;
         auto dir=directory/("present-"+std::to_string(sequence));
-        if(!fast_path||retain_all)std::filesystem::create_directories(dir);
-        if(!fast_path || retain_all) {
-          std::ofstream raw(dir/"front-buffer.rgba",std::ios::binary);raw.write(reinterpret_cast<const char*>(rgba.data()),rgba.size());raw.close();
-          std::ofstream contract(dir/"contract.json");contract<<nlohmann::json({{"virtual_address",f.virtual_address},{"physical_address",f.physical_address},{"width",f.width},{"height",f.height},{"pitch",f.pitch},{"tiled",f.tiled},{"endian",f.endian},{"swizzle",f.swizzle},{"all_texels_written",true},{"source",front_tex?"gpu resolved texture":"guest physical memory"}}).dump(2);contract.close();
-          if(!raw||!contract){error="front buffer evidence write failed";return false;}
+        if (!fast_path || retain_all) {
+          if (!oracle.WritePresentEvidence(dir, f, rgba, front_tex != nullptr, error)) {
+            return false;
+          }
         }
         latest_temporal = TemporalInputs{};
         latest_temporal_valid = false;
@@ -2672,29 +2398,33 @@ void GuestExecutor::FlushPendingRetirementsIfIdle() {
 }
 
 bool GuestExecutor::Execute(const Command& c,std::string& error) {
+  const bool trace_enabled = impl_->TimingTraceEnabled();
   struct ScopeGuard {
     timing::ExecutorGapTracker& tracker;
     bool is_present;
-    explicit ScopeGuard(timing::ExecutorGapTracker& t, bool p) : tracker(t), is_present(p) {
-      tracker.OnExecuteEnter(timing::Clock::now());
+    bool enabled;
+    explicit ScopeGuard(timing::ExecutorGapTracker& t, bool p, bool e)
+        : tracker(t), is_present(p), enabled(e) {
+      if (enabled) tracker.OnExecuteEnter(timing::Clock::now());
     }
     ~ScopeGuard() {
-      tracker.OnExecuteExit(timing::Clock::now(), is_present);
+      if (enabled) tracker.OnExecuteExit(timing::Clock::now(), is_present);
     }
-  } gap_guard(impl_->gap_tracker, c.type == Command::Type::kPresent);
+  } gap_guard(impl_->gap_tracker, c.type == Command::Type::kPresent, trace_enabled);
   @autoreleasepool {
     error.clear();
     MetalDeferredClearTracker::SetActiveTracker(&impl_->deferred_clears);
     MetalGpuCensus::encoding_frame_id = impl_->timing_frame;
     if (impl_->census && impl_->census->IsEnabled()) {
-      if (impl_->census_started_frame != impl_->timing_frame) {
+      if (impl_->oracle.census_started_frame != impl_->timing_frame) {
         impl_->census->BeginFrame(impl_->timing_frame);
-        impl_->census_started_frame = impl_->timing_frame;
+        impl_->oracle.census_started_frame = impl_->timing_frame;
       }
       if (c.type == Command::Type::kPresent)
         impl_->census->RecordPresentAttempt(impl_->timing_frame);
     }
-    timing::Activate active(impl_->frame_timing);
+    std::optional<timing::Activate> active;
+    if (trace_enabled) active.emplace(impl_->frame_timing);
     SubmissionScope submission(impl_->fast_path&&!impl_->retain_all?&impl_->submission:nullptr);
     timing::Metric kind=c.type==Command::Type::kDraw?timing::Draw:c.type==Command::Type::kClear?timing::Clear:c.type==Command::Type::kResolve?timing::Resolve:c.type==Command::Type::kPresent?timing::Present:timing::OtherCommand;
     timing::Scope operation(kind);
@@ -2708,12 +2438,11 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
         std::string batch_error;
         if(!impl_->submission.Flush(batch_error)&&error.empty())error=batch_error;
         impl_->failed=true;impl_->last_error=error;
-        auto unmet=ClassifyCommand(c,impl_->registers,impl_->guest_memory,impl_->resolved);
-        if(unmet.empty()&&!error.empty())unmet.push_back(error);
-        std::string write_err;
-        auto fail_dir=impl_->directory/("draw-"+std::to_string(impl_->sequence));
-        WriteFailureReceipt(fail_dir,impl_->sequence,c,impl_->registers,impl_->guest_memory,unmet,write_err);
-        impl_->WriteResult(false,error,unmet);
+        impl_->oracle.RecordCommandFailure(impl_->directory, impl_->sequence, c, impl_->registers,
+                                           impl_->guest_memory, impl_->resolved, error,
+                                           impl_->render_scale, impl_->draws,
+                                           impl_->present_commands, impl_->presents,
+                                           impl_->retain_all, nullptr);
       }
       operation.Stop();
       ++impl_->sequence;
@@ -2732,7 +2461,7 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       return ok;
     }
     timing::Scope sig_scope(timing::SignatureTracking);
-    impl_->tracker.Record(ExtractSignature(impl_->sequence, c, impl_->registers));
+    impl_->oracle.tracker.Record(ExtractSignature(impl_->sequence, c, impl_->registers));
     if(impl_->failed)error="executor already failed; no subsequent GPU progress permitted";
     else if(!impl_->device)error="guest executor uninitialized";
     else if(impl_->render_scale>1&&(!impl_->fast_path||impl_->retain_all))error="scaled rendering requires GPU fast path";
@@ -2744,21 +2473,16 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
     if(impl_->fast_path) {
       const uint32_t probe_start=GetNativeMetalSettings().scene_probe_frame.Get();
       if(probe_start!=UINT32_MAX && impl_->present_commands>=probe_start && impl_->present_commands<=uint64_t(probe_start)+1){
-        nlohmann::json surfaces=nlohmann::json::array();for(const auto& s:c.surfaces)surfaces.push_back({s.surface_info,s.info,s.width,s.height,s.depth});
-        std::ofstream(impl_->directory/"probe-commands.jsonl",std::ios::app)<<nlohmann::json({{"sequence",impl_->sequence},{"type",unsigned(c.type)},{"surfaces",surfaces},{"arguments",c.r},{"dest_base",c.dest_base},{"source_rect",c.source_rect},{"dest_point",c.dest_point},{"color",c.color},{"tiling",impl_->tiled},{"tile_size",{impl_->width,impl_->height}},{"vs",c.programs[0]?c.programs[0]->hash:0},{"ps",c.programs[1]?c.programs[1]->hash:0}}).dump()<<'\n';
+        impl_->oracle.RecordProbeCommand(impl_->directory, impl_->sequence, c, impl_->tiled,
+                                         impl_->width, impl_->height);
       }
       if(!ok) {
         impl_->failed=true;impl_->last_error=error;
-        auto unmet=ClassifyCommand(c,impl_->registers,impl_->guest_memory,impl_->resolved);
-        if(unmet.empty()&&!error.empty())unmet.push_back(error);
-        std::string write_err;
-        auto fail_dir=impl_->directory/("draw-"+std::to_string(impl_->sequence));
-        WriteFailureReceipt(fail_dir,impl_->sequence,c,impl_->registers,impl_->guest_memory,unmet,write_err);
-        impl_->WriteResult(false,error,unmet);
-        if(impl_->events.is_open()){
-          nlohmann::json event={{"sequence",impl_->sequence},{"synthetic",false},{"type",unsigned(c.type)},{"completed",false},{"error",error},{"unmet_requirements",unmet},{"registers",c.registers}};
-          impl_->events<<event.dump()<<'\n';impl_->events.flush();
-        }
+        impl_->oracle.RecordCommandFailure(impl_->directory, impl_->sequence, c, impl_->registers,
+                                           impl_->guest_memory, impl_->resolved, error,
+                                           impl_->render_scale, impl_->draws,
+                                           impl_->present_commands, impl_->presents,
+                                           impl_->retain_all, &impl_->events);
       }
       ++impl_->sequence;
       evidence.Stop();
@@ -2774,22 +2498,21 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       }
       return ok;
     }
-    nlohmann::json surfaces=nlohmann::json::array();
-    for(const auto& s:c.surfaces)surfaces.push_back({{"object",s.object},{"surface_info",s.surface_info},{"info",s.info},{"width",s.width},{"height",s.height},{"depth",s.depth}});
-    nlohmann::json event={{"sequence",impl_->sequence++},{"synthetic",false},{"type",unsigned(c.type)},{"completed",ok},{"error",error},{"registers",c.registers},{"surfaces",surfaces},{"arguments",c.r},{"fetch",c.fetch},{"rect",c.rect},{"source_rect",c.source_rect},{"dest_info",c.dest_info},{"dest_base",c.dest_base},{"dest_pitch",c.dest_pitch},{"has_dest_packet",c.has_dest_packet},{"has_source_rect",c.has_source_rect},{"has_dest_point",c.has_dest_point},{"dest_point",c.dest_point},{"clear_stencil",c.clear_stencil},{"color",c.color},{"depth",c.f1},{"tile_count",c.count},{"tiling_width",c.width},{"tiling_height",c.height}};
-    impl_->events<<event.dump()<<'\n';impl_->events.flush();
-    if(!impl_->events){ok=false;error="guest evidence write failed";}
-    if(!ok || c.type==Command::Type::kPresent){
-      if(!ok){
-        impl_->failed=true;
-        auto unmet=ClassifyCommand(c,impl_->registers,impl_->guest_memory,impl_->resolved);
-        if(unmet.empty()&&!error.empty())unmet.push_back(error);
-        std::string write_err;
-        auto fail_dir=impl_->directory/("draw-"+std::to_string(impl_->sequence-1));
-        WriteFailureReceipt(fail_dir,impl_->sequence-1,c,impl_->registers,impl_->guest_memory,unmet,write_err);
-        impl_->WriteResult(false,error,unmet);
+    const uint64_t seq_written = impl_->sequence++;
+    if (!impl_->oracle.LogOracleCommandEvent(impl_->events, seq_written, c, ok, error)) {
+      ok = false;
+      error = "guest evidence write failed";
+    }
+    if (!ok || c.type == Command::Type::kPresent) {
+      if (!ok) {
+        impl_->failed = true;
+        impl_->oracle.RecordCommandFailure(impl_->directory, seq_written, c, impl_->registers,
+                                           impl_->guest_memory, impl_->resolved, error,
+                                           impl_->render_scale, impl_->draws,
+                                           impl_->present_commands, impl_->presents,
+                                           impl_->retain_all, nullptr);
       } else {
-        impl_->WriteResult(true,{},{});
+        impl_->WriteResult(true, {}, {});
       }
     }
     evidence.Stop();

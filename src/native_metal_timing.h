@@ -185,7 +185,7 @@ class Activate {
 };
 class Scope {
  public:
-  explicit Scope(Metric metric):frame_(active),metric_(metric),start_(Clock::now()){}
+  explicit Scope(Metric metric):frame_(active),metric_(metric),start_(frame_ ? Clock::now() : Clock::time_point{}){}
   ~Scope(){Stop();}
   void Stop(){if(frame_){frame_->Add(metric_,Milliseconds(Clock::now()-start_));frame_=nullptr;}}
  private: Frame* frame_; Metric metric_; Clock::time_point start_;

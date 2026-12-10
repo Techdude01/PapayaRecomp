@@ -43,16 +43,28 @@
 namespace cosmic::metal {
 namespace rg=rex::gpu;namespace reg=rex::xenos::reg;namespace x=rex::xenos;
 namespace {
+struct TupleHash {
+  template<typename... Fields>
+  size_t operator()(const std::tuple<Fields...>& fields) const noexcept {
+    size_t hash = 0;
+    std::apply([&hash](const auto&... field) {
+      ((hash ^= std::hash<std::remove_cvref_t<decltype(field)>>{}(field) +
+                0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2)), ...);
+    }, fields);
+    return hash;
+  }
+};
+
 id<MTLFunction> FunctionFromMsl(id<MTLDevice> device, const std::string& source,
                                 MTLFunctionType stage, std::string& error) {
-  using Key = std::tuple<void*, uint64_t, MTLFunctionType>;
+  using Key = std::tuple<void*, uint64_t, uint32_t>;
   struct Entry {
     std::mutex mutex;
     id<MTLFunction> function = nil;
   };
   static std::mutex mutex;
-  static std::map<Key, Entry> functions;
-  const Key key{(__bridge void*)device, XXH3_64bits(source.data(), source.size()), stage};
+  static std::unordered_map<Key, Entry, TupleHash> functions;
+  const Key key{(__bridge void*)device, XXH3_64bits(source.data(), source.size()), uint32_t(stage)};
   Entry* entry;
   {
     std::lock_guard lock(mutex);
@@ -217,17 +229,6 @@ MTLBlendFactor Factor(x::BlendFactor f,bool is_alpha,std::string& e){
 // Following pinned SDK texture cache: GetSubresourcesFromFetchConstant,
 // GetGuestTextureLayout, GetPackedMipOffset, GetTiledOffset2D, and CopySwapBlock.
 // Loaded synchronously from the same guest-physical memory as the draw snapshot.
-struct TupleHash {
-  template<typename... Fields>
-  size_t operator()(const std::tuple<Fields...>& fields) const noexcept {
-    size_t hash = 0;
-    std::apply([&hash](const auto&... field) {
-      ((hash ^= std::hash<std::remove_cvref_t<decltype(field)>>{}(field) +
-                0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2)), ...);
-    }, fields);
-    return hash;
-  }
-};
 
 struct CachedGuestTex {
   id<MTLTexture> texture;
@@ -283,7 +284,7 @@ struct TextureViewSlot {
 };
 static std::array<TextureViewSlot, 4096> s_texture_views;
 using PlanarTexKey = std::tuple<void*, uint32_t, uint32_t, uint32_t, uint32_t>;
-static std::array<std::map<PlanarTexKey, id<MTLTexture>>, SubmissionBatch::kFrames> s_planar_texture_banks;
+static std::array<std::unordered_map<PlanarTexKey, id<MTLTexture>, TupleHash>, SubmissionBatch::kFrames> s_planar_texture_banks;
 static uint64_t s_texture_access = 0;
 static std::mutex s_tex_cache_mutex;
 
@@ -1876,7 +1877,7 @@ MTLStencilOperation MapStencilOp(x::StencilOp o) {
 id<MTLDepthStencilState> GetDepthStencilState(id<MTLDevice> d,const x::RegisterFile& regs,const reg::RB_DEPTHCONTROL& c,const reg::RB_STENCILREFMASK& masks) {
   auto masks_bf=regs.Get<reg::RB_STENCILREFMASK>(x::Register::RB_STENCILREFMASK_BF);
   using Key=std::tuple<void*,uint32_t,uint32_t,uint32_t,bool>;
-  static std::map<Key,id<MTLDepthStencilState>> s_cache;
+  static std::unordered_map<Key,id<MTLDepthStencilState>,TupleHash> s_cache;
   static std::mutex s_mutex;
   Key key{(__bridge void*)d,c.value,masks.value,masks_bf.value,c.backface_enable!=0};
   const uint32_t dss_hash = c.value ^ masks.value ^ (masks_bf.value * 31u) ^ (c.backface_enable ? 0x9e3779b9u : 0);
@@ -1992,7 +1993,7 @@ static id<MTLTexture> DetilePendingPartialResolve(id<MTLDevice> device, id<MTLCo
 
   // Derive addresses with the same SDK tiling function as the CPU decode.
   using Key = std::tuple<void*, uint32_t, uint32_t, uint32_t, uint32_t>;
-  static std::map<Key, id<MTLBuffer>> offset_cache;
+  static std::unordered_map<Key, id<MTLBuffer>, TupleHash> offset_cache;
   const Key key{(__bridge void*)device, width, height, pitch_bytes, extent};
   auto found = offset_cache.find(key);
   id<MTLBuffer> offset_buffer;
@@ -2217,9 +2218,8 @@ id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::
   if (!DecodeDmaIndexData(buf.contents, memory + base, count, is16, swap, e)) return nil;
   return buf;
 }
-bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
- if(!RenderScale{render_scale}.Supported()){e="unsupported draw render scale";return false;}
- @autoreleasepool{
+namespace {
+bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
   const bool measure_samples=diagnostic_mode!=0,coverage_only=diagnostic_mode==2;
   if (!copies.empty() && active_submission) {
     ++active_submission->texture_fetch_generation;
@@ -2564,7 +2564,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
  uint32_t addr=0,w=0,h=0,sw=0;
  nlohmann::json guest_texture_json,plane_evidence;
 
- static std::map<void*,id<MTLTexture>> s_null_black;
+ static std::unordered_map<void*,id<MTLTexture>> s_null_black;
  static void* s_last_null_dev = nullptr;
  static id<MTLTexture> s_last_null_tex = nil;
  auto get_null_black = [&]() -> __unsafe_unretained id<MTLTexture> {
@@ -3818,6 +3818,16 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
   if(debug_evidence)std::ofstream(dir/"draw.json")<<nlohmann::json({{"vertex_hash",vh},{"pixel_hash",ph},{"texture_address",addr},{"texture_size",{w,h}},{"swizzle",sw},{"viewport",{vp.xy_offset[0],vp.xy_offset[1],vp.xy_extent[0],vp.xy_extent[1]}},{"scissor",{sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]}},{"blend",blend.value},{"cull_front",uint32_t(mode.cull_front)},{"cull_back",uint32_t(mode.cull_back)},{"face_cw",uint32_t(mode.face)},{"changed_pixels",result.changed_pixels},{"passing_samples",result.passing_samples},{"gpu_completed",true},{"inline_copies",inline_json},{"guest_texture",guest_texture_json}}).dump(2);
  return true;
  }
+}  // namespace
+
+bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
+  if(!RenderScale{render_scale}.Supported()){e="unsupported draw render scale";return false;}
+  if (active_submission) {
+    return ExecuteDrawImpl(dp,qp,tp,memory,regs,vh,vs,ph,ps,resolved,copies,dir,result,e,debug_evidence,verify_pixels,dt_ptr,diagnostic_mode,render_scale,downsample_gbuffer_linear);
+  }
+  @autoreleasepool {
+    return ExecuteDrawImpl(dp,qp,tp,memory,regs,vh,vs,ph,ps,resolved,copies,dir,result,e,debug_evidence,verify_pixels,dt_ptr,diagnostic_mode,render_scale,downsample_gbuffer_linear);
+  }
 }
 bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,
     uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,
