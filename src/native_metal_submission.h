@@ -313,6 +313,7 @@ struct SubmissionBatch {
   }
 
   static constexpr size_t kFrames=4;
+  static constexpr size_t kMaxAsyncInFlight=2;
   static constexpr size_t kIndexRingBytes = 16u << 20;
   static constexpr size_t kConstantRingBytes = 32u << 20;
   size_t constant_ring_bytes = kConstantRingBytes;
@@ -388,13 +389,28 @@ struct SubmissionBatch {
     render_encoder=nil;current_render_target=nil;current_depth_target=nil;
     encoder_state.Reset();
   }
-  bool Prepare(std::string& error) {
-    auto& old=pending[batch_id%kFrames];
-    if(old){
-      timing::Scope wait(timing::GpuWait);[old waitUntilCompleted];
-      if(old.status!=MTLCommandBufferStatusCompleted){error="Metal asynchronous batch failed: "+std::string(old.error.localizedDescription.UTF8String?:"unknown");return false;}
-      timing::Gpu(old.GPUStartTime,old.GPUEndTime);old=nil;
+  bool RetirePendingSlot(size_t slot_index, std::string& error) {
+    auto& old = pending[slot_index];
+    if (!old) return true;
+    timing::Scope wait(timing::GpuWait);
+    [old waitUntilCompleted];
+    wait.Stop();
+    if (old.status != MTLCommandBufferStatusCompleted) {
+      error = "Metal asynchronous batch failed: " +
+              std::string(old.error.localizedDescription.UTF8String ?: "unknown");
+      return false;
     }
+    timing::Gpu(old.GPUStartTime, old.GPUEndTime);
+    old = nil;
+    return true;
+  }
+  bool Prepare(std::string& error) {
+    // Bound in-flight executor batches to kMaxAsyncInFlight (2) while keeping
+    // kFrames (4) staging banks so presentation buffers never queue behind 4 frames.
+    const size_t throttled_slot = (batch_id + kFrames - kMaxAsyncInFlight) % kFrames;
+    if (!RetirePendingSlot(throttled_slot, error)) return false;
+    const size_t reuse_slot = batch_id % kFrames;
+    if (reuse_slot != throttled_slot && !RetirePendingSlot(reuse_slot, error)) return false;
     return true;
   }
   std::vector<std::function<void(bool, uint32_t)>> pending_completions;
@@ -500,11 +516,20 @@ struct SubmissionBatch {
   }
   bool Drain(std::string& error) {
     bool ok=Flush(error);
-    for(auto& old:pending)if(old){
-      timing::Scope wait(timing::GpuWait);[old waitUntilCompleted];wait.Stop();
-      if(old.status!=MTLCommandBufferStatusCompleted){ok=false;error="Metal asynchronous batch failed";}
-      else timing::Gpu(old.GPUStartTime,old.GPUEndTime);
-      old=nil;
+    for (size_t i = 0; i < kFrames; ++i) {
+      auto& old = pending[(batch_id + i) % kFrames];
+      if (old) {
+        timing::Scope wait(timing::GpuWait);
+        [old waitUntilCompleted];
+        wait.Stop();
+        if (old.status != MTLCommandBufferStatusCompleted) {
+          ok = false;
+          if (error.empty()) error = "Metal asynchronous batch failed";
+        } else {
+          timing::Gpu(old.GPUStartTime, old.GPUEndTime);
+        }
+        old = nil;
+      }
     }
     if(ok)guest_writes.clear();
     return ok;

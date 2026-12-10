@@ -1,9 +1,13 @@
 #include "native_metal_backend.h"
+#include "native_metal_submission.h"
 
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 #include <array>
 #include <chrono>
@@ -14,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -368,6 +373,104 @@ void Run(NSView* parent, NSView* sentinel) {
     while(!pixels.statistics().presented && Clock::now()<deadline)Pump(std::chrono::milliseconds(10));
     Require(pixels.statistics().presented==1,"single uploaded drawable never received positive presentedTime");
     Require(pixels.Shutdown(error),error);
+  }
+  intact();
+
+  // Uncapped PresentQuad must never block in AcquirePacing when slots/drawables fill.
+  {
+    struct UncappedSettingsOwner : rex::SettingOwner {
+      UncappedSettingsOwner() : rex::SettingOwner("gpu") {}
+      REX_SETTING(bool, vsync, false, "test vsync flag");
+    };
+    struct NxrSettingsOwner : rex::SettingOwner {
+      NxrSettingsOwner() : rex::SettingOwner("nxr") {}
+      REX_SETTING(std::string, present_mode, "mailbox", "test present mode");
+    };
+    static UncappedSettingsOwner s_gpu_settings;
+    static NxrSettingsOwner s_nxr_settings;
+    static bool s_registered = false;
+    if (!s_registered) {
+      s_registered = true;
+      (void)REX_SETTINGS().Register(s_gpu_settings);
+      (void)REX_SETTINGS().Register(s_nxr_settings);
+    }
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.vsync", "false");
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "nxr.present_mode", "mailbox");
+
+    Backend uncapped;
+    Require(uncapped.Initialize(view, 67, 23, error), error);
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)uncapped.borrowed_device();
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                 width:67
+                                                                height:23
+                                                             mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> front_tex = [dev newTextureWithDescriptor:td];
+    Require(front_tex != nil, "failed to create uncapped front texture");
+
+    std::array<uint32_t, 256> gamma{};
+    for (uint32_t v = 0; v < 256; ++v) {
+      const uint32_t ten = (v * 1023u + 127u) / 255u;
+      gamma[v] = (ten << 20) | (ten << 10) | ten;
+    }
+    const std::array<float, 4> letterbox{0.0f, 0.0f, 67.0f, 23.0f};
+    const auto t0 = Clock::now();
+    size_t submitted = 0;
+    size_t busy = 0;
+    for (size_t i = 0; i < 8; ++i) {
+      const SubmitResult res = uncapped.PresentQuad(
+          {}, 67, 23, 0, gamma, letterbox, {}, {}, error, nullptr,
+          (__bridge void*)front_tex, i + 1);
+      if (res == SubmitResult::submitted) ++submitted;
+      else if (res == SubmitResult::busy) ++busy;
+      else Require(false, "uncapped PresentQuad errored: " + error);
+      (void)uncapped.Poll();
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    Require(submitted > 0, "uncapped PresentQuad never submitted a frame");
+    Require(elapsed_ms < 250, "uncapped PresentQuad stalled (" + std::to_string(elapsed_ms) + " ms)");
+    Require(uncapped.statistics().pacing_timeouts == 0, "uncapped PresentQuad hit a pacing timeout");
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    while (uncapped.statistics().presented == 0 && Clock::now() < deadline)
+      Pump(std::chrono::milliseconds(10));
+    const auto uncapped_stats = uncapped.statistics();
+    Require(uncapped_stats.presented > 0,
+            "uncapped PresentQuad never presented (submitted=" + std::to_string(uncapped_stats.submitted) +
+            " completed=" + std::to_string(uncapped_stats.completed) +
+            " coalesced=" + std::to_string(uncapped_stats.coalesced_presents) +
+            " callbacks=" + std::to_string(uncapped_stats.presentation_callbacks) +
+            " busy=" + std::to_string(busy) + ")");
+    Require(uncapped.Shutdown(error), error);
+    (void)busy;
+  }
+  intact();
+
+  // SubmissionBatch must bound pending GPU batches to kMaxAsyncInFlight (2).
+  {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    Require(dev != nil && q != nil, "failed to create Metal queue for SubmissionBatch test");
+    cosmic::metal::SubmissionBatch batch;
+    cosmic::metal::timing::Frame frame_timing;
+    cosmic::metal::timing::Activate active(frame_timing);
+    for (size_t i = 0; i < 6; ++i) {
+      Require(batch.Prepare(error), "SubmissionBatch Prepare failed: " + error);
+      size_t non_nil = 0;
+      for (auto cmd : batch.pending) {
+        if (cmd != nil) ++non_nil;
+      }
+      Require(non_nil < cosmic::metal::SubmissionBatch::kMaxAsyncInFlight,
+              "SubmissionBatch exceeded kMaxAsyncInFlight in Prepare: " + std::to_string(non_nil));
+      batch.queue = q;
+      batch.command = [q commandBuffer];
+      Require(batch.command != nil, "failed to allocate batch command buffer");
+      Require(batch.Flush(error, /*async=*/true), "SubmissionBatch async Flush failed: " + error);
+    }
+    Require(batch.Drain(error), "SubmissionBatch Drain failed: " + error);
+    Require(frame_timing.gpu_completed_buffers == 6,
+            "unexpected completed batch count: " + std::to_string(frame_timing.gpu_completed_buffers));
   }
   intact();
 }

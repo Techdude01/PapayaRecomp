@@ -292,29 +292,48 @@ struct Backend::Impl {
     return first_error;
   }
 
-  // Reserve one presentation slot in the paced queue. Returns false only when
-  // the backend is shutting down; a timeout proceeds unreserved (and is
-  // counted) rather than deadlocking the guest on a late completion callback.
-  bool AcquirePacing(bool& reserved, std::string& error) {
+  enum class PacingStatus { acquired, busy, error };
+
+  // Reserve one presentation slot in the queue. In uncapped mode, return busy
+  // immediately when all drawables or presentation command slots are already in
+  // flight instead of blocking the executor thread on scanout or GPU completion.
+  PacingStatus AcquirePresentPacing(bool nonblocking, bool& reserved, std::string& error) {
     reserved = false;
+    std::unique_lock<std::mutex> lock(book->mutex);
+    if (nonblocking) {
+      if (!book->active) {
+        error = "Native Metal backend is shutting down";
+        return PacingStatus::error;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      const bool drawables_full =
+          book->drawables_in_flight >= kSlotCount &&
+          (now - book->last_drawable_submit) < std::chrono::milliseconds(20);
+      if (drawables_full || book->pacing_in_flight >= kSlotCount) {
+        ++book->stats.coalesced_presents;
+        return PacingStatus::busy;
+      }
+      ++book->pacing_in_flight;
+      reserved = true;
+      return PacingStatus::acquired;
+    }
     const uint32_t pacing_depth =
         std::clamp<uint32_t>(GetNativeMetalSettings().pacing_depth.Get(), 1u,
                              static_cast<uint32_t>(kSlotCount));
-    std::unique_lock<std::mutex> lock(book->mutex);
     const bool slot_ready = book->cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
       return !book->active || book->pacing_in_flight < pacing_depth;
     });
     if (!book->active) {
       error = "Native Metal backend is shutting down";
-      return false;
+      return PacingStatus::error;
     }
     if (!slot_ready) {
       ++book->stats.pacing_timeouts;
-      return true;
+      return PacingStatus::acquired;
     }
     ++book->pacing_in_flight;
     reserved = true;
-    return true;
+    return PacingStatus::acquired;
   }
   void ReleasePacing() {
     std::lock_guard<std::mutex> lock(book->mutex);
@@ -520,28 +539,21 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
     // the consumer thread waits on GPU completion. Main-thread diagnostic
     // submits are not paced; they must never block AppKit.
     const bool paced_present = front_texture != nullptr;
-    if (paced_present && capture.empty() && impl_->uncapped_present) {
-      // Uncapped mode (gpu.vsync=false): when WindowServer already holds all kSlotCount
-      // drawables awaiting scanout, skip nextDrawable instead of blocking the executor
-      // thread on the display's refresh cadence.
-      std::lock_guard<std::mutex> lock(impl_->book->mutex);
-      const auto now = std::chrono::steady_clock::now();
-      if (impl_->book->drawables_in_flight >= kSlotCount &&
-          (now - impl_->book->last_drawable_submit) < std::chrono::milliseconds(20)) {
-        ++impl_->book->stats.coalesced_presents;
-        return SubmitResult::busy;
-      }
-    }
+    const bool nonblocking_uncapped = paced_present && capture.empty() && impl_->uncapped_present;
     bool pacing_reserved = false;
     struct PacingGuard {
       Impl* impl;
       bool& reserved;
       ~PacingGuard() { if (reserved) impl->ReleasePacing(); }
     } pacing_guard{impl_.get(), pacing_reserved};
-    if (paced_present && !impl_->AcquirePacing(pacing_reserved, error)) {
-      std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
-      if (!impl_->initialized) error = "Native Metal PresentQuad requires Initialize";
-      return SubmitResult::error;
+    if (paced_present) {
+      const auto pacing = impl_->AcquirePresentPacing(nonblocking_uncapped, pacing_reserved, error);
+      if (pacing == Impl::PacingStatus::busy) return SubmitResult::busy;
+      if (pacing == Impl::PacingStatus::error) {
+        std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+        if (!impl_->initialized) error = "Native Metal PresentQuad requires Initialize";
+        return SubmitResult::error;
+      }
     }
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) {
