@@ -11,15 +11,4 @@ game_root = "../game"
 [entrypoint]
 file_path = "../game/default.xex"
 out_directory_path = "../generated/default"
-non_volatile_as_local = true
 includes = ["four_target_functions.toml", "thunk_824a7818.toml", "thunk_824a5948.toml", "thunk_8249f098.toml", "thunk_823fbcb0.toml", "thunk_8224cd08.toml", "thunk_8229aa60.toml", "thunk_bctr_gap_scan_20261103.toml", "unregistered_entry_points.toml"]
-
-# Callers whose non-volatile FPRs (f24..f31) are read/written by src/high_fps_fixes.cpp hooks.
-[entrypoint.functions]
-"0x821421A8" = { share_registers = true }
-"0x821F45C0" = { share_registers = true }
-"0x821F58D8" = { share_registers = true }
-"0x8220F670" = { share_registers = true }
-"0x82210890" = { share_registers = true }
-"0x821CE818" = { share_registers = true }
-"0x8219FA78" = { share_registers = true }
