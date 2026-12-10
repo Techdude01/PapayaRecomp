@@ -8,8 +8,6 @@
 //   2. sub_8219FA78 (camera/controller integrator): clamps dt = max(dt, 1/60) in f31
 //      before calling sub_821A5AD0 (lr = 0x8219FAE0), then multiplies angular/linear
 //      rates by f31. At 180 Hz this integrates 3x too fast.
-//   3. sub_821250A8 & sub_821DDB68 (Candidate #3): instrumented with hit-count probes
-//      to confirm empirically whether they are one-shot setup or per-frame steppers.
 
 #include "high_fps_fixes.h"
 
@@ -57,8 +55,6 @@ std::array<KeyframeSiteStats, 6> g_kf_sites = {{
 std::atomic<uint64_t> g_kf_other_calls{0};
 std::atomic<uint64_t> g_8219fa78_calls{0};
 std::atomic<uint64_t> g_8219fa78_unclamped{0};
-std::atomic<uint64_t> g_821250a8_calls{0};
-std::atomic<uint64_t> g_821ddb68_calls{0};
 
 struct Sub8219FA78Tls {
   bool active = false;
@@ -107,10 +103,6 @@ void PrintHighFpsFixesSummary() {
   REXLOG_INFO("  sub_8219FA78      (dt floor -> sub_821A5AD0)  : calls={} unclamped={}",
               g_8219fa78_calls.load(std::memory_order_relaxed),
               g_8219fa78_unclamped.load(std::memory_order_relaxed));
-  REXLOG_INFO("  sub_821250A8      (probe: 0.033f)             : calls={}",
-              g_821250a8_calls.load(std::memory_order_relaxed));
-  REXLOG_INFO("  sub_821DDB68      (probe: 1/30f)              : calls={}",
-              g_821ddb68_calls.load(std::memory_order_relaxed));
   REXLOG_INFO("===============================================");
 }
 
@@ -213,27 +205,6 @@ REX_HOOK_RAW(sub_821A5AD0) {
       }
     }
   }
-}
-
-// Candidate #3 probes: observe hit counts without mutating behavior.
-REX_EXTERN(__imp__sub_821250A8);
-REX_HOOK_RAW(sub_821250A8) {
-  const uint64_t n = cosmic::g_821250a8_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n == 1 || (n % 1000 == 0)) {
-    REXLOG_INFO("[HIGH_FPS_PROBE] sub_821250A8 hit #{} lr=0x{:08X}", n,
-                static_cast<uint32_t>(ctx.lr));
-  }
-  __imp__sub_821250A8(ctx, base);
-}
-
-REX_EXTERN(__imp__sub_821DDB68);
-REX_HOOK_RAW(sub_821DDB68) {
-  const uint64_t n = cosmic::g_821ddb68_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (n == 1 || (n % 1000 == 0)) {
-    REXLOG_INFO("[HIGH_FPS_PROBE] sub_821DDB68 hit #{} lr=0x{:08X}", n,
-                static_cast<uint32_t>(ctx.lr));
-  }
-  __imp__sub_821DDB68(ctx, base);
 }
 
 // Draw distance #1: CPU View-Frustum far plane (Frustum::Build).

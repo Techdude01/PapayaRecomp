@@ -42,7 +42,8 @@ using native_x_renderer::GuestSurface;
 struct GuestExecutor::Impl {
   CpuWriteWatch cpu_write_watch;
   std::atomic<bool> cpu_dirty_pending{false};
-  std::array<std::atomic<uint64_t>,2048> cpu_dirty_pages{};
+  std::array<std::atomic<uint64_t>, 32> cpu_dirty_summary{};
+  std::array<std::atomic<uint64_t>, 2048> cpu_dirty_pages{};
   void ApplyCpuWrites(){
     if(!cpu_dirty_pending.exchange(false,std::memory_order_acquire))return;
     ++submission.texture_fetch_generation;
@@ -55,18 +56,24 @@ struct GuestExecutor::Impl {
         range_len = 0;
       }
     };
-    for(size_t i=0;i<cpu_dirty_pages.size();++i){
-      auto bits=cpu_dirty_pages[i].exchange(0,std::memory_order_acq_rel);
-      while(bits){
-        auto bit=__builtin_ctzll(bits);
-        bits&=bits-1;
-        uint32_t page_addr=uint32_t((i*64+bit)*4096);
-        if(range_len > 0 && range_start + range_len == page_addr) {
-          range_len += 4096;
-        } else {
-          flush_range();
-          range_start = page_addr;
-          range_len = 4096;
+    for(size_t s = 0; s < cpu_dirty_summary.size(); ++s){
+      auto sbits = cpu_dirty_summary[s].exchange(0, std::memory_order_acq_rel);
+      while(sbits){
+        auto sbit = __builtin_ctzll(sbits);
+        sbits &= sbits - 1;
+        const size_t i = (s << 6) + size_t(sbit);
+        auto bits = cpu_dirty_pages[i].exchange(0, std::memory_order_acq_rel);
+        while(bits){
+          auto bit = __builtin_ctzll(bits);
+          bits &= bits - 1;
+          uint32_t page_addr = uint32_t((i * 64 + bit) * 4096);
+          if(range_len > 0 && range_start + range_len == page_addr) {
+            range_len += 4096;
+          } else {
+            flush_range();
+            range_start = page_addr;
+            range_len = 4096;
+          }
         }
       }
     }
@@ -2589,17 +2596,24 @@ void GuestExecutor::NotifyCpuWrite(uint32_t address,uint32_t size){
   uint64_t last_page = (end + 4095) >> 12;
   uint64_t first_word = first_page / 64;
   uint64_t last_word = (last_page - 1) / 64;
+  auto mark_summary = [this](uint64_t word) {
+    impl_->cpu_dirty_summary[word >> 6].fetch_or(1ull << (word & 63), std::memory_order_release);
+  };
   if (first_word == last_word) {
     uint64_t mask = (~0ull << (first_page % 64)) & (~0ull >> (63 - ((last_page - 1) % 64)));
     impl_->cpu_dirty_pages[first_word].fetch_or(mask, std::memory_order_release);
+    mark_summary(first_word);
   } else {
     uint64_t first_mask = ~0ull << (first_page % 64);
     impl_->cpu_dirty_pages[first_word].fetch_or(first_mask, std::memory_order_release);
+    mark_summary(first_word);
     for (uint64_t w = first_word + 1; w < last_word; ++w) {
       impl_->cpu_dirty_pages[w].store(~0ull, std::memory_order_release);
+      mark_summary(w);
     }
     uint64_t last_mask = ~0ull >> (63 - ((last_page - 1) % 64));
     impl_->cpu_dirty_pages[last_word].fetch_or(last_mask, std::memory_order_release);
+    mark_summary(last_word);
   }
   impl_->cpu_dirty_pending.store(true,std::memory_order_release);
 }

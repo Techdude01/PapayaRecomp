@@ -83,6 +83,11 @@ struct SubmissionBatch {
     id<MTLTexture> base = nil;
     id<MTLTexture> view = nil;
     bool hd_replaced = false;
+    bool scaled_texture = false;
+    bool bilinear_upsample = false;
+    bool samples_resolved_rt = false;
+    bool is_msl = false;
+    bool downsample_gbuffer_linear = false;
   };
   std::array<TextureFetchCacheEntry, 32> texture_fetch_cache{};
   uint64_t texture_fetch_generation = 1;

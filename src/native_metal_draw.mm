@@ -2105,6 +2105,80 @@ bool LoadGuestTexture(void* device, const uint8_t* memory, const x::TextureFetch
   }
   return ok;
 }
+namespace {
+bool DecodeDmaIndexData(void* dst, const void* src, size_t count, bool is16,
+                        x::Endian swap, std::string& e) {
+  if (is16) {
+    auto* out = static_cast<uint16_t*>(dst);
+    const auto* in_bytes = static_cast<const uint8_t*>(src);
+    switch (swap) {
+      case x::Endian::kNone:
+        std::memcpy(dst, src, count * sizeof(uint16_t));
+        return true;
+      case x::Endian::k8in16: {
+        size_t i = 0;
+        for (; i + 4 <= count; i += 4) {
+          uint64_t w;
+          std::memcpy(&w, in_bytes + i * 2, sizeof(w));
+          w = ((w & 0x00FF00FF00FF00FFull) << 8) | ((w & 0xFF00FF00FF00FF00ull) >> 8);
+          std::memcpy(out + i, &w, sizeof(w));
+        }
+        for (; i < count; ++i) {
+          uint16_t v;
+          std::memcpy(&v, in_bytes + i * 2, sizeof(v));
+          out[i] = static_cast<uint16_t>((v << 8) | (v >> 8));
+        }
+        return true;
+      }
+      default:
+        e = "DMA 16-bit index endian mode unsupported";
+        return false;
+    }
+  }
+  auto* out = static_cast<uint32_t*>(dst);
+  const auto* in_bytes = static_cast<const uint8_t*>(src);
+  switch (swap) {
+    case x::Endian::kNone:
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t v;
+        std::memcpy(&v, in_bytes + i * 4, sizeof(v));
+        out[i] = v & x::kVertexIndexMask;
+      }
+      return true;
+    case x::Endian::k8in16:
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t v;
+        std::memcpy(&v, in_bytes + i * 4, sizeof(v));
+        v = ((v << 8) & 0xFF00FF00u) | ((v >> 8) & 0x00FF00FFu);
+        out[i] = v & x::kVertexIndexMask;
+      }
+      return true;
+    case x::Endian::k8in32:
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t v;
+        std::memcpy(&v, in_bytes + i * 4, sizeof(v));
+        out[i] = __builtin_bswap32(v) & x::kVertexIndexMask;
+      }
+      return true;
+    case x::Endian::k16in32:
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t v;
+        std::memcpy(&v, in_bytes + i * 4, sizeof(v));
+        v = (v >> 16) | (v << 16);
+        out[i] = v & x::kVertexIndexMask;
+      }
+      return true;
+    default:
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t v;
+        std::memcpy(&v, in_bytes + i * 4, sizeof(v));
+        out[i] = x::GPUSwap(v, swap) & x::kVertexIndexMask;
+      }
+      return true;
+  }
+}
+}  // namespace
+
 id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::RegisterFile& regs, size_t& out_offset, std::string& e) {
   timing::Scope index_timing(timing::IndexDecodeConversion);
   const uint32_t base = regs[x::Register::VGT_DMA_BASE] & 0x1FFFFFFFu;
@@ -2122,27 +2196,7 @@ id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::
   auto alloc = AllocateIndexScratch(d, byte_count, e);
   if (!alloc.buffer) return nil;
   out_offset = alloc.offset;
-  const uint8_t* src = memory + base;
-  uint8_t* dst = alloc.contents;
-  if (is16) {
-    auto* out = reinterpret_cast<uint16_t*>(dst);
-    const uint8_t* in = src;
-    for (size_t i = 0; i < count; ++i, in += 2) {
-      uint16_t v; std::memcpy(&v, in, sizeof(v));
-      switch (swap) {
-        case x::Endian::kNone: out[i] = v; break;
-        case x::Endian::k8in16: out[i] = uint16_t((v << 8) | (v >> 8)); break;
-        default: e = "DMA 16-bit index endian mode unsupported"; return nil;
-      }
-    }
-  } else {
-    auto* out = reinterpret_cast<uint32_t*>(dst);
-    const uint8_t* in = src;
-    for (size_t i = 0; i < count; ++i, in += 4) {
-      uint32_t v; std::memcpy(&v, in, sizeof(v));
-      out[i] = x::GPUSwap(v, swap) & x::kVertexIndexMask;
-    }
-  }
+  if (!DecodeDmaIndexData(alloc.contents, memory + base, count, is16, swap, e)) return nil;
   return alloc.buffer;
 }
 
@@ -2159,34 +2213,17 @@ id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::
   }
   auto buf = [d newBufferWithLength:std::max(byte_count, size_t(256)) options:MTLResourceStorageModeShared];
   if (!buf) { e = "buffer allocation failed"; return nil; }
-  const uint8_t* src = memory + base;
-  uint8_t* dst = static_cast<uint8_t*>(buf.contents);
   const auto swap = regs.Get<reg::VGT_DMA_SIZE>().swap_mode;
-  if (is16) {
-    auto* out = reinterpret_cast<uint16_t*>(dst);
-    const uint8_t* in = src;
-    for (size_t i = 0; i < count; ++i, in += 2) {
-      uint16_t v; std::memcpy(&v, in, sizeof(v));
-      switch (swap) {
-        case x::Endian::kNone: out[i] = v; break;
-        case x::Endian::k8in16: out[i] = uint16_t((v << 8) | (v >> 8)); break;
-        default: e = "DMA 16-bit index endian mode unsupported"; return nil;
-      }
-    }
-  } else {
-    auto* out = reinterpret_cast<uint32_t*>(dst);
-    const uint8_t* in = src;
-    for (size_t i = 0; i < count; ++i, in += 4) {
-      uint32_t v; std::memcpy(&v, in, sizeof(v));
-      out[i] = x::GPUSwap(v, swap) & x::kVertexIndexMask;
-    }
-  }
+  if (!DecodeDmaIndexData(buf.contents, memory + base, count, is16, swap, e)) return nil;
   return buf;
 }
 bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
  if(!RenderScale{render_scale}.Supported()){e="unsupported draw render scale";return false;}
  @autoreleasepool{
   const bool measure_samples=diagnostic_mode!=0,coverage_only=diagnostic_mode==2;
+  if (!copies.empty() && active_submission) {
+    ++active_submission->texture_fetch_generation;
+  }
   for (const auto& copy : copies) {
     RegisterGuestMemoryRange(copy.address, copy.size);
     InvalidateTextureCacheRange(copy.address & 0x1fffffff, copy.size);
@@ -2244,9 +2281,26 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
    const auto& settings = GetNativeMetalSettings();
    const bool gpu_detile = !debug_evidence && !verify_pixels && settings.texture_dump_dir.Get().empty() &&
        !settings.hd_pack_sync.Get();
+   const bool can_skip_prepare_via_cache =
+       !debug_evidence && !verify_pixels && copies.empty() && !UpscaleAuditState::Enabled();
+   const uint64_t prepare_epoch = can_skip_prepare_via_cache
+       ? s_tex_cache_epoch.load(std::memory_order_relaxed)
+       : 0;
    auto prepare_fetch=[&](uint32_t slot)->bool{
      if (detiled_fetches[slot]) return true;
      const auto f=regs.GetTextureFetch(slot);
+     if (can_skip_prepare_via_cache) {
+       std::array<uint32_t, 6> raw_fetch{};
+       std::memcpy(raw_fetch.data(), &f, sizeof(raw_fetch));
+       const auto& local = active_submission->texture_fetch_cache[slot & 31u];
+       if (local.generation == active_submission->texture_fetch_generation &&
+           local.epoch == prepare_epoch &&
+           local.is_msl == shaders.is_msl &&
+           local.downsample_gbuffer_linear == downsample_gbuffer_linear &&
+           local.raw == raw_fetch) {
+         return true;
+       }
+     }
      if((f.type!=x::FetchConstantType::kTexture &&
         !(f.type==x::FetchConstantType::kInvalidTexture && allow_invalid)) || !f.base_address)return true;
      const uint32_t w=f.size_2d.width+1,h=f.size_2d.height+1;
@@ -2561,25 +2615,37 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      bool hd_replaced = false;
    };
    static std::array<DxtFastSlot, 512> s_dxt_fast{};
+   const bool audit_enabled = UpscaleAuditState::Enabled();
+   const bool can_batch_fast = !debug_evidence && !planar && active_submission && copies.empty() && !audit_enabled;
    const bool can_dxt_fast = !debug_evidence && !planar && active_submission &&
        GetNativeMetalSettings().trust_dxt_write_watch.Get() &&
        (fetch.format == x::TextureFormat::k_DXT1 || fetch.format == x::TextureFormat::k_DXT4_5);
    std::array<uint32_t, 6> raw_fetch{};
    size_t dxt_slot_idx = 0;
    uint64_t cur_epoch = 0;
-   if (can_dxt_fast) {
+   if (can_batch_fast || can_dxt_fast) {
      std::memcpy(raw_fetch.data(), &fetch, sizeof(raw_fetch));
      cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
-     auto& local = active_submission->texture_fetch_cache[fetch_idx & 31u];
-     if (local.generation == active_submission->texture_fetch_generation &&
-         local.epoch == cur_epoch && local.raw == raw_fetch) {
-       timing::CountTextureVerificationHit();
-       timing::CountTextureHit();
-       if (local.hd_replaced) hd_replaced_mask |= 1u << fetch_idx;
-       out_base = local.base;
-       out_view = local.view;
-       return true;
+     if (can_batch_fast) {
+       auto& local = active_submission->texture_fetch_cache[fetch_idx & 31u];
+       if (local.generation == active_submission->texture_fetch_generation &&
+           local.epoch == cur_epoch &&
+           local.is_msl == shaders.is_msl &&
+           local.downsample_gbuffer_linear == downsample_gbuffer_linear &&
+           local.raw == raw_fetch) {
+         timing::CountTextureVerificationHit();
+         timing::CountTextureHit();
+         if (local.hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
+         if (local.scaled_texture && fetch_idx < 32) scaled_texture_mask |= 1u << fetch_idx;
+         if (local.bilinear_upsample && fetch_idx < 32) bilinear_upsample_mask |= 1u << fetch_idx;
+         if (local.samples_resolved_rt) samples_resolved_rt = true;
+         out_base = local.base;
+         out_view = local.view;
+         return true;
+       }
      }
+   }
+   if (can_dxt_fast) {
      uint64_t fh = raw_fetch[0] ^ (uint64_t(raw_fetch[1]) * 0x9e3779b97f4a7c15ull) ^
                    (uint64_t(raw_fetch[2]) << 7) ^ (uint64_t(raw_fetch[3]) << 17) ^
                    (uint64_t(raw_fetch[4]) << 27) ^ (uint64_t(raw_fetch[5]) << 37);
@@ -2594,8 +2660,12 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
        if (ds.hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
        out_base = ds.base;
        out_view = ds.view;
-       local = {raw_fetch, active_submission->texture_fetch_generation, cur_epoch,
-                ds.base, ds.view, ds.hd_replaced};
+       if (can_batch_fast) {
+         active_submission->texture_fetch_cache[fetch_idx & 31u] = {
+             raw_fetch, active_submission->texture_fetch_generation, cur_epoch,
+             ds.base, ds.view, ds.hd_replaced, false, false, false,
+             shaders.is_msl, downsample_gbuffer_linear};
+       }
        return true;
      }
    }
@@ -2683,6 +2753,7 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
          if(SeedResolvedColorFromGuest(dp, qp, (__bridge void*)guest_texture, partial_source->texture,
                                        host_w, host_h, partial_source->swap_rb, seed_err, true)) {
            partial_source->MarkSeededCoverage(w, h);
+           if (active_submission) ++active_submission->texture_fetch_generation;
          }
        }
      }
@@ -2707,12 +2778,15 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      else UpscaleAuditState::Get().resolved_samples_1x.fetch_add(1, std::memory_order_relaxed);
    }
    if(source&&source->render_scale>1)scaled_texture_mask|=1u<<fetch_idx;
+   bool this_bilinear_upsample = false;
    if (source && source->half_res_light && render_scale > 1 && fetch_idx < 32) {
      bilinear_upsample_mask |= 1u << fetch_idx;
+     this_bilinear_upsample = true;
    }
    if (downsample_gbuffer_linear && source && source->render_scale > 1 &&
        fetch.format == x::TextureFormat::k_8_8_8_8 && fetch_idx < 32) {
      bilinear_upsample_mask |= 1u << fetch_idx;
+     this_bilinear_upsample = true;
    }
    const bool is_depth = fetch.format == x::TextureFormat::k_24_8 || fetch.format == x::TextureFormat::k_24_8_FLOAT;
    const bool is_r8 = fetch.format == x::TextureFormat::k_8;
@@ -2745,12 +2819,16 @@ bool ExecuteDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x::Regis
      resolved_view = cached.view;
    }
    out_base=base;out_view=resolved_view;
-   // Only reuse a verified guest texture. Resolved producers and unwatched
-   // guest formats retain their existing per-draw verification.
-   if (can_dxt_fast && !source && !partial_source) {
+   // Cache verified batch-local texture fetches (including resolved render targets)
+   // within the current texture_fetch_generation; keep cross-batch s_dxt_fast DXT-only.
+   if (can_batch_fast && !partial_source && !detiled_fetches[fetch_idx]) {
+     const bool this_scaled = source && source->render_scale > 1;
      active_submission->texture_fetch_cache[fetch_idx & 31u] = {
          raw_fetch, active_submission->texture_fetch_generation, cur_epoch,
-         base, resolved_view, this_hd_replaced};
+         base, resolved_view, this_hd_replaced, this_scaled, this_bilinear_upsample,
+         source != nullptr, shaders.is_msl, downsample_gbuffer_linear};
+   }
+   if (can_dxt_fast && !source && !partial_source) {
      s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
                                  (__bridge void*)d, raw_fetch,
                                  base, resolved_view, this_hd_replaced};
