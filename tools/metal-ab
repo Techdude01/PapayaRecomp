@@ -60,25 +60,62 @@ def resolve_run(spec: str, exclude: Path | None = None) -> Path:
     return matches[0].resolve()
 
 
-def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
-    summary = json.loads((run_dir / "summary.json").read_text())
-    manifest = json.loads((run_dir / "manifest.json").read_text()) if (run_dir / "manifest.json").is_file() else {}
-    timing = summary.get("timing") or {}
-    full_iv = timing.get("interval_ms") or {}
+def actual_trace(run_dir: Path, manifest: dict) -> str:
+    """Trace actually replayed (launch argv), not the profile default."""
+    launch = run_dir / "launch.json"
+    if launch.is_file():
+        try:
+            argv = json.loads(launch.read_text()).get("argv") or []
+            for arg in argv:
+                if arg.startswith("--input_replay_path="):
+                    p = Path(arg.split("=", 1)[1])
+                    return f"{p.parent.name}/{p.name}"
+        except Exception:
+            pass
     trace = manifest.get("settings", {}).get("trace") or "-"
     if trace != "-":
         trace_p = Path(trace)
         trace = f"{trace_p.parent.name}/{trace_p.name}"
+    return trace
 
-    heavy_rows = []
+
+def complete_rows(run_dir: Path) -> list[dict]:
+    rows = []
     with (run_dir / "diagnostics/frame-timing.jsonl").open() as f:
         for line in f:
             try:
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if r.get("complete_present") and r.get("frame", -1) >= heavy_frame:
-                heavy_rows.append(r)
+            if r.get("complete_present"):
+                rows.append(r)
+    return rows
+
+
+def sequence_threshold(run_dir: Path, heavy_frame: int) -> int | None:
+    """last_sequence at heavy_frame in the baseline run. Matching heavy
+    windows by guest sequence (not frame index) stays correct when the
+    time-clocked replay makes a slower run cover less trace."""
+    seqs = [r.get("last_sequence", 0) for r in complete_rows(run_dir)
+            if r.get("frame", -1) >= heavy_frame]
+    return min(seqs) if seqs else None
+
+
+def load_run(run_dir: Path, heavy_frame: int, enc_frame: int, seq_min: int | None = None) -> dict:
+    summary = json.loads((run_dir / "summary.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text()) if (run_dir / "manifest.json").is_file() else {}
+    timing = summary.get("timing") or {}
+    full_iv = timing.get("interval_ms") or {}
+    trace = actual_trace(run_dir, manifest)
+
+    all_rows = complete_rows(run_dir)
+    if seq_min is not None:
+        heavy_rows = [r for r in all_rows if r.get("last_sequence", 0) >= seq_min]
+        if len(heavy_rows) < 50:  # sequence match failed; fall back to frames
+            seq_min = None
+            heavy_rows = [r for r in all_rows if r.get("frame", -1) >= heavy_frame]
+    else:
+        heavy_rows = [r for r in all_rows if r.get("frame", -1) >= heavy_frame]
     if not heavy_rows:
         raise ValueError(f"{run_dir.name}: no complete_present frames >= {heavy_frame}")
 
@@ -93,6 +130,18 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
     )
     draw_cpu = statistics.mean(r.get("cpu_wall_ms_inclusive", {}).get("draw", 0.0) for r in heavy_rows)
     present_cpu = statistics.mean(r.get("cpu_wall_ms_inclusive", {}).get("present", 0.0) for r in heavy_rows)
+
+    # Exclusive (self) CPU time per scope; absent on pre-schema-4 runs.
+    self_cpu = None
+    if heavy_rows and isinstance(heavy_rows[0].get("cpu_wall_ms_self"), dict):
+        keys = heavy_rows[0]["cpu_wall_ms_self"].keys()
+        self_cpu = {k: statistics.mean(r.get("cpu_wall_ms_self", {}).get(k, 0.0) for r in heavy_rows)
+                    for k in keys}
+    fence_park = (statistics.mean(r.get("fence_poll_park_ms", 0.0) for r in heavy_rows)
+                  if heavy_rows and "fence_poll_park_ms" in heavy_rows[0] else None)
+    max_in_flight = (statistics.mean(r.get("max_async_in_flight_cbs", 0) for r in heavy_rows)
+                     if heavy_rows and "max_async_in_flight_cbs" in heavy_rows[0] else None)
+    busy_drops = sum(r.get("counters", {}).get("presenter_busy_drops", 0) for r in heavy_rows)
 
     spans = []
     span_frames = set()
@@ -143,6 +192,12 @@ def load_run(run_dir: Path, heavy_frame: int, enc_frame: int) -> dict:
         "union_per_f": union_per_f,
         "draw_cpu": draw_cpu,
         "present_cpu": present_cpu,
+        "total_complete": len(all_rows),
+        "seq_matched": seq_min is not None,
+        "self_cpu": self_cpu,
+        "fence_park": fence_park,
+        "max_in_flight": max_in_flight,
+        "busy_drops": busy_drops,
         "enc": enc_count,
         "vis": vis_str,
     }
@@ -166,11 +221,21 @@ def main() -> int:
     try:
         path_b = resolve_run(args.run_b)
         path_a = resolve_run(args.run_a, exclude=path_b)
-        b = load_run(path_b, args.heavy_frame, args.enc_frame)
-        a = load_run(path_a, args.heavy_frame, args.enc_frame)
+        seq_min = sequence_threshold(path_a, args.heavy_frame)
+        b = load_run(path_b, args.heavy_frame, args.enc_frame, seq_min)
+        a = load_run(path_a, args.heavy_frame, args.enc_frame, seq_min)
     except Exception as exc:
         print(f"metal-ab: {exc}", file=sys.stderr)
         return 2
+
+    if a["total_complete"] and b["total_complete"]:
+        drift = abs(b["total_complete"] - a["total_complete"]) / a["total_complete"]
+        if drift > 0.02:
+            print(f"WARN: complete-frame counts diverge {drift:.1%} "
+                  f"(B={b['total_complete']} A={a['total_complete']}); "
+                  f"heavy window {'sequence-matched' if b['seq_matched'] else 'FRAME-matched (unreliable)'}")
+    if b["seq_matched"] != a["seq_matched"]:
+        print("WARN: heavy windows matched differently for A/B; treat deltas cautiously")
 
     d_mean = b["heavy_mean"] - a["heavy_mean"]
     d_med = b["heavy_med"] - a["heavy_med"]
@@ -197,6 +262,25 @@ def main() -> int:
     print(f"{'Heavy med / FPS':<18} {b['heavy_med']:>6.3f}/{b['heavy_fps']:<5.1f}  {a['heavy_med']:>6.3f}/{a['heavy_fps']:<5.1f}  {fmt_delta(b['heavy_med'], a['heavy_med']):>14}")
     print(f"{'GPU env / union/f':<18} {b['gpu_env']:>6.3f}/{ub:<6} {a['gpu_env']:>6.3f}/{ua:<6} {fmt_delta(b['gpu_env'], a['gpu_env'], ''):>6}/{fmt_delta(b['union_per_f'], a['union_per_f'], '')}")
     print(f"{'CPU draw / pres':<18} {b['draw_cpu']:>6.3f}/{b['present_cpu']:<6.3f} {a['draw_cpu']:>6.3f}/{a['present_cpu']:<6.3f} {fmt_delta(b['draw_cpu'], a['draw_cpu']):>14}")
+    if b["self_cpu"] is not None and a["self_cpu"] is not None:
+        deltas = sorted(
+            ((k, b["self_cpu"].get(k, 0.0) - a["self_cpu"].get(k, 0.0))
+             for k in set(b["self_cpu"]) | set(a["self_cpu"])),
+            key=lambda kv: -abs(kv[1]))[:5]
+        top = ", ".join(f"{k} {d:+.3f}" for k, d in deltas if abs(d) >= 0.005)
+        print(f"{'Top self deltas':<18} {top or '(all <0.005ms)'}")
+    else:
+        print(f"{'Top self deltas':<18} n/a (pre-schema-4 run)")
+    if b["fence_park"] is not None or a["fence_park"] is not None:
+        fp = f"{b['fence_park']:.3f}" if b["fence_park"] is not None else "n/a"
+        fa = f"{a['fence_park']:.3f}" if a["fence_park"] is not None else "n/a"
+        print(f"{'Fence park ms':<18} {fp:>14} {fa:>14} {fmt_delta(b['fence_park'] or 0.0, a['fence_park'] or 0.0) if b['fence_park'] is not None and a['fence_park'] is not None else 'n/a':>14}")
+    if b["max_in_flight"] is not None or a["max_in_flight"] is not None:
+        mb = f"{b['max_in_flight']:.2f}" if b["max_in_flight"] is not None else "n/a"
+        ma = f"{a['max_in_flight']:.2f}" if a["max_in_flight"] is not None else "n/a"
+        print(f"{'Max in-flight CB':<18} {mb:>14} {ma:>14} {'':>14}")
+    if b["busy_drops"] or a["busy_drops"]:
+        print(f"{'Presenter drops':<18} {b['busy_drops']:>14} {a['busy_drops']:>14} {'':>14}")
     print(f"{'enc@' + str(args.enc_frame) + ' / vis':<18} {eb:>4}/{b['vis']:<9} {ea:>4}/{a['vis']:<9} {'':>14}")
     print(f"VERDICT: {verdict} (heavy_mean_delta={d_mean:+.3f}ms, threshold=-0.050ms)")
     return 0

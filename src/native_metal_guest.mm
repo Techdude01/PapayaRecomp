@@ -8,6 +8,7 @@
 #include "native_metal_draw.h"
 #include "native_metal_present.h"
 #include "native_metal_edram.h"
+#include "native_metal_fence.h"
 #include "native_metal_timing.h"
 #include "native_metal_oracle.h"
 #include "native_metal_tiling.h"
@@ -427,12 +428,14 @@ fragment half4 light_fragment(float4 position [[position]],
     uint64_t notif_bytes = cpu_notification_bytes.exchange(0, std::memory_order_relaxed);
     GuestFrameStats live_snapshot;
     { std::lock_guard<std::mutex> lock(stats_mutex); live_snapshot=live_stats; }
+    const double fence_park_ms = guest_fence_writeback.TakeParkedMs();
     timing_buffer+=oracle.FormatTimingRecord(oracle::TimingRecordInput{
       render_scale, timing_frame++, sequence-1, complete, error, interval,
       outside_total, outside_balance, residual, gap_tracker.inter_command_gap_ms,
       gap_tracker.post_present_gap_ms, last_timing_serialization_ms,
       notif_calls, notif_bytes, frame_timing, live_snapshot, light_audit,
-      skipped_delta, touched_delta, skipped, touched, edram_deltas, edram_work});
+      skipped_delta, touched_delta, skipped, touched, edram_deltas, edram_work,
+      fence_park_ms, frame_timing.max_async_in_flight});
     // Managed hidden runs end with SIGTERM. Publish a bounded checkpoint so
     // they can observe completion without depending on C++ destruction.
     if(!fast_path||retain_all||!complete||timing_frame%120==0){

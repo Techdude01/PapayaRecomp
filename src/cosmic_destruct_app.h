@@ -48,6 +48,7 @@
 #include "native_metal_scale.h"
 #include "native_metal_settings.h"
 #include "native_metal_fence.h"
+#include "native_metal_timing.h"
 #include "papaya_game.h"
 #include "save_history.h"
 #include "settings_launch_overrides.h"
@@ -925,6 +926,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
                         bgra, capture_file, error, &front, front_texture, guest_frame,
                         has_temporal ? &temporal_inputs : nullptr, fmv_min_duration);
               if (result == cosmic::metal::SubmitResult::error) return false;
+              if (result == cosmic::metal::SubmitResult::busy)
+                cosmic::metal::timing::CountPresenterBusyDrop();
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();

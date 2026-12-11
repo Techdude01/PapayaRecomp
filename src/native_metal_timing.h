@@ -30,6 +30,7 @@ enum Metric : unsigned {
   ShaderCacheLookup,
   TextureHash, DrawExecutorSetup, DrawSystemViewportSetup,
   DescriptorRootAssembly, ResourceResidencyBind, DrawPostCleanup, DrawAttachmentTracking,
+  FlushSemaphoreWait, PrepareSlotWait,
   Count
 };
 inline constexpr std::array<std::string_view, Count> names = {
@@ -50,7 +51,8 @@ inline constexpr std::array<std::string_view, Count> names = {
   "metal_state_draw_encoding",
   "shader_cache_lookup", "texture_hash", "draw_executor_setup",
   "draw_system_viewport_setup", "descriptor_root_assembly",
-  "resource_residency_bind", "draw_post_cleanup", "draw_attachment_tracking"
+  "resource_residency_bind", "draw_post_cleanup", "draw_attachment_tracking",
+  "flush_semaphore_wait", "prepare_slot_wait"
 };
 using Clock = std::chrono::steady_clock;
 inline double Milliseconds(Clock::duration d) { return std::chrono::duration<double,std::milli>(d).count(); }
@@ -112,6 +114,7 @@ struct FrameCounters {
   uint64_t viewport_skips = 0;
   uint64_t scissor_skips = 0;
   uint64_t residency_skips = 0;
+  uint64_t presenter_busy_drops = 0;
 };
 
 enum class ProducerRejection : uint8_t {
@@ -135,6 +138,13 @@ struct DepthProducerTrace {
 };
 struct Frame {
   std::array<double,Count> wall_ms{};
+  // Exclusive time: each scope's elapsed minus its direct children's.
+  // Maintained by Scope via the stack below; parents are never summed
+  // from inclusive rows by consumers.
+  std::array<double,Count> self_ms{};
+  std::array<Metric,64> scope_stack{};
+  size_t scope_depth = 0;
+  uint64_t max_async_in_flight = 0;
   std::array<uint64_t,Count> calls{};
   uint64_t snapshot_bytes=0, gpu_completed_buffers=0, gpu_timestamped_buffers=0;
   // Profiling counters: which submission paths were taken this frame.
@@ -191,11 +201,35 @@ class Activate {
 };
 class Scope {
  public:
-  explicit Scope(Metric metric):frame_(active),metric_(metric),start_(frame_ ? Clock::now() : Clock::time_point{}){}
+  explicit Scope(Metric metric):frame_(active),metric_(metric),start_(frame_ ? Clock::now() : Clock::time_point{}){
+    if(frame_ && frame_->scope_depth<frame_->scope_stack.size())
+      frame_->scope_stack[frame_->scope_depth++]=metric_;
+  }
   ~Scope(){Stop();}
-  void Stop(){if(frame_){frame_->Add(metric_,Milliseconds(Clock::now()-start_));frame_=nullptr;}}
+  void Stop(){
+    if(!frame_)return;
+    const double elapsed=Milliseconds(Clock::now()-start_);
+    frame_->Add(metric_,elapsed);
+    frame_->self_ms[metric_]+=elapsed;
+    // Pop this scope (normally the top). CHILD time is then removed from
+    // the new top's self time. Out-of-order manual stops just unlink.
+    for(size_t i=frame_->scope_depth;i>0;--i){
+      if(frame_->scope_stack[i-1]!=metric_)continue;
+      const bool was_top=(i==frame_->scope_depth);
+      for(size_t j=i;j<frame_->scope_depth;++j)frame_->scope_stack[j-1]=frame_->scope_stack[j];
+      --frame_->scope_depth;
+      if(was_top&&frame_->scope_depth>0)
+        frame_->self_ms[frame_->scope_stack[frame_->scope_depth-1]]-=elapsed;
+      break;
+    }
+    frame_=nullptr;
+  }
  private: Frame* frame_; Metric metric_; Clock::time_point start_;
 };
+inline void CountPresenterBusyDrop(){if(active)++active->counters.presenter_busy_drops;}
+inline void RecordAsyncInFlight(uint64_t in_flight){
+  if(active&&in_flight>active->max_async_in_flight)active->max_async_in_flight=in_flight;
+}
 inline void Snapshot(uint64_t bytes){if(active)active->snapshot_bytes+=bytes;}
 inline void Gpu(double start,double end){if(active)active->Gpu(start,end);}
 

@@ -447,7 +447,7 @@ struct SubmissionBatch {
   bool RetirePendingSlot(size_t slot_index, std::string& error) {
     auto& old = pending[slot_index];
     if (!old) return true;
-    timing::Scope wait(timing::GpuWait);
+    timing::Scope wait(timing::PrepareSlotWait);
     [old waitUntilCompleted];
     wait.Stop();
     if (old.status != MTLCommandBufferStatusCompleted) {
@@ -510,9 +510,12 @@ struct SubmissionBatch {
     }
     if(async){
       if(timing::active)++timing::active->flushes_async;
-      dispatch_semaphore_wait(in_flight,DISPATCH_TIME_FOREVER);
+      {
+        timing::Scope sem_wait(timing::FlushSemaphoreWait);
+        dispatch_semaphore_wait(in_flight,DISPATCH_TIME_FOREVER);
+      }
       auto semaphore=in_flight;
-      async_in_flight.fetch_add(1, std::memory_order_relaxed);
+      timing::RecordAsyncInFlight(async_in_flight.fetch_add(1, std::memory_order_relaxed)+1);
       auto* in_flight_counter = &async_in_flight;
       [submitted addCompletedHandler:^(id<MTLCommandBuffer> completed_cb){
         const bool ok = (completed_cb.status == MTLCommandBufferStatusCompleted);

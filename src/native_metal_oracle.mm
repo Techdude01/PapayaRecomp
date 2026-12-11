@@ -239,9 +239,11 @@ void OracleHarness::WriteResultJson(const std::filesystem::path& directory, bool
 }
 
 std::string OracleHarness::FormatTimingRecord(const TimingRecordInput& in) const {
-  nlohmann::json wall = nlohmann::json::object(), calls = nlohmann::json::object();
+  nlohmann::json wall = nlohmann::json::object(), calls = nlohmann::json::object(),
+                 self = nlohmann::json::object();
   for (unsigned i = 0; i < timing::Count; ++i) {
     wall[std::string(timing::names[i])] = in.frame_timing.wall_ms[i];
+    self[std::string(timing::names[i])] = std::max(0.0, in.frame_timing.self_ms[i]);
     calls[std::string(timing::names[i])] = in.frame_timing.calls[i];
   }
   nlohmann::json resources = nlohmann::json::array();
@@ -295,7 +297,7 @@ std::string OracleHarness::FormatTimingRecord(const TimingRecordInput& in) const
     edram_totals[edram_work_names[i]] = in.edram_totals[i];
   }
   return nlohmann::json({
-      {"metric_schema", 3},
+      {"metric_schema", 4},
       {"render_scale", in.render_scale},
       {"resource_events", resources},
       {"edram_work_schema", 2},
@@ -323,6 +325,9 @@ std::string OracleHarness::FormatTimingRecord(const TimingRecordInput& in) const
       {"guest_present_fps", in.complete && in.interval_ms > 0 ? 1000 / in.interval_ms : 0},
       {"first_interval", in.frame_index == 0},
       {"cpu_wall_ms_inclusive", wall},
+      {"cpu_wall_ms_self", self},
+      {"fence_poll_park_ms", in.fence_poll_park_ms},
+      {"max_async_in_flight_cbs", in.max_async_in_flight},
       {"calls", calls},
       {"snapshot_bytes", in.frame_timing.snapshot_bytes},
       {"outside_executor_ms", in.outside_total_ms},
@@ -398,6 +403,7 @@ std::string OracleHarness::FormatTimingRecord(const TimingRecordInput& in) const
         {"viewport_skips", in.frame_timing.counters.viewport_skips},
         {"scissor_skips", in.frame_timing.counters.scissor_skips},
         {"residency_skips", in.frame_timing.counters.residency_skips},
+        {"presenter_busy_drops", in.frame_timing.counters.presenter_busy_drops},
         {"total_draws", in.frame_timing.counters.total_draws},
         {"total_primitives", in.frame_timing.counters.total_primitives},
         {"total_indices", in.frame_timing.counters.total_indices},
@@ -409,7 +415,9 @@ std::string OracleHarness::FormatTimingRecord(const TimingRecordInput& in) const
         {"stencil_view_hits", in.frame_timing.counters.stencil_view_hits},
         {"clear_state_creations", in.frame_timing.counters.clear_state_creations},
         {"clear_state_hits", in.frame_timing.counters.clear_state_hits}}},
-      {"note", "CPU scopes are inclusive; child scopes overlap. GPU time overlaps CPU waits. "
+      {"note", "cpu_wall_ms_inclusive: child scopes overlap parents (never sum rows). "
+               "cpu_wall_ms_self: exclusive time per scope. fence_poll_park_ms: guest-thread "
+               "time parked waiting for GPU fence publication. GPU time overlaps CPU waits. "
                "Diagnostic, not benchmark."},
   }).dump() + "\n";
 }

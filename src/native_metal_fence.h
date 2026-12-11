@@ -33,12 +33,23 @@ class FenceWriteback {
     if (!Pending(next, target, __builtin_bswap32(initial))) return;
     // Return to the guest regularly even on failure, shutdown, or a write
     // from another source. Its timeout and retry logic remain authoritative.
+    const auto park_start = std::chrono::steady_clock::now();
     changed_.wait_for(lock, std::chrono::microseconds(250), [&] { return read() != initial; });
+    parked_ms_.fetch_add(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - park_start).count(),
+        std::memory_order_relaxed);
   }
+
+  // Guest-thread time spent parked in WaitForProgress since the last call.
+  // Sampled by the executor at frame boundaries; the guest thread is the
+  // sole producer of new work, so this is the backpressure signal that the
+  // executor-side gap tracker cannot attribute.
+  double TakeParkedMs() { return parked_ms_.exchange(0.0, std::memory_order_relaxed); }
 
  private:
   std::mutex mutex_;
   std::condition_variable changed_;
+  std::atomic<double> parked_ms_{0.0};
 };
 
 inline FenceWriteback guest_fence_writeback;

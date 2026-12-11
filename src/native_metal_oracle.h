@@ -62,6 +62,8 @@ struct TimingRecordInput {
   uint64_t edram_touched_total = 0;
   const std::array<uint64_t, 6>& edram_deltas;
   const std::array<uint64_t, 6>& edram_totals;
+  double fence_poll_park_ms = 0.0;
+  uint64_t max_async_in_flight = 0;
 };
 
 // Encapsulates opt-in oracle verification, diagnostic evidence capture, GPU
