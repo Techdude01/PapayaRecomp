@@ -101,6 +101,12 @@ struct FrameCounters {
   uint64_t clear_state_hits = 0;
 
   uint64_t shader_cache_borrowed_hits = 0;
+  uint64_t vertex_watch_armed = 0;
+  uint64_t vertex_watch_clean = 0;
+  uint64_t vertex_watch_skipped_compares = 0;
+  uint64_t vertex_watch_invalidated = 0;
+  uint64_t vertex_watch_false_clean = 0;
+  uint64_t vertex_watch_clean_bytes = 0;
   uint64_t pso_skips = 0;
   uint64_t dss_skips = 0;
   uint64_t viewport_skips = 0;

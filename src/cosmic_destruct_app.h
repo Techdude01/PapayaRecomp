@@ -47,6 +47,7 @@
 #include "native_metal_present.h"
 #include "native_metal_scale.h"
 #include "native_metal_settings.h"
+#include "native_metal_fence.h"
 #include "papaya_game.h"
 #include "save_history.h"
 #include "settings_launch_overrides.h"
@@ -683,8 +684,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
                     for (size_t i = 0; i < first_non_write; ++i) {
                       const auto& act = actions[i];
                       if ((act.a & 3u) == 0 && act.a <= 0x20000000u - 4) {
-                        std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + act.a))
-                            .store(act.b, std::memory_order_release);
+                        cosmic::metal::guest_fence_writeback.Store(
+                            *reinterpret_cast<uint32_t*>(phys_base + act.a), act.b);
                       }
                     }
                   }
@@ -749,8 +750,8 @@ class CosmicDestructApp : public rex::app::TitleApp {
                   using Kind = cosmic::metal::GuestExecutor::SyncAction::Kind;
                   if (act.kind == Kind::kWrite32) {
                     if (phys_base && (act.a & 3u) == 0 && act.a <= 0x20000000u - 4) {
-                      std::atomic_ref(*reinterpret_cast<uint32_t*>(phys_base + act.a))
-                          .store(act.b, std::memory_order_release);
+                      cosmic::metal::guest_fence_writeback.Store(
+                          *reinterpret_cast<uint32_t*>(phys_base + act.a), act.b);
                     }
                   } else if (act.kind == Kind::kInterrupt) {
                     for (uint32_t cpu = 0; cpu < 6; ++cpu) {
@@ -911,9 +912,10 @@ class CosmicDestructApp : public rex::app::TitleApp {
               }
               const double fmv_min_duration =
                   (metal_guest_.LastFrameWasFmv() && capture_file.empty()) ? 0.0315 : 0.0;
+              // Frame-index captures count actual submissions. Keep them ordered
+              // with the synchronous readback and temporal-history paths.
               const bool use_async_present =
-                  front_texture != nullptr && capture_file.empty() && !has_temporal &&
-                  metal_backend_.IsPacedAsyncPresent();
+                  front_texture != nullptr && capture_idx == 0 && !has_temporal;
               auto result = use_async_present
                   ? metal_backend_.PresentQuadAsync(
                         front.width, front.height, front.swizzle, gamma, letterbox,
@@ -922,6 +924,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
                         fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox,
                         bgra, capture_file, error, &front, front_texture, guest_frame,
                         has_temporal ? &temporal_inputs : nullptr, fmv_min_duration);
+              if (result == cosmic::metal::SubmitResult::error) return false;
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();
@@ -1931,6 +1934,15 @@ class CosmicDestructApp : public rex::app::TitleApp {
   }
 
   void StopStandaloneMetalVsync() {
+    if (metal_vsync_running_.load(std::memory_order_acquire)) {
+      // Callers have closed admission. Drain completion callbacks while the
+      // title's physical mapping, vblank source and IRQ dispatcher still exist.
+      std::lock_guard lock(GetExternalExecutorGate().mutex);
+      std::string error;
+      if (!metal_guest_.Synchronize(error)) {
+        REXLOG_ERROR("[METAL_STANDALONE] Retirement drain failed: {}", error);
+      }
+    }
     metal_vsync_running_.store(false, std::memory_order_release);
     metal_irq_cv_.notify_all();
     metal_vsync_thread_.Reset();

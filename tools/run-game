@@ -649,8 +649,8 @@ def metal_environment() -> dict:
 
 
 def metal_package_command() -> list[str]:
-    # This recipe currently ignores LAUNCH_MANAGED for its global symlinks and
-    # legacy note. Execute only its local prefix, with the original $0 so ROOT
+    # Metal probes package without launch-app or its visibility settings.
+    # Execute only the local prefix, with the original $0 so ROOT
     # and runtime_identity.py's recipe hash still refer to the actual recipe.
     recipe = ROOT / "tools/package-app"
     text = recipe.read_text()
@@ -928,6 +928,7 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
         write_json(RUNS / "latest.json", {"directory": str(directory)})
         print(f"Artifacts: {directory}", flush=True)
         receipt, observer, sampler, tracer = None, None, None, None
+        phase_captures = {}
         try:
             previous = RUNS / "last-completed.json"
             if not profile["visible"] and previous.exists():
@@ -980,7 +981,6 @@ def run_profile(name: str, profile: dict, args: argparse.Namespace) -> int:
             deadline = time.monotonic() + max(0, profile["timeout_seconds"] - (time.time() - manifest["started_at"]))
             marker, last_progress = directory / "diagnostics/replay-complete.marker", 0
             records = []
-            phase_captures = {}
             heavy_start = None
             sample_seconds = profile.get("cpu_sample_seconds", 0)
             metal_cpu_only = profile.get("metal_guest") and sample_seconds and not profile.get("metal_combined_capture")

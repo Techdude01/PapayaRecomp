@@ -196,6 +196,12 @@ struct SubmissionBatch {
     bool hd_pack_sync = false;
     bool private_guest_textures = true;
     bool trust_dxt_write_watch = true;
+    bool vertex_write_watch_shadow = false;
+    bool vertex_write_watch_fast_path = false;
+
+    bool VertexWriteWatchEnabled() const {
+      return vertex_write_watch_shadow || vertex_write_watch_fast_path;
+    }
     bool r8_upscale = true;
     bool memory_optimizations = false;
     bool half_pixel_offset = true;
@@ -353,12 +359,31 @@ struct SubmissionBatch {
   struct VertexUploadEntry {
     uint64_t key = 0;
     size_t offset = 0;
-    uint64_t hash = 0;
+    uint64_t watch_epoch = 0;
     uint64_t generation = 0;
-    bool hash_computed = false;
   };
   std::array<VertexUploadEntry, 1024> vertex_upload_offsets{};
   uint64_t vertex_upload_gen = 1;
+  uint64_t vertex_watch_epoch = 1;
+  std::array<uint64_t, 8192> vertex_watch_pages{};
+
+  void InvalidateVertexWatch(uint32_t address, uint32_t size) {
+    if (!frame_settings.VertexWriteWatchEnabled() || !size || address >= (512u << 20)) return;
+    const uint64_t end = std::min(uint64_t(address) + size, uint64_t{512} << 20);
+    const uint64_t epoch = ++vertex_watch_epoch;
+    for (size_t page = address >> 16; page <= (end - 1) >> 16; ++page) {
+      vertex_watch_pages[page] = epoch;
+    }
+  }
+
+  bool VertexWatchClean(uint32_t address, uint32_t size, uint64_t epoch) const {
+    if (!epoch) return false;
+    const uint64_t last_page = (uint64_t(address) + size - 1) >> 16;
+    for (size_t page = address >> 16; page <= last_page; ++page) {
+      if (vertex_watch_pages[page] > epoch) return false;
+    }
+    return true;
+  }
 
   VertexUploadEntry* FindVertexUpload(uint64_t key) {
     const size_t mask = vertex_upload_offsets.size() - 1;
@@ -504,10 +529,12 @@ struct SubmissionBatch {
             global_census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(completed_cb.status));
           }
         }
-        in_flight_counter->fetch_sub(1, std::memory_order_release);
         for (auto& fn : *completions) {
           if (fn) fn(ok, static_cast<uint32_t>(completed_cb.status));
         }
+        // The idle retirement path must not overtake a callback still
+        // publishing the preceding submission's ordered guest writes.
+        in_flight_counter->fetch_sub(1, std::memory_order_release);
         dispatch_semaphore_signal(semaphore);
       }];
       CommitPrePassUploads(false);

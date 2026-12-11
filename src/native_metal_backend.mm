@@ -372,16 +372,19 @@ struct Backend::Impl {
     if (book->pacing_in_flight) --book->pacing_in_flight;
     book->cv.notify_all();
   }
-  void DrainAsyncWorker() {
+  bool DrainAsyncWorker(std::string& error) {
     std::unique_lock<std::mutex> lock(async_mutex);
-    if (!async_worker_running) return;
+    if (!async_worker_running) return true;
     async_cv.wait(lock, [&] { return async_count == 0 && !async_job_active; });
+    if (async_last_error.empty()) return true;
+    error = async_last_error;
+    return false;
   }
-  void StopAsyncWorker() {
+  std::string StopAsyncWorker() {
     std::thread worker;
     {
       std::lock_guard<std::mutex> lock(async_mutex);
-      if (!async_worker_running) return;
+      if (!async_worker_running) return {};
       async_worker_stop = true;
       async_cv.notify_all();
       worker = std::move(async_worker);
@@ -392,10 +395,10 @@ struct Backend::Impl {
     async_head = async_tail = async_count = async_next_copy = 0;
     async_worker_stop = false;
     async_job_active = false;
-    async_last_error.clear();
     for (auto& c : async_copies) {
       c = {};
     }
+    return std::move(async_last_error);
   }
 };
 
@@ -452,7 +455,6 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.maximumDrawableCount = kSlotCount;
-    layer.allowsNextDrawableTimeout = NO;  // Disable 1-second timeout when vsync-paced.
     layer.presentsWithTransaction = NO;
     auto present_mode = REX_SETTINGS().Find("nxr.present_mode");
     // Keep displaySyncEnabled = YES for both "vsync" and "mailbox" (tear-free scanout;
@@ -466,8 +468,8 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     impl_->uncapped_present =
         (gpu_vsync.has_value() && gpu_vsync.value() &&
          gpu_vsync.value()->GetText() == "false");
-    layer.allowsNextDrawableTimeout =
-        (impl_->uncapped_present || immediate_present) ? YES : NO;
+    // A hidden or occluded layer must not strand the worker during shutdown.
+    layer.allowsNextDrawableTimeout = YES;
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
     layer.contentsGravity = kCAGravityResizeAspect;
@@ -554,10 +556,6 @@ SubmitResult Backend::PresentPixels(std::span<const uint8_t> bgra,
   return Submit(0,bgra,capture,error);
 }
 
-bool Backend::IsPacedAsyncPresent() const {
-  return impl_->initialized && !impl_->uncapped_present;
-}
-
 SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_height,
                                        uint32_t swizzle, const std::array<uint32_t, 256>& gamma,
                                        std::span<const float> letterbox_rect,
@@ -582,6 +580,10 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
     id<MTLTexture> dst_tex = nil;
     {
       std::unique_lock<std::mutex> lock(impl_->async_mutex);
+      if (impl_->async_worker_stop) {
+        error = "Native Metal backend is shutting down";
+        return SubmitResult::error;
+      }
       if (!impl_->async_worker_running) {
         impl_->async_worker_stop = false;
         impl_->async_last_error.clear();
@@ -622,11 +624,19 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
         });
       }
       copy_idx = impl_->async_next_copy;
-      impl_->async_next_copy = (impl_->async_next_copy + 1) % kSlotCount;
-      impl_->async_cv.wait(lock, [&] {
-        return (!impl_->async_copies[copy_idx].in_use && impl_->async_count < kSlotCount) ||
-               impl_->async_worker_stop || !impl_->async_last_error.empty();
-      });
+      // Slots are returned in FIFO order, after the worker submits its read
+      // to the same Metal queue. Never overwrite a pending snapshot.
+      auto ready = [&] {
+        return !impl_->async_copies[copy_idx].in_use || impl_->async_worker_stop ||
+               !impl_->async_last_error.empty();
+      };
+      if (impl_->uncapped_present && !ready()) {
+        lock.unlock();
+        std::lock_guard book_lock(impl_->book->mutex);
+        ++impl_->book->stats.dropped_busy_slots;
+        return SubmitResult::busy;
+      }
+      impl_->async_cv.wait(lock, ready);
       if (!impl_->async_last_error.empty()) {
         error = impl_->async_last_error;
         return SubmitResult::error;
@@ -677,6 +687,7 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
       [blit_cmd commit];
 
       slot_copy.in_use = true;
+      impl_->async_next_copy = (copy_idx + 1) % kSlotCount;
       Impl::AsyncPresentJob job{};
       job.copy_slot = copy_idx;
       job.source_width = source_width;
@@ -705,7 +716,7 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   void* front_texture, uint64_t guest_frame_id,
                                   const TemporalInputs* temporal,
                                   double min_present_duration_s) {
-  impl_->DrainAsyncWorker();
+  if (!impl_->DrainAsyncWorker(error)) return SubmitResult::error;
   return PresentQuadImpl(rgba, source_width, source_height, swizzle, gamma,
                          letterbox_rect, expected_bgra, capture, error,
                          raw_front, front_texture, guest_frame_id, temporal,
@@ -1475,7 +1486,7 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
                             const std::filesystem::path& capture,
                             std::string& error) {
   if (!OnMainThread(error)) return SubmitResult::error;
-  impl_->DrainAsyncWorker();
+  if (!impl_->DrainAsyncWorker(error)) return SubmitResult::error;
   @autoreleasepool {
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) {
@@ -1777,7 +1788,7 @@ std::string Backend::device_name() const {
 
 bool Backend::Shutdown(std::string& error) {
   if (!OnMainThread(error)) return false;
-  impl_->StopAsyncWorker();
+  const auto worker_error = impl_->StopAsyncWorker();
   @autoreleasepool {
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) return true;
@@ -1789,6 +1800,7 @@ bool Backend::Shutdown(std::string& error) {
       impl_->book->cv.wait(lock, [&] { return impl_->book->pending_callbacks == 0; });
     }
     error = impl_->Retire();  // Check/capture and release slots before detaching.
+    if (error.empty()) error = worker_error;
     {
       std::lock_guard<std::mutex> lock(impl_->book->mutex);
       impl_->book->active = false;

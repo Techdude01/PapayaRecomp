@@ -1,4 +1,5 @@
 #include "native_metal_backend.h"
+#include "native_metal_fence.h"
 #include "native_metal_submission.h"
 
 #import <AppKit/AppKit.h>
@@ -442,8 +443,21 @@ void Run(NSView* parent, NSView* sentinel) {
             " coalesced=" + std::to_string(uncapped_stats.coalesced_presents) +
             " callbacks=" + std::to_string(uncapped_stats.presentation_callbacks) +
             " busy=" + std::to_string(busy) + ")");
+    // Drive the production snapshot path without pumping AppKit between
+    // submissions. The render thread must not wait for a drawable.
+    const auto async_start = Clock::now();
+    size_t queued = 0;
+    for (size_t i = 0; i < 32; ++i) {
+      const auto result = uncapped.PresentQuadAsync(
+          67, 23, 0, gamma, letterbox, (__bridge void*)front_tex, 9 + i, 0.0, error);
+      if (result == SubmitResult::submitted) ++queued;
+      else Require(result == SubmitResult::busy, "async present failed: " + error);
+    }
+    Require(queued > 0, "async presenter accepted no snapshots");
+    Require(Clock::now() - async_start < std::chrono::milliseconds(250),
+            "uncapped snapshot queue blocked the producer");
     Require(uncapped.Shutdown(error), error);
-    (void)busy;
+    Require(uncapped.statistics().in_flight == 0, "async shutdown left live drawable slots");
   }
   intact();
 
@@ -453,6 +467,15 @@ void Run(NSView* parent, NSView* sentinel) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     Require(dev != nil && q != nil, "failed to create Metal queue for SubmissionBatch test");
     cosmic::metal::SubmissionBatch batch;
+    using cosmic::metal::FenceWriteback;
+    static_assert(FenceWriteback::Pending(1, 0xffffffffu, 0xfffffffeu));
+    static_assert(!FenceWriteback::Pending(1, 0xffffffffu, 0));
+    static_assert(!FenceWriteback::Pending(7, 6, 6));
+    FenceWriteback fence;
+    uint32_t writeback = 0;
+    fence.WaitForProgress(writeback, 1, 1);
+    Require(writeback == 0, "a timeout advanced the guest fence");
+    std::atomic<bool> callback_failed{false};
     cosmic::metal::timing::Frame frame_timing;
     cosmic::metal::timing::Activate active(frame_timing);
     for (size_t i = 0; i < 6; ++i) {
@@ -466,9 +489,24 @@ void Run(NSView* parent, NSView* sentinel) {
       batch.queue = q;
       batch.command = [q commandBuffer];
       Require(batch.command != nil, "failed to allocate batch command buffer");
+      const uint32_t target = uint32_t(i + 1);
+      batch.AttachCompletion([&, target](bool ok, uint32_t) {
+        if (!ok || batch.async_in_flight.load() == 0) callback_failed.store(true);
+        if (ok) fence.Store(writeback, __builtin_bswap32(target));
+      }, target);
+      Require(std::atomic_ref(writeback).load() != __builtin_bswap32(target),
+              "retirement published before commit");
       Require(batch.Flush(error, /*async=*/true), "SubmissionBatch async Flush failed: " + error);
     }
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    while (std::atomic_ref(writeback).load() != __builtin_bswap32(6u) && Clock::now() < deadline) {
+      fence.WaitForProgress(writeback, 6, 6);
+    }
     Require(batch.Drain(error), "SubmissionBatch Drain failed: " + error);
+    Require(!callback_failed.load() && batch.async_in_flight.load() == 0,
+            "completion outlived batch accounting");
+    Require(std::atomic_ref(writeback).load() == __builtin_bswap32(6u),
+            "final fence was not published in submission order");
     Require(frame_timing.gpu_completed_buffers == 6,
             "unexpected completed batch count: " + std::to_string(frame_timing.gpu_completed_buffers));
   }

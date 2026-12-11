@@ -1,5 +1,8 @@
 // cosmic_destruct - Ben 10: Ultimate Alien - Cosmic Destruction XDK D3D Hooks & Profile
 
+#include "shader_upload.h"
+
+#define PAPAYA_FAST_CONSTANT_UPLOAD 1
 #define PAPAYA_NXR_NAMESPACE cosmic_destruct
 #define PAPAYA_NXR_PROFILE_FN GetBen10Profile
 #define PAPAYA_NXR_SET_ACTIVE_FN SetBen10HooksActive
@@ -41,5 +44,7 @@
 #define PAPAYA_ADDR_SUBMIT_PACKET_BUILDER 82481550
 #define PAPAYA_ADDR_SUBMIT_RING_KICK 82482010
 #define PAPAYA_ADDR_GPU_FENCE_WAIT 82481B50
+#define PAPAYA_ADDR_FENCE_POLL 824868B8
+#define PAPAYA_FENCE_POLL_RETURN 0x82481BE8u
 
 #include "native_x_renderer_papaya_impl.h"

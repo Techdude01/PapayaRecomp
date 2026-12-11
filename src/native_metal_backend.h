@@ -84,7 +84,8 @@ class Backend {
   // as the lifecycle probe; no clear is encoded on this path.
   SubmitResult PresentPixels(std::span<const uint8_t> bgra,
                              const std::filesystem::path& capture, std::string& error);
-  bool IsPacedAsyncPresent() const;
+  // Snapshot the guest texture on the render queue. Only the worker acquires
+  // the drawable. Uncapped producers return busy if all snapshots are in use.
   SubmitResult PresentQuadAsync(uint32_t source_width, uint32_t source_height,
                                 uint32_t swizzle, const std::array<uint32_t, 256>& gamma,
                                 std::span<const float> letterbox_rect,

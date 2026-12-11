@@ -55,6 +55,7 @@ struct GuestExecutor::Impl {
     uint32_t range_start = 0, range_len = 0;
     auto flush_range = [this, &range_start, &range_len]() {
       if (range_len > 0) {
+        submission.InvalidateVertexWatch(range_start, range_len);
         InvalidateResolvedCpuWrite(range_start, range_len);
         InvalidateTextureCacheRange(range_start, range_len);
         range_start = 0;
@@ -319,6 +320,7 @@ fragment half4 light_fragment(float4 position [[position]],
   std::atomic<uint64_t> last_published_submit_id{0};
   std::atomic<uint32_t> last_published_seq{0};
   std::atomic<uint32_t> pending_marker_cbs{0};
+  id<MTLCommandBuffer> last_retirement_marker = nil;
   std::atomic<bool> retirement_aborted{false};
   GpuInterruptDispatcher gpu_interrupt_dispatcher;
   const std::atomic<uint32_t>* vblank_counter = nullptr;
@@ -326,9 +328,7 @@ fragment half4 light_fragment(float4 position [[position]],
     std::string error=last_error;
     deferred_clears.MaterializeAll(ClearMaterializeReason::kShutdownOrReset, error);
     submission.Drain(error);
-    while (pending_marker_cbs.load(std::memory_order_acquire) != 0) {
-      std::this_thread::yield();
-    }
+    [last_retirement_marker waitUntilCompleted];
     if (retirements_seen.load(std::memory_order_relaxed) > 0) {
       REXLOG_INFO("[METAL_RETIREMENT] Summary: seen={} published={} failed={} irqs={} counters={} extents={} last_submit_id={} last_seq={:08X}",
                   retirements_seen.load(std::memory_order_relaxed),
@@ -340,7 +340,7 @@ fragment half4 light_fragment(float4 position [[position]],
                   last_published_submit_id.load(std::memory_order_relaxed),
                   last_published_seq.load(std::memory_order_relaxed));
     }
-    WriteResult(!failed&&error.empty(),error);
+    WriteResult(!failed && !retirement_aborted && error.empty(), error);
     FlushTiming();
   }
   id<MTLDevice> device;
@@ -460,7 +460,8 @@ fragment half4 light_fragment(float4 position [[position]],
     frame_timing={};frame_start=timing::Clock::now();
   }
   uint64_t sequence = 0;
-  bool failed = false, tiled = false;
+  std::atomic<bool> failed{false};
+  bool tiled = false;
   uint32_t width = 0, height = 0;
   using Key = std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,bool,uint32_t>;
   struct TargetKeyHash {
@@ -655,6 +656,12 @@ fragment half4 light_fragment(float4 position [[position]],
     submission.frame_settings.hd_pack_sync = settings.hd_pack_sync.Get();
     submission.frame_settings.private_guest_textures = settings.private_guest_textures.Get();
     submission.frame_settings.trust_dxt_write_watch = settings.trust_dxt_write_watch.Get();
+    const bool vertex_watch_was_enabled = submission.frame_settings.VertexWriteWatchEnabled();
+    submission.frame_settings.vertex_write_watch_shadow = settings.vertex_write_watch_shadow.Get();
+    submission.frame_settings.vertex_write_watch_fast_path = settings.vertex_write_watch_fast_path.Get();
+    if (vertex_watch_was_enabled != submission.frame_settings.VertexWriteWatchEnabled()) {
+      ++submission.vertex_upload_gen;
+    }
     submission.frame_settings.r8_upscale = settings.r8_upscale.Get();
     submission.frame_settings.memory_optimizations = settings.memory_optimizations.Get();
     submission.frame_settings.half_pixel_offset = GetXenosSettingsForMetal().half_pixel_offset.Get();
@@ -1159,6 +1166,7 @@ fragment half4 light_fragment(float4 position [[position]],
       submission.EndRender(true, true);
     }
     uint32_t base=c.dest_base&0x1fffffff;
+    submission.InvalidateVertexWatch(base, pitch * dh * 4);
     InvalidateTextureCacheRange(base, pitch * dh * 4);
     val_timing.Stop();
 
@@ -1469,6 +1477,7 @@ fragment half4 light_fragment(float4 position [[position]],
       error="depth resolve outside observed D24S8 tiled 8-in-32 contract";return false;
     }
     uint32_t base=c.dest_base&0x1fffffff;
+    submission.InvalidateVertexWatch(base, pitch * dest_height * 4);
     InvalidateTextureCacheRange(base, pitch * dest_height * 4);
     GuestSurface full=TiledSurface(s);
     auto existing=targets.find(Key{full.surface_info,full.info,full.width,full.height,full.depth,eff_scale});
@@ -1765,7 +1774,22 @@ fragment half4 light_fragment(float4 position [[position]],
     return true;
   }
 
+  bool DrainSubmissions(std::string& error) {
+    const bool drained = submission.Drain(error);
+    [last_retirement_marker waitUntilCompleted];
+    last_retirement_marker = nil;
+    if (retirement_aborted.load(std::memory_order_acquire)) {
+      if (error.empty()) error = "Metal retirement failed";
+      return false;
+    }
+    return drained;
+  }
+
   bool Run(const Command& c,std::string& error) {
+    if (retirement_aborted.load(std::memory_order_acquire)) {
+      error = "Metal retirement aborted after GPU or guest writeback failure";
+      return false;
+    }
     ApplyCpuWrites();
     if(!submission.Prepare(error))return false;
     if(((!fast_path||retain_all) && (c.type==Command::Type::kEndTiling || c.type==Command::Type::kFrameEnd)) ||
@@ -2126,9 +2150,7 @@ fragment half4 light_fragment(float4 position [[position]],
         return true;
       case Command::Type::kSubmitRetirement: {
         const auto r = c.retirement;
-        if (r.sync_gpu) {
-          return submission.Drain(error);
-        }
+        if (r.sync_gpu) return DrainSubmissions(error);
         retirements_seen.fetch_add(1, std::memory_order_relaxed);
         if (failed || retirement_aborted.load(std::memory_order_acquire)) {
           retirements_failed.fetch_add(1, std::memory_order_relaxed);
@@ -2250,16 +2272,8 @@ fragment half4 light_fragment(float4 position [[position]],
                         r.submit_id, r.seq_val, r.progress_val, r.native_publish, guest_wb_seq);
           }
         };
-        if (gpu_interrupt_dispatcher && delay_us == 0) {
-          // Standalone mode: all preceding draws/clears/resolves in the FIFO CommandQueue
-          // have already been encoded (and dynamic guest buffers copied into Metal staging).
-          // Publishing sync + retirement here avoids splitting the active MTLCommandBuffer
-          // (preserving 1.00 CB/frame and full CPU/GPU overlap, matching Xenos-backed
-          // production while backpressure is enforced by SubmissionBatch + AcquirePacing).
-          if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
-          on_gpu_complete(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
-          return true;
-        }
+        // Encoding a draw is not a completion boundary. Standalone and hybrid
+        // submissions both retire on the queue that consumed the guest data.
         if (submission.command) {
           if (present_commands >= 16) {
             // Coalesce all draws + retirements into the frame's single MTLCommandBuffer.
@@ -2269,7 +2283,8 @@ fragment half4 light_fragment(float4 position [[position]],
           } else if (!submission.Flush(error, /*async=*/true, std::move(on_gpu_complete), r.seq_val)) {
             return false;
           }
-        } else if (submission.async_in_flight.load(std::memory_order_acquire) == 0 &&
+        } else if (!submission.upload_command &&
+                   submission.async_in_flight.load(std::memory_order_acquire) == 0 &&
                    pending_marker_cbs.load(std::memory_order_acquire) == 0) {
           // No Metal work is in flight on `queue`; complete immediately without allocating a marker CB.
           if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
@@ -2289,6 +2304,8 @@ fragment half4 light_fragment(float4 position [[position]],
             cb_fn(ok, static_cast<uint32_t>(completed_cb.status));
             pending_marker_cbs.fetch_sub(1, std::memory_order_release);
           }];
+          submission.CommitPrePassUploads(false);
+          last_retirement_marker = marker;
           [marker commit];
           if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
         }
@@ -2645,8 +2662,10 @@ const ResolvedTexture* GuestExecutor::GetResolvedTexture(uint32_t address,uint32
   return nullptr;
 }
 bool GuestExecutor::Synchronize(std::string& error){
-  if(!impl_->deferred_clears.MaterializeAll(ClearMaterializeReason::kCommandBufferFlush, error)) return false;
-  return impl_->submission.Drain(error);
+  const bool cleared = impl_->deferred_clears.MaterializeAll(
+      ClearMaterializeReason::kCommandBufferFlush, error);
+  const bool drained = impl_->DrainSubmissions(error);
+  return cleared && drained;
 }
 void* GuestExecutor::GetExistingTexture(const native_x_renderer::GuestSurface& s) const {
   return (__bridge void*)impl_->Existing(s);

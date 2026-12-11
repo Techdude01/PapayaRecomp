@@ -1,0 +1,76 @@
+#!/usr/bin/env -S uv run --no-project python
+"""Compare both constant upload hooks against the local ReXGlue output."""
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+build = root / (sys.argv[1] if len(sys.argv) > 1 else "out/build/mac-arm64-lto")
+generated = root / "generated/default"
+source = root / "src/native_x_renderer_ben10.cpp"
+entry = next(e for e in json.loads((build / "compile_commands.json").read_text())
+             if e["file"] == str(source))
+flags = [a for a in shlex.split(entry["command"])
+         if a != "-c" and not a.startswith(("-fprofile", "-flto"))]
+
+# Compile just the two original leaf setters, without the game's strong hooks.
+code = '#include "cosmic_destruct_pch.h"\n#include "shader_upload.h"\n#include <random>\n'
+functions = {}
+for path in generated.glob("cosmic_destruct_recomp.*.cpp"):
+    for match in re.finditer(r"^DEFINE_REX_FUNC\(sub_(8247AF40|8247B018)\).*?^}",
+                             path.read_text(), re.M | re.S):
+        functions[match[1]] = match[0]
+    if len(functions) == 2:
+        break
+code += functions["8247AF40"] + "\n" + functions["8247B018"]
+code += r"""
+int main() {
+  std::mt19937 rng(7);
+  alignas(64) uint8_t original[16384], actual[16384];
+  for (int n = 0; n < 20000; ++n) {
+    PPCContext x{}, y{};
+    for (auto& byte : original) byte = rng();
+    memcpy(actual, original, sizeof(original));
+    x.r3.u64 = 1024;
+    x.r6.u64 = n & 2 ? 4 : 1;
+    x.r4.u64 = rng() % (257 - x.r6.u32);
+    x.r5.u64 = 16 * (rng() % 1020);
+    x.r7.u64 = (uint64_t(rng()) << 32) | rng();
+    x.ctr.u64 = rng();
+    memset(x.v62.u8, 55, 16);
+    memcpy(&y, &x, sizeof(x));
+    if (n & 1) sub_8247AF40(x, original);
+    else sub_8247B018(x, original);
+    bool handled = n & 1 ? cosmic_destruct::UploadConstants<false>(y, actual)
+                         : cosmic_destruct::UploadConstants<true>(y, actual);
+    if (!handled || memcmp(original, actual, sizeof(original)) || memcmp(&x, &y, sizeof(x))) {
+      fprintf(stderr, "Upload mismatch on trial %d\n", n);
+      return 1;
+    }
+  }
+  PPCContext ctx{};
+  ctx.r3.u64 = 1024;
+  ctx.r5.u64 = 128;
+  ctx.r6.u64 = 3;
+  if (cosmic_destruct::UploadConstants<false>(ctx, actual)) return 2;
+  ctx.r6.u64 = 4;
+  ctx.r4.u64 = 253;
+  if (cosmic_destruct::UploadConstants<true>(ctx, actual)) return 3;
+  ctx.r4.u64 = 0;
+  ctx.r5.u64 = 129;
+  if (cosmic_destruct::UploadConstants<false>(ctx, actual)) return 4;
+}
+"""
+with tempfile.TemporaryDirectory() as temp:
+    test = Path(temp) / "test.cpp"
+    test.write_text(code)
+    binary = test.with_suffix("")
+    flags[flags.index("-o") + 1] = str(binary)
+    flags[flags.index(str(source))] = str(test)
+    subprocess.run([*flags, "-I", source.parent, "-I", generated], cwd=build, check=True)
+    subprocess.run([binary], check=True)
+print("Passed 20,000 register and memory comparisons and 3 fallback cases.")

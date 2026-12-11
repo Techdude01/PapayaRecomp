@@ -3,6 +3,7 @@
 #include "native_x_renderer_ben10.h"
 // Shared Papaya XDK D3D hook implementation included by per-game TUs.
 #include "native_metal_settings.h"
+#include "native_metal_fence.h"
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/context.h>
@@ -237,6 +238,18 @@ using cosmic_destruct::ReadGuestU32;
     }                                                                              \
   }
 
+// Only Cosmic Destruction has verified register and shadow layouts for these setters.
+template <::native_x_renderer::Call call>
+static inline bool TryConstantUpload(PPCContext& ctx, uint8_t* base) {
+#if defined(PAPAYA_FAST_CONSTANT_UPLOAD)
+  using Call = ::native_x_renderer::Call;
+  static_assert(call == Call::kSetVertexShaderConstantF || call == Call::kSetPixelShaderConstantF);
+  return cosmic_destruct::UploadConstants<call == Call::kSetPixelShaderConstantF>(ctx, base);
+#else
+  return false;
+#endif
+}
+
 // Fast-path for pure shadow-only D3D setters (SetVertexShaderConstantF, SetPixelShaderConstantF)
 // that never write PM4 packets or call any sub-function. Skips NXR hooks unless trace/observer is on.
 #define BEN10_NXR_PURE_SHADOW_HOOK(address, call_id, telemetry_counter, on_enter_action) \
@@ -245,6 +258,7 @@ using cosmic_destruct::ReadGuestU32;
     const bool full_track = ::native_x_renderer::detail::g_track_shadow_setters;         \
     const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);            \
     if (!full_track && !telem_active) [[likely]] {                                       \
+      if (TryConstantUpload<::native_x_renderer::Call::k##call_id>(ctx, base)) return;   \
       PAPAYA_IMP_SUB(address)(ctx, base);                                                \
       return;                                                                            \
     }                                                                                    \
@@ -988,12 +1002,38 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_SUBMIT_RING_KICK)) {
   PAPAYA_IMP_SUB(PAPAYA_ADDR_SUBMIT_RING_KICK)(ctx, base);
 }
 
+#if defined(PAPAYA_ADDR_FENCE_POLL)
+// Park only at the verified back edge of the fence loop, after the guest
+// has had the opportunity to kick a segment. Other users of the timeout
+// helper must run normally. r31 and r30 hold the device and target here.
+REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_FENCE_POLL));
+REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_FENCE_POLL)) {
+  if (ctx.lr == PAPAYA_FENCE_POLL_RETURN && ::native_x_renderer::detail::g_hooks_active &&
+      cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
+    const uint32_t dev = ctx.r31.u32;
+    const uint32_t target = ctx.r30.u32;
+    const uint32_t wb = ReadGuestU32(base, dev + Ben10DeviceOffsets::kWriteBackBlock);
+    if (wb && !(wb & 3u) && target) {
+      const uint32_t next = ReadGuestU32(base, dev + Ben10DeviceOffsets::kFenceCounter);
+      // A kick inside the guest waiter may have queued a new retirement
+      // after the entry hook ran. Flush it before parking the producer.
+      const uint32_t committed = cosmic::metal::LastCommittedRetirementSeq();
+      if (!committed || cosmic::metal::FenceWriteback::Pending(next, target, committed)) {
+        native_x_renderer::renderer::WakeExecutor();
+      }
+      auto* word = rex::memory::GuestPtr<uint32_t*>(base, wb);
+      cosmic::metal::guest_fence_writeback.WaitForProgress(*word, next, target);
+    }
+  }
+  PAPAYA_IMP_SUB(PAPAYA_ADDR_FENCE_POLL)(ctx, base);
+}
+#endif
+
 // 21. Guest GPU fence waiter (0x82481B50):
 // - On BlockUntilIdle (target == next_seq outside Present, e.g. Bink/level teardown),
 //   drain in-flight Metal CBs after the guest wait so shared_guest_memory is never freed
 //   while the GPU is still reading it (0 calls/frame during steady-state gameplay).
-// - When retirement_delay_us > 0 (delayed/coalesced retirement path), wake the executor
-//   immediately if waiting on an uncommitted coalesced fence.
+// - Wake the executor for pending coalesced fences even without diagnostic delay.
 REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT));
 REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)) {
   bool block_until_idle = false;
@@ -1002,23 +1042,18 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)) {
     const uint32_t dev = ctx.r3.u32;
     const uint32_t target = ctx.r4.u32;
     if (dev != 0 && target != 0) {
-      const uint32_t next_seq = ReadGuestU32(base, dev + 10908);
+      const uint32_t next_seq = ReadGuestU32(base, dev + Ben10DeviceOffsets::kFenceCounter);
       if (!g_in_present_body && target == next_seq) {
         block_until_idle = true;
       }
-      if (cosmic::metal::GetNativeMetalSettings().retirement_delay_us.Get() > 0) {
-        const uint32_t wb_ptr = ReadGuestU32(base, dev + 10896);
-        const uint32_t wb_seq = wb_ptr ? ReadGuestU32(base, wb_ptr) : 0;
-        const uint32_t dist_target = next_seq - target;
-        const uint32_t dist_wb = next_seq - wb_seq;
-        if (dist_target < dist_wb) {
-          const uint32_t committed = cosmic::metal::LastCommittedRetirementSeq();
-          const uint32_t dist_committed = next_seq - committed;
-          if (committed == 0 || dist_target < dist_committed) {
-            native_x_renderer::renderer::WakeExecutor();
-          }
-        }
+#if !defined(PAPAYA_ADDR_FENCE_POLL)
+      // Other titles have no verified post-kick hook. Request an idle
+      // flush at entry and leave their guest poll loops untouched.
+      const uint32_t committed = cosmic::metal::LastCommittedRetirementSeq();
+      if (!committed || cosmic::metal::FenceWriteback::Pending(next_seq, target, committed)) {
+        native_x_renderer::renderer::WakeExecutor();
       }
+#endif
     }
   }
   PAPAYA_IMP_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)(ctx, base);

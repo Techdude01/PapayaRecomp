@@ -67,9 +67,9 @@ for dylib in "$ROOT/external/rexglue-sdk/out/mac-arm64"/lib*.dylib "$BUILD"/lib*
   fi
 done
 chmod +x "$MACOS/cosmicR"
-cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
-cp "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
-cp "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
+cp -f "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/libvulkan.1.dylib"
+cp -f "$BUILD/vulkan/lib/libvulkan.1.dylib" "$MACOS/vulkan/lib/libvulkan.1.dylib"
+cp -f "$BUILD/vulkan/lib/libMoltenVK.dylib" "$MACOS/vulkan/lib/libMoltenVK.dylib" 2>/dev/null || true
 # Direct Xenos -> Native Metal MSL needs no external shader converter dylibs.
 
 # Ship a self-contained ICD that points at Astris (absolute path already in trial-icd)
@@ -189,6 +189,11 @@ codesign --force --deep --sign - --entitlements "$ENT" "$APP" >/dev/null
 rm -f "$ENT"
 
 # /Applications links for Launch Services / Game Mode discovery
+# A hidden replay launches its build directly. Keep trial bundles out of Launch Services.
+if [[ "${LAUNCH_MANAGED:-0}" == 1 && "${VISIBLE:-1}" == 0 ]]; then
+  echo "packaged $APP for hidden replay"
+  exit 0
+fi
 ln -sfn "$APP" /Applications/cosmicR.app
 # Keep old name pointing at new app so prior habits / docs still open something real
 ln -sfn "$APP" /Applications/CosmicDestruct.app

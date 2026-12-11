@@ -62,6 +62,10 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
   REX_SETTING(bool, trust_dxt_write_watch, true,
               "[Perf] Trust physical memory write-watch invalidation for DXT textures");
+  REX_SETTING(bool, vertex_write_watch_shadow, false,
+              "[Diagnostic] Compare vertex write-watch predictions against ring bytes");
+  REX_SETTING(bool, vertex_write_watch_fast_path, false,
+              "[Diagnostic] Reuse watched vertex uploads without comparing clean bytes");
   REX_SETTING(bool, memory_optimizations, false,
               "[Perf] Test bounded resolve offset caching, indexed memory ownership, and lean depth uploads");
   REX_SETTING(bool, compact_resolves, true,
@@ -83,7 +87,7 @@ class NativeMetalSettings final : public rex::SettingOwner {
   REX_SETTING(bool, native_retirement, false,
               "[Perf] Retire guest GPU fences natively on the Metal executor");
   REX_SETTING(rex::u32, retirement_delay_us, 0,
-              "[Perf] Optional coalescing delay in microseconds before flushing pure retirement packets");
+              "[Diagnostic] Delay guest fence publication after Metal completion, in microseconds");
 
   // --- [Diagnostic / Capture / Probe] (traces, probes, telemetry) ---
   REX_SETTING(bool, capture_gameplay_frame, false,

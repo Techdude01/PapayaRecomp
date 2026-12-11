@@ -3236,13 +3236,50 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
      });
      auto* entry = has_inline_overlay ? nullptr : active_submission->FindVertexUpload(key);
      const bool reused_key = entry && entry->generation == active_submission->vertex_upload_gen;
-     if (reused_key && std::memcmp(source + address, destination + entry->offset, bytes) == 0) {
+     uint64_t watch_epoch = 0;
+     bool watch_clean = false;
+     if (entry && bytes >= 4096 && active_submission->frame_settings.VertexWriteWatchEnabled()) {
+       const auto* arm_watch = active_submission->texture_write_watch;
+       if (arm_watch && *arm_watch) {
+         watch_clean = reused_key &&
+             active_submission->VertexWatchClean(address, bytes, entry->watch_epoch);
+         if (watch_clean) {
+           watch_epoch = entry->watch_epoch;
+           if (timing::active) {
+             ++timing::active->counters.vertex_watch_clean;
+             timing::active->counters.vertex_watch_clean_bytes += bytes;
+           }
+         } else {
+           (*arm_watch)(address, bytes);
+           watch_epoch = active_submission->vertex_watch_epoch;
+           if (timing::active) {
+             ++timing::active->counters.vertex_watch_armed;
+             if (reused_key && entry->watch_epoch) {
+               ++timing::active->counters.vertex_watch_invalidated;
+             }
+           }
+         }
+       }
+     }
+     if (watch_clean && active_submission->frame_settings.vertex_write_watch_fast_path &&
+         !active_submission->frame_settings.vertex_write_watch_shadow) {
+       if (timing::active) ++timing::active->counters.vertex_watch_skipped_compares;
+       vertex_ring_offsets[slot] = entry->offset;
+       continue;
+     }
+     const bool bytes_match = reused_key &&
+         std::memcmp(source + address, destination + entry->offset, bytes) == 0;
+     if (watch_clean && !bytes_match && timing::active) {
+       ++timing::active->counters.vertex_watch_false_clean;
+     }
+     if (bytes_match) {
+       entry->watch_epoch = watch_epoch;
        vertex_ring_offsets[slot] = entry->offset;
        continue;
      }
      if (entry) {
-       *entry = {key, active_submission->vertex_offset, 0,
-                 active_submission->vertex_upload_gen, false};
+       *entry = {key, active_submission->vertex_offset,
+                 watch_clean ? 0 : watch_epoch, active_submission->vertex_upload_gen};
      }
      const size_t offset = active_submission->vertex_offset;
      vertex_ring_offsets[slot] = offset;
