@@ -29,8 +29,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <span>
 #include <thread>
 #include <rex/logging/log_category.h>
+
+extern "C" {
+void* objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void*);
+}
 
 namespace cosmic::metal {
 namespace rg = rex::gpu;
@@ -91,20 +97,19 @@ struct GuestExecutor::Impl {
                              presents, present_ok, draws_in_frame);
   }
   bool TimingTraceEnabled() const {
-    return GetNativeMetalSettings().timing_trace.Get() || retain_all || !fast_path;
+    return cached_timing_trace || retain_all || !fast_path;
   }
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
   uint32_t ShadowMapScale() const {
-    const uint32_t override_scale = GetNativeMetalSettings().shadow_scale.Get();
-    if (override_scale == 0) {
+    if (cached_shadow_scale == 0) {
       return render_scale == 1 ? 1u : (render_scale == RenderScale::k1_5x ? RenderScale::k1_5x : 2u);
     }
-    return RenderScale{override_scale}.Supported() ? override_scale : 1u;
+    return RenderScale{cached_shadow_scale}.Supported() ? cached_shadow_scale : 1u;
   }
   uint32_t SurfaceScale(const GuestSurface& s) const {
     if (s.depth && s.width == 1024 && s.height == 1024) return ShadowMapScale();
-    if (fast_path && !retain_all && GetNativeMetalSettings().native_small_targets.Get() &&
+    if (fast_path && !retain_all && cached_native_small_targets &&
         s.width == 320 && s.height == 180) return 1;
     return render_scale;
   }
@@ -472,6 +477,50 @@ fragment half4 light_fragment(float4 position [[position]],
     id<MTLTexture> stencil_view = nil;
   };
   std::unordered_map<Key, TargetEntry, TargetKeyHash> targets;
+  struct LastTargetLookup {
+    uint32_t surface_info = 0;
+    uint32_t info = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool depth = false;
+    bool tiled = false;
+    uint32_t tile_w = 0;
+    uint32_t tile_h = 0;
+    id<MTLTexture> texture = nil;
+  };
+  LastTargetLookup last_color_target_{};
+  LastTargetLookup last_depth_target_{};
+  bool cached_timing_trace = false;
+  uint32_t cached_shadow_scale = 0;
+  bool cached_native_small_targets = false;
+  bool cached_metalfx = false;
+  uint32_t cached_scene_probe_frame = UINT32_MAX;
+  bool cached_scene_probe_require_depth = true;
+  bool cached_half_res_lights = true;
+  bool cached_capture_gameplay_frame = false;
+  void* autorelease_pool = nullptr;
+  std::thread::id autorelease_pool_thread{};
+  uint32_t autorelease_pool_commands = 0;
+  void EnsureAutoreleasePool() {
+    const auto tid = std::this_thread::get_id();
+    if (autorelease_pool && autorelease_pool_thread != tid) {
+      autorelease_pool = nullptr;
+      autorelease_pool_commands = 0;
+    }
+    if (!autorelease_pool) {
+      autorelease_pool = objc_autoreleasePoolPush();
+      autorelease_pool_thread = tid;
+      autorelease_pool_commands = 0;
+    }
+  }
+  void DrainAutoreleasePool() {
+    if (autorelease_pool && autorelease_pool_thread == std::this_thread::get_id()) {
+      void* pool = autorelease_pool;
+      autorelease_pool = nullptr;
+      autorelease_pool_commands = 0;
+      objc_autoreleasePoolPop(pool);
+    }
+  }
   GuestWriter writer;
   DirectWriter direct_writer;
   const uint8_t* guest_memory=nullptr;
@@ -589,15 +638,35 @@ fragment half4 light_fragment(float4 position [[position]],
   }
 
   void RefreshFrameSettings() {
-    const uint32_t next_msaa = GetNativeMetalSettings().msaa.Get();
+    const auto& settings = GetNativeMetalSettings();
+    const uint32_t next_msaa = settings.msaa.Get();
     if (fast_path && !retain_all && next_msaa != msaa_override) cleared_edram.Reset();
     msaa_override = next_msaa;
+    cached_timing_trace = settings.timing_trace.Get();
+    cached_shadow_scale = settings.shadow_scale.Get();
+    cached_native_small_targets = settings.native_small_targets.Get();
+    cached_metalfx = settings.metalfx.Get();
+    cached_scene_probe_frame = settings.scene_probe_frame.Get();
+    cached_scene_probe_require_depth = settings.scene_probe_require_depth.Get();
+    cached_half_res_lights = settings.half_res_lights.Get();
+    cached_capture_gameplay_frame = settings.capture_gameplay_frame.Get();
+    submission.frame_settings.upscale_audit_enabled = !settings.upscale_audit_path.Get().empty();
+    submission.frame_settings.texture_dump_dir_empty = settings.texture_dump_dir.Get().empty();
+    submission.frame_settings.hd_pack_sync = settings.hd_pack_sync.Get();
+    submission.frame_settings.private_guest_textures = settings.private_guest_textures.Get();
+    submission.frame_settings.trust_dxt_write_watch = settings.trust_dxt_write_watch.Get();
+    submission.frame_settings.r8_upscale = settings.r8_upscale.Get();
+    submission.frame_settings.memory_optimizations = settings.memory_optimizations.Get();
+    submission.frame_settings.half_pixel_offset = GetXenosSettingsForMetal().half_pixel_offset.Get();
+    submission.frame_settings.capture_gameplay_frame = cached_capture_gameplay_frame;
+    submission.frame_settings.anisotropy = settings.anisotropy.Get();
+    last_color_target_.texture = nil;
+    last_depth_target_.texture = nil;
     track_msaa_clear_aliases = EffectiveMaxMsaaEnum() > 0u;
-    mid_frame_kickoff_enabled = GetNativeMetalSettings().mid_frame_kickoff.Get();
+    mid_frame_kickoff_enabled = settings.mid_frame_kickoff.Get();
     submission.allow_invalid_texture_fetches =
         GetXenosBoolSetting("gpu.xenos.allow_invalid_fetch_constants", true);
-    const bool use_temporal = GetNativeMetalSettings().metalfx.Get() &&
-                              GetNativeMetalSettings().metalfx_temporal.Get();
+    const bool use_temporal = cached_metalfx && settings.metalfx_temporal.Get();
     const uint32_t tw = RenderScale{render_scale}.HostCoord(1280);
     const uint32_t th = RenderScale{render_scale}.HostCoord(720);
     const uint32_t phase = (temporal_frame_idx % 16u) + 1u;
@@ -658,7 +727,7 @@ fragment half4 light_fragment(float4 position [[position]],
     if (msaa_override == 1u) return 0u;  // xenos::MsaaSamples::k1X
     if (msaa_override == 2u) return 1u;  // xenos::MsaaSamples::k2X
     if (msaa_override == 4u) return 2u;  // xenos::MsaaSamples::k4X
-    return GetNativeMetalSettings().metalfx.Get() ? 0u : 1u;
+    return cached_metalfx ? 0u : 1u;
   }
 
   GuestSurface EffectiveSurface(GuestSurface s) const {
@@ -782,9 +851,9 @@ fragment half4 light_fragment(float4 position [[position]],
   bool Draw(const Command& c,std::string& error){
     timing::Scope setup(timing::DrawExecutorSetup);
     if(!c.programs[0]||!c.programs[1]||!guest_memory){error="draw lacks guest programs or guest memory";return false;}
-    const uint32_t probe_start=GetNativeMetalSettings().scene_probe_frame.Get();
+    const uint32_t probe_start=cached_scene_probe_frame;
     if(oracle.active_probe_frame==UINT32_MAX && probe_start!=UINT32_MAX && present_commands>=probe_start &&
-       c.surfaces[0] && (!GetNativeMetalSettings().scene_probe_require_depth.Get()||c.surfaces[4]) && c.surfaces[0].width>=1280)
+       c.surfaces[0] && (!cached_scene_probe_require_depth||c.surfaces[4]) && c.surfaces[0].width>=1280)
       oracle.active_probe_frame=present_commands;
     const bool probe=ProbeFrame();
     const bool geometry_capture=probe && c.surfaces[0].msaa()!=0;
@@ -810,8 +879,19 @@ fragment half4 light_fragment(float4 position [[position]],
       const auto s=EffectiveSurface(c.surfaces[4]);auto target=Existing(s);
       if(!target){target=Target(s,error);if(!target)return false;}
       const uint32_t eff_scale = SurfaceScale(TiledSurface(s));
-      std::vector<InlineCopy> copies;
-      for(uint32_t i=0;i<c.copy_count;++i)copies.push_back({c.copies[i].address,c.data.data()+c.copies[i].offset,c.copies[i].size});
+      std::array<InlineCopy, 8> inline_copies{};
+      std::vector<InlineCopy> overflow_copies;
+      std::span<const InlineCopy> copies;
+      if (c.copy_count <= inline_copies.size()) {
+        for (uint32_t i = 0; i < c.copy_count; ++i)
+          inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size};
+        copies = std::span<const InlineCopy>(inline_copies.data(), c.copy_count);
+      } else {
+        overflow_copies.reserve(c.copy_count);
+        for (uint32_t i = 0; i < c.copy_count; ++i)
+          overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size});
+        copies = overflow_copies;
+      }
       DrawResult result;auto dir=fast_path&&!retain_all?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
       if(!fast_path||retain_all)std::filesystem::create_directories(dir);
       auto depth_ctrl=rg::draw_state::GetNormalizedDepthControl(registers);
@@ -886,10 +966,20 @@ fragment half4 light_fragment(float4 position [[position]],
     }
     for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="multiple render targets unsupported";return false;}
     if(c.surfaces[4] && (c.surfaces[4].format()!=0 || c.surfaces[4].msaa()>2)){error="depth attachment format/MSAA unsupported";return false;}
-    std::vector<InlineCopy> copies;
-    for(uint32_t i=0;i<c.copy_count;++i){
-      if(uint64_t(c.copies[i].offset)+c.copies[i].size>c.data.size()){error="captured inline copy bounds invalid";return false;}
-      copies.push_back({c.copies[i].address,c.data.data()+c.copies[i].offset,c.copies[i].size});
+    std::array<InlineCopy, 8> inline_copies{};
+    std::vector<InlineCopy> overflow_copies;
+    std::span<const InlineCopy> copies;
+    if (c.copy_count <= inline_copies.size()) {
+      for (uint32_t i = 0; i < c.copy_count; ++i) {
+        inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size};
+      }
+      copies = std::span<const InlineCopy>(inline_copies.data(), c.copy_count);
+    } else {
+      overflow_copies.reserve(c.copy_count);
+      for (uint32_t i = 0; i < c.copy_count; ++i) {
+        overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size});
+      }
+      copies = overflow_copies;
     }
     DrawResult result;
     auto dir=fast_path&&!retain_all&&!capture?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
@@ -901,7 +991,7 @@ fragment half4 light_fragment(float4 position [[position]],
     const uint64_t ps_hash = c.programs[1]->hash;
     bool is_deferred_point_light = false;
     if (fast_path && !retain_all && draw_scale > 1 && depth_tex &&
-        GetNativeMetalSettings().half_res_lights.Get() &&
+        cached_half_res_lights &&
         s0.width >= 640 && s0.height >= 360 && target.sampleCount == 1) {
       if (ps_hash == 0xcb6752c391db721fULL || ps_hash == 0x3cc2a52f0a5cb063ULL) {
         is_deferred_point_light = true;
@@ -996,9 +1086,20 @@ fragment half4 light_fragment(float4 position [[position]],
     return s;
   }
   id<MTLTexture> Existing(GuestSurface s) {
-    s=TiledSurface(s);
-    auto it=targets.find(Key{s.surface_info,s.info,s.width,s.height,s.depth,SurfaceScale(s)});
-    return it==targets.end()?nil:it->second.texture;
+    if (!s) return nil;
+    auto& cache = s.depth ? last_depth_target_ : last_color_target_;
+    if (cache.texture && cache.surface_info == s.surface_info && cache.info == s.info &&
+        cache.width == s.width && cache.height == s.height && cache.depth == s.depth &&
+        cache.tiled == tiled && (!tiled || (cache.tile_w == width && cache.tile_h == height))) {
+      return cache.texture;
+    }
+    const GuestSurface raw = s;
+    s = TiledSurface(s);
+    auto it = targets.find(Key{s.surface_info,s.info,s.width,s.height,s.depth,SurfaceScale(s)});
+    if (it == targets.end()) return nil;
+    cache = {raw.surface_info, raw.info, raw.width, raw.height, raw.depth,
+             tiled, width, height, it->second.texture};
+    return it->second.texture;
   }
   bool ResolveColor(const Command& c,std::string& error) {
     ++submission.texture_fetch_generation;
@@ -1621,7 +1722,10 @@ fragment half4 light_fragment(float4 position [[position]],
                             s.depth ? "D32F_S8" : "RGBA8Unorm", target_note);
     TargetEntry entry{};
     entry.texture = texture;
-    targets.emplace(key, std::move(entry)); return texture;
+    targets.emplace(key, std::move(entry));
+    if (s.depth) last_depth_target_.texture = nil;
+    else last_color_target_.texture = nil;
+    return texture;
   }
   bool Complete(id<MTLCommandBuffer> command,std::string& error) {
     return FinishBatchCommand(command,error);
@@ -2244,6 +2348,7 @@ GuestExecutor::~GuestExecutor() {
     impl_->deferred_clears.MaterializeAll(ClearMaterializeReason::kShutdownOrReset, error);
     impl_->deferred_clears.SetMaterializeCallback({});
     impl_->submission.Drain(error);
+    impl_->DrainAutoreleasePool();
   }
   impl_.reset();
 }
@@ -2347,7 +2452,7 @@ void GuestExecutor::SetGuestWriter(GuestWriter writer) { impl_->writer=std::move
 void GuestExecutor::SetGuestDirectWriter(DirectWriter writer) { impl_->direct_writer=std::move(writer); }
 void GuestExecutor::SetGpuInterruptDispatcher(GpuInterruptDispatcher dispatcher) { impl_->gpu_interrupt_dispatcher=std::move(dispatcher); }
 void GuestExecutor::SetVblankCounterSource(const std::atomic<uint32_t>* counter) { impl_->vblank_counter=counter; }
-void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;}
+void GuestExecutor::SetRetainAllEvidence(bool all){impl_->retain_all=all;impl_->RefreshFrameSettings();}
 void GuestExecutor::SetPresenter(AddressTranslator translator,Presenter presenter){impl_->translator=std::move(translator);impl_->presenter=std::move(presenter);}
 void GuestExecutor::SetFastPath(bool fp){impl_->fast_path=fp;impl_->RefreshFrameSettings();}
 bool GuestExecutor::SetRenderScale(uint32_t scale,std::string& error){
@@ -2411,7 +2516,20 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       if (enabled) tracker.OnExecuteExit(timing::Clock::now(), is_present);
     }
   } gap_guard(impl_->gap_tracker, c.type == Command::Type::kPresent, trace_enabled);
-  @autoreleasepool {
+  impl_->EnsureAutoreleasePool();
+  bool ok = false;
+  struct PoolGuard {
+    Impl* impl;
+    bool& ok_ref;
+    bool is_present;
+    ~PoolGuard() {
+      if (!impl->fast_path || impl->retain_all || !ok_ref || is_present ||
+          ++impl->autorelease_pool_commands >= 128) {
+        impl->DrainAutoreleasePool();
+      }
+    }
+  } pool_guard{impl_.get(), ok, c.type == Command::Type::kPresent};
+  {
     error.clear();
     MetalDeferredClearTracker::SetActiveTracker(&impl_->deferred_clears);
     MetalGpuCensus::encoding_frame_id = impl_->timing_frame;
@@ -2428,9 +2546,8 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
     SubmissionScope submission(impl_->fast_path&&!impl_->retain_all?&impl_->submission:nullptr);
     timing::Metric kind=c.type==Command::Type::kDraw?timing::Draw:c.type==Command::Type::kClear?timing::Clear:c.type==Command::Type::kResolve?timing::Resolve:c.type==Command::Type::kPresent?timing::Present:timing::OtherCommand;
     timing::Scope operation(kind);
-    bool ok=false;
     if (impl_->fast_path && !impl_->retain_all &&
-        GetNativeMetalSettings().scene_probe_frame.Get() == UINT32_MAX && !impl_->failed) {
+        impl_->cached_scene_probe_frame == UINT32_MAX && !impl_->failed) {
       if(!impl_->device)error="guest executor uninitialized";
       else if(impl_->render_scale>1&&(!impl_->fast_path||impl_->retain_all))error="scaled rendering requires GPU fast path";
       else ok=impl_->Run(c,error);
@@ -2447,7 +2564,7 @@ bool GuestExecutor::Execute(const Command& c,std::string& error) {
       operation.Stop();
       ++impl_->sequence;
       if(!ok||c.type==Command::Type::kPresent){
-        if (GetNativeMetalSettings().capture_gameplay_frame.Get())
+        if (impl_->cached_capture_gameplay_frame)
           impl_->AdvanceGpuCapture(ok && c.type==Command::Type::kPresent,impl_->frame_timing.calls[timing::Draw]);
         if (impl_->census && impl_->census->IsEnabled()) {
           impl_->census->EndFrame(impl_->timing_frame);

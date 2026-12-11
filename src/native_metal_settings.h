@@ -56,7 +56,7 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[App] Persistent disk cache for converted Metal shader libraries (empty = ~/Library/Caches/Papaya/metal_shaders)");
 
   // --- [App / Perf Plumbing] (internal Metal submission/memory/resolve optimizations) ---
-  REX_SETTING(rex::u32, pacing_depth, 2,
+  REX_SETTING(rex::u32, pacing_depth, 3,
               "[Perf] Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
   REX_SETTING(bool, private_guest_textures, true,
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");

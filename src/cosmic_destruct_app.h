@@ -704,13 +704,15 @@ class CosmicDestructApp : public rex::app::TitleApp {
         const bool vsync_enabled = ReadBoolSetting("gpu.vsync", true);
         const auto vsync_period = vsync_enabled
             ? std::chrono::nanoseconds(static_cast<int64_t>(1e9 / refresh_hz))
-            : std::chrono::nanoseconds(1'000'000);  // 1 ms (1000 Hz) when gpu.vsync=false, matching Xenos
+            : std::chrono::nanoseconds(static_cast<int64_t>(1e9 / std::max(refresh_hz, 240.0)));
         auto thread = interrupts->StartHostThread(
             "Metal VSync", [this, interrupts, phys_base, vsync_period](std::stop_token stop) {
               auto next_vblank = std::chrono::steady_clock::now() + vsync_period;
+              std::vector<cosmic::metal::GuestExecutor::SyncAction> actions;
+              actions.reserve(64);
               while (metal_vsync_running_.load(std::memory_order_acquire) &&
                      !stop.stop_requested()) {
-                std::vector<cosmic::metal::GuestExecutor::SyncAction> actions;
+                actions.clear();
                 {
                   std::unique_lock<std::mutex> lock(metal_irq_mutex_);
                   if (metal_pending_sync_actions_.empty()) {
@@ -843,7 +845,14 @@ class CosmicDestructApp : public rex::app::TitleApp {
             const bool fast_present = cosmic_settings_.metal_fast_path.Get() &&
                                       !cosmic_settings_.metal_guest_retain_all.Get();
             std::filesystem::path capture_root;
-            bool decode_oracle = metal_backend_.statistics().submitted <= 2;
+            static bool s_oracle_warmup_done = false;
+            bool decode_oracle = !s_oracle_warmup_done;
+            if (decode_oracle) {
+              if (metal_backend_.statistics().submitted > 2) {
+                s_oracle_warmup_done = true;
+                decode_oracle = false;
+              }
+            }
             if (!decode_oracle && !fast_present) {
               capture_root = GuestEvidenceDir();
               decode_oracle =
@@ -855,16 +864,22 @@ class CosmicDestructApp : public rex::app::TitleApp {
               uint32_t w = metal_backend_.width();
               uint32_t h = metal_backend_.height();
               if (w == 0 || h == 0) return true;
-              rex::gpu::GammaRamp ramp{};
-              std::array<uint32_t, 256> gamma{};
-              if (GetGraphics().GetGammaRamp(ramp)) {
-                std::copy(std::begin(ramp.table), std::end(ramp.table), gamma.begin());
-              } else {
+              static const std::array<uint32_t, 256> kLinearGamma = [] {
+                std::array<uint32_t, 256> t{};
                 for (uint32_t v = 0; v < 256; ++v) {
                   const uint32_t ten = (v * 1023u + 127u) / 255u;
-                  gamma[v] = (ten << 20) | (ten << 10) | ten;
+                  t[v] = (ten << 20) | (ten << 10) | ten;
                 }
+                return t;
+              }();
+              rex::gpu::GammaRamp ramp{};
+              std::array<uint32_t, 256> custom_gamma{};
+              const std::array<uint32_t, 256>* gamma_ptr = &kLinearGamma;
+              if (GetGraphics().GetGammaRamp(ramp)) {
+                std::copy(std::begin(ramp.table), std::end(ramp.table), custom_gamma.begin());
+                gamma_ptr = &custom_gamma;
               }
+              const std::array<uint32_t, 256>& gamma = *gamma_ptr;
               float scale = std::min(float(w) / front.width, float(h) / front.height);
               uint32_t rect_w = uint32_t(float(front.width) * scale);
               uint32_t rect_h = uint32_t(float(front.height) * scale);
@@ -880,23 +895,33 @@ class CosmicDestructApp : public rex::app::TitleApp {
               cosmic::metal::TemporalInputs temporal_inputs{};
               const bool has_temporal = metal_guest_.GetTemporalInputs(temporal_inputs);
               const uint32_t capture_idx = cosmic_settings_.capture_frame_index.Get();
-              const std::string capture_path_str = cosmic_settings_.capture_frame_path.Get();
-              const uint64_t next_present = metal_backend_.statistics().submitted + 1;
+              std::string capture_path_str;
               std::filesystem::path capture_file;
-              if (capture_idx > 0 && !capture_path_str.empty() && next_present == capture_idx &&
-                  !capture_armed_.load(std::memory_order_acquire)) {
-                capture_file = std::filesystem::path(capture_path_str);
-                if (!capture_file.parent_path().empty()) {
-                  std::error_code ec;
-                  std::filesystem::create_directories(capture_file.parent_path(), ec);
+              if (capture_idx > 0) {
+                capture_path_str = cosmic_settings_.capture_frame_path.Get();
+                if (!capture_path_str.empty() &&
+                    metal_backend_.statistics().submitted + 1 == capture_idx &&
+                    !capture_armed_.load(std::memory_order_acquire)) {
+                  capture_file = std::filesystem::path(capture_path_str);
+                  if (!capture_file.parent_path().empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(capture_file.parent_path(), ec);
+                  }
                 }
               }
               const double fmv_min_duration =
                   (metal_guest_.LastFrameWasFmv() && capture_file.empty()) ? 0.0315 : 0.0;
-              auto result = metal_backend_.PresentQuad(
-                  fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox, bgra,
-                  capture_file, error, &front, front_texture, guest_frame,
-                  has_temporal ? &temporal_inputs : nullptr, fmv_min_duration);
+              const bool use_async_present =
+                  front_texture != nullptr && capture_file.empty() && !has_temporal &&
+                  metal_backend_.IsPacedAsyncPresent();
+              auto result = use_async_present
+                  ? metal_backend_.PresentQuadAsync(
+                        front.width, front.height, front.swizzle, gamma, letterbox,
+                        front_texture, guest_frame, fmv_min_duration, error)
+                  : metal_backend_.PresentQuad(
+                        fallback_rgba, front.width, front.height, front.swizzle, gamma, letterbox,
+                        bgra, capture_file, error, &front, front_texture, guest_frame,
+                        has_temporal ? &temporal_inputs : nullptr, fmv_min_duration);
               if (result == cosmic::metal::SubmitResult::submitted) {
                 displayed = true;
                 GetGraphics().ReportFrame();
@@ -921,7 +946,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
                   }
                 }
               }
-              if (capture_armed_.load(std::memory_order_acquire) &&
+              if (capture_idx > 0 && capture_armed_.load(std::memory_order_acquire) &&
                   !capture_logged_.load(std::memory_order_acquire) && !capture_path_str.empty()) {
                 (void)metal_backend_.Poll();
                 std::error_code ec;
@@ -931,7 +956,7 @@ class CosmicDestructApp : public rex::app::TitleApp {
                               capture_path_str);
                 }
               }
-              const auto display = metal_backend_.displayMetrics(1.0);
+              const auto display = metal_backend_.displayMetrics(1.0, false);
               metal_guest_.SetDisplayStats(display.fps, display.frame_time_ms, display.presented,
                                            display.coalesced, display.last_interval_ms);
               static std::atomic<uint64_t> presents_seen{0};

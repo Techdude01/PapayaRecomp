@@ -84,6 +84,12 @@ class Backend {
   // as the lifecycle probe; no clear is encoded on this path.
   SubmitResult PresentPixels(std::span<const uint8_t> bgra,
                              const std::filesystem::path& capture, std::string& error);
+  bool IsPacedAsyncPresent() const;
+  SubmitResult PresentQuadAsync(uint32_t source_width, uint32_t source_height,
+                                uint32_t swizzle, const std::array<uint32_t, 256>& gamma,
+                                std::span<const float> letterbox_rect,
+                                void* front_texture, uint64_t guest_frame_id,
+                                double min_present_duration_s, std::string& error);
   SubmitResult PresentQuad(std::span<const uint8_t> rgba, uint32_t source_width,
                            uint32_t source_height, uint32_t swizzle,
                            const std::array<uint32_t,256>& gamma,
@@ -101,7 +107,7 @@ class Backend {
   // Sliding-window displayed cadence over the last `window_seconds` of
   // presentedTime samples. Falls back to cumulative values when fewer than two
   // displayed frames exist.
-  DisplayMetrics displayMetrics(double window_seconds) const;
+  DisplayMetrics displayMetrics(double window_seconds, bool compute_percentiles = true) const;
   uint32_t width() const;
   uint32_t height() const;
   std::string device_name() const;
@@ -113,6 +119,15 @@ class Backend {
   bool Shutdown(std::string& error);
 
  private:
+  SubmitResult PresentQuadImpl(std::span<const uint8_t> rgba, uint32_t source_width,
+                               uint32_t source_height, uint32_t swizzle,
+                               const std::array<uint32_t,256>& gamma,
+                               std::span<const float> letterbox_rect,
+                               std::span<const uint8_t> expected_bgra,
+                               const std::filesystem::path& capture, std::string& error,
+                               const FrontBuffer* raw_front, void* front_texture,
+                               uint64_t guest_frame_id, const TemporalInputs* temporal,
+                               double min_present_duration_s);
   SubmitResult Submit(uint32_t rgba, std::span<const uint8_t> bgra,
                       const std::filesystem::path& capture, std::string& error);
   struct Impl;

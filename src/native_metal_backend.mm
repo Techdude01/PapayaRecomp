@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <utility>
 #include <cstring>
 #include <algorithm>
@@ -180,6 +181,37 @@ struct Backend::Impl {
   std::mutex slot_mutex;  // Serializes PresentQuad (consumer thread) with Poll/Resize/Shutdown (main thread).
   std::shared_ptr<Bookkeeping> book = std::make_shared<Bookkeeping>();
   std::array<Slot, kSlotCount> slots{};
+  std::array<bool, kSlotCount> slot_reserved{};
+  struct AsyncCopySlot {
+    id<MTLTexture> texture = nil;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    MTLPixelFormat format = MTLPixelFormatInvalid;
+    bool in_use = false;
+  };
+  struct AsyncPresentJob {
+    size_t copy_slot = 0;
+    uint32_t source_width = 0;
+    uint32_t source_height = 0;
+    uint32_t swizzle = 0;
+    std::array<uint32_t, 256> gamma{};
+    std::array<float, 4> letterbox{};
+    uint64_t guest_frame_id = UINT64_MAX;
+    double min_present_duration_s = 0.0;
+  };
+  std::array<AsyncCopySlot, kSlotCount> async_copies{};
+  std::array<AsyncPresentJob, kSlotCount> async_queue{};
+  size_t async_head = 0;
+  size_t async_tail = 0;
+  size_t async_count = 0;
+  size_t async_next_copy = 0;
+  bool async_worker_running = false;
+  bool async_worker_stop = false;
+  bool async_job_active = false;
+  std::string async_last_error;
+  std::mutex async_mutex;
+  std::condition_variable async_cv;
+  std::thread async_worker;
   std::array<id<MTLTexture>, kSlotCount> present_sources{};
   std::array<id<MTLBuffer>, kSlotCount> present_raw{};
   std::array<id<MTLBuffer>, kSlotCount> readbacks{};
@@ -340,6 +372,31 @@ struct Backend::Impl {
     if (book->pacing_in_flight) --book->pacing_in_flight;
     book->cv.notify_all();
   }
+  void DrainAsyncWorker() {
+    std::unique_lock<std::mutex> lock(async_mutex);
+    if (!async_worker_running) return;
+    async_cv.wait(lock, [&] { return async_count == 0 && !async_job_active; });
+  }
+  void StopAsyncWorker() {
+    std::thread worker;
+    {
+      std::lock_guard<std::mutex> lock(async_mutex);
+      if (!async_worker_running) return;
+      async_worker_stop = true;
+      async_cv.notify_all();
+      worker = std::move(async_worker);
+      async_worker_running = false;
+    }
+    if (worker.joinable()) worker.join();
+    std::lock_guard<std::mutex> lock(async_mutex);
+    async_head = async_tail = async_count = async_next_copy = 0;
+    async_worker_stop = false;
+    async_job_active = false;
+    async_last_error.clear();
+    for (auto& c : async_copies) {
+      c = {};
+    }
+  }
 };
 
 Backend::Backend() : impl_(std::make_unique<Impl>()) {}
@@ -395,7 +452,7 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.maximumDrawableCount = kSlotCount;
-    layer.allowsNextDrawableTimeout = NO;  // Disable 1-second timeout (blocks if drawable pool is full; uncapped_present guards against blocking).
+    layer.allowsNextDrawableTimeout = NO;  // Disable 1-second timeout when vsync-paced.
     layer.presentsWithTransaction = NO;
     auto present_mode = REX_SETTINGS().Find("nxr.present_mode");
     // Keep displaySyncEnabled = YES for both "vsync" and "mailbox" (tear-free scanout;
@@ -409,6 +466,8 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     impl_->uncapped_present =
         (gpu_vsync.has_value() && gpu_vsync.value() &&
          gpu_vsync.value()->GetText() == "false");
+    layer.allowsNextDrawableTimeout =
+        (impl_->uncapped_present || immediate_present) ? YES : NO;
     layer.contentsScale = parent.window ? parent.window.backingScaleFactor : 1.0;
     layer.opaque = YES;
     layer.contentsGravity = kCAGravityResizeAspect;
@@ -495,6 +554,147 @@ SubmitResult Backend::PresentPixels(std::span<const uint8_t> bgra,
   return Submit(0,bgra,capture,error);
 }
 
+bool Backend::IsPacedAsyncPresent() const {
+  return impl_->initialized && !impl_->uncapped_present;
+}
+
+SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_height,
+                                       uint32_t swizzle, const std::array<uint32_t, 256>& gamma,
+                                       std::span<const float> letterbox_rect,
+                                       void* front_texture, uint64_t guest_frame_id,
+                                       double min_present_duration_s, std::string& error) {
+  if (!front_texture || !source_width || !source_height || letterbox_rect.size() != 4) {
+    error = "Native Metal PresentQuadAsync invalid source or letterbox";
+    return SubmitResult::error;
+  }
+  if (!impl_->initialized) {
+    error = "Native Metal PresentQuadAsync requires Initialize";
+    return SubmitResult::error;
+  }
+  @autoreleasepool {
+    id<MTLTexture> src_tex = (__bridge id<MTLTexture>)front_texture;
+    if (src_tex.width < source_width || src_tex.height < source_height ||
+        src_tex.pixelFormat != MTLPixelFormatRGBA8Unorm) {
+      error = "Native Metal presentation source texture invalid";
+      return SubmitResult::error;
+    }
+    size_t copy_idx = 0;
+    id<MTLTexture> dst_tex = nil;
+    {
+      std::unique_lock<std::mutex> lock(impl_->async_mutex);
+      if (!impl_->async_worker_running) {
+        impl_->async_worker_stop = false;
+        impl_->async_last_error.clear();
+        impl_->async_worker_running = true;
+        impl_->async_worker = std::thread([this]() {
+          for (;;) {
+            Impl::AsyncPresentJob job{};
+            id<MTLTexture> job_tex = nil;
+            {
+              std::unique_lock<std::mutex> wlock(impl_->async_mutex);
+              impl_->async_cv.wait(wlock, [&] {
+                return impl_->async_count > 0 || impl_->async_worker_stop;
+              });
+              if (impl_->async_count == 0 && impl_->async_worker_stop) break;
+              job = impl_->async_queue[impl_->async_head];
+              impl_->async_head = (impl_->async_head + 1) % kSlotCount;
+              --impl_->async_count;
+              impl_->async_job_active = true;
+              job_tex = impl_->async_copies[job.copy_slot].texture;
+            }
+            std::string job_error;
+            std::vector<uint8_t> dummy_bgra;
+            const SubmitResult res = PresentQuadImpl(
+                {}, job.source_width, job.source_height, job.swizzle, job.gamma,
+                job.letterbox, dummy_bgra, {}, job_error, nullptr,
+                (__bridge void*)job_tex, job.guest_frame_id, nullptr,
+                job.min_present_duration_s);
+            {
+              std::lock_guard<std::mutex> wlock(impl_->async_mutex);
+              impl_->async_copies[job.copy_slot].in_use = false;
+              impl_->async_job_active = false;
+              if (res == SubmitResult::error && impl_->async_last_error.empty()) {
+                impl_->async_last_error = job_error.empty() ? "async present failed" : job_error;
+              }
+            }
+            impl_->async_cv.notify_all();
+          }
+        });
+      }
+      copy_idx = impl_->async_next_copy;
+      impl_->async_next_copy = (impl_->async_next_copy + 1) % kSlotCount;
+      impl_->async_cv.wait(lock, [&] {
+        return (!impl_->async_copies[copy_idx].in_use && impl_->async_count < kSlotCount) ||
+               impl_->async_worker_stop || !impl_->async_last_error.empty();
+      });
+      if (!impl_->async_last_error.empty()) {
+        error = impl_->async_last_error;
+        return SubmitResult::error;
+      }
+      if (impl_->async_worker_stop) {
+        error = "Native Metal backend is shutting down";
+        return SubmitResult::error;
+      }
+      auto& slot_copy = impl_->async_copies[copy_idx];
+      const uint32_t w = uint32_t(src_tex.width);
+      const uint32_t h = uint32_t(src_tex.height);
+      const MTLPixelFormat fmt = src_tex.pixelFormat;
+      if (!slot_copy.texture || slot_copy.width != w || slot_copy.height != h ||
+          slot_copy.format != fmt) {
+        auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                     width:w
+                                                                    height:h
+                                                                 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        slot_copy.texture = [impl_->device newTextureWithDescriptor:td];
+        if (!slot_copy.texture) {
+          error = "Native Metal async present copy texture allocation failed";
+          return SubmitResult::error;
+        }
+        slot_copy.width = w;
+        slot_copy.height = h;
+        slot_copy.format = fmt;
+      }
+      dst_tex = slot_copy.texture;
+      id<MTLCommandBuffer> blit_cmd = [impl_->queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit = blit_cmd ? [blit_cmd blitCommandEncoder] : nil;
+      if (!blit) {
+        error = "Native Metal async present blit encoder failed";
+        return SubmitResult::error;
+      }
+      blit.label = @"Present.AsyncCopy";
+      [blit copyFromTexture:src_tex
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:dst_tex
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [blit endEncoding];
+      [blit_cmd commit];
+
+      slot_copy.in_use = true;
+      Impl::AsyncPresentJob job{};
+      job.copy_slot = copy_idx;
+      job.source_width = source_width;
+      job.source_height = source_height;
+      job.swizzle = swizzle;
+      job.gamma = gamma;
+      std::copy_n(letterbox_rect.data(), 4, job.letterbox.data());
+      job.guest_frame_id = guest_frame_id;
+      job.min_present_duration_s = min_present_duration_s;
+      impl_->async_queue[impl_->async_tail] = job;
+      impl_->async_tail = (impl_->async_tail + 1) % kSlotCount;
+      ++impl_->async_count;
+    }
+    impl_->async_cv.notify_one();
+    return SubmitResult::submitted;
+  }
+}
+
 SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source_width,
                                   uint32_t source_height, uint32_t swizzle,
                                   const std::array<uint32_t,256>& gamma,
@@ -505,6 +705,23 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
                                   void* front_texture, uint64_t guest_frame_id,
                                   const TemporalInputs* temporal,
                                   double min_present_duration_s) {
+  impl_->DrainAsyncWorker();
+  return PresentQuadImpl(rgba, source_width, source_height, swizzle, gamma,
+                         letterbox_rect, expected_bgra, capture, error,
+                         raw_front, front_texture, guest_frame_id, temporal,
+                         min_present_duration_s);
+}
+
+SubmitResult Backend::PresentQuadImpl(std::span<const uint8_t> rgba, uint32_t source_width,
+                                      uint32_t source_height, uint32_t swizzle,
+                                      const std::array<uint32_t,256>& gamma,
+                                      std::span<const float> letterbox_rect,
+                                      std::span<const uint8_t> expected_bgra,
+                                      const std::filesystem::path& capture, std::string& error,
+                                      const FrontBuffer* raw_front,
+                                      void* front_texture, uint64_t guest_frame_id,
+                                      const TemporalInputs* temporal,
+                                      double min_present_duration_s) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
       letterbox_rect.size()!=4 ||
       (!capture.empty() && !expected_bgra.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
@@ -526,10 +743,10 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
   if (!front_texture && ![NSThread isMainThread]) {
     __block SubmitResult dispatched_res = SubmitResult::error;
     dispatch_sync(dispatch_get_main_queue(), ^{
-      dispatched_res = this->PresentQuad(rgba, source_width, source_height, swizzle, gamma,
-                                         letterbox_rect, expected_bgra, capture, error,
-                                         raw_front, front_texture, guest_frame_id, temporal,
-                                         min_present_duration_s);
+      dispatched_res = this->PresentQuadImpl(rgba, source_width, source_height, swizzle, gamma,
+                                             letterbox_rect, expected_bgra, capture, error,
+                                             raw_front, front_texture, guest_frame_id, temporal,
+                                             min_present_duration_s);
     });
     return dispatched_res;
   }
@@ -555,29 +772,51 @@ SubmitResult Backend::PresentQuad(std::span<const uint8_t> rgba, uint32_t source
         return SubmitResult::error;
       }
     }
+    size_t index = 0;
+    CAMetalLayer* layer = nil;
+    {
+      std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
+      if (!impl_->initialized) {
+        error = "Native Metal PresentQuad requires Initialize";
+        return SubmitResult::error;
+      }
+      if (impl_->width == 0 || impl_->height == 0) return SubmitResult::suspended;
+      impl_->Retire();
+      while (index < kSlotCount && (impl_->slots[index].frame || impl_->slot_reserved[index])) ++index;
+      if (index == kSlotCount) {
+        { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_busy_slots; }
+        error = "Native Metal busy: three in-flight slots; call Poll to retire them";
+        return SubmitResult::busy;
+      }
+      impl_->slot_reserved[index] = true;
+      layer = impl_->layer;
+      const BOOL framebuffer_only = capture.empty();
+      if (layer.framebufferOnly != framebuffer_only)
+        layer.framebufferOnly = framebuffer_only;
+    }
+    struct SlotReserveGuard {
+      Impl* impl;
+      size_t index;
+      bool active = true;
+      ~SlotReserveGuard() {
+        if (active) {
+          std::lock_guard<std::mutex> slot_lock(impl->slot_mutex);
+          impl->slot_reserved[index] = false;
+        }
+      }
+    } reserve_guard{impl_.get(), index};
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (!drawable) {
+      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_no_drawable; }
+      error = "Native Metal nextDrawable unavailable; pump AppKit and retry";
+      return SubmitResult::busy;
+    }
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) {
       error = "Native Metal PresentQuad requires Initialize";
       return SubmitResult::error;
     }
     if (impl_->width == 0 || impl_->height == 0) return SubmitResult::suspended;
-    impl_->Retire();
-    size_t index = 0;
-    while (index < kSlotCount && impl_->slots[index].frame) ++index;
-    if (index == kSlotCount) {
-      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_busy_slots; }
-      error = "Native Metal busy: three in-flight slots; call Poll to retire them";
-      return SubmitResult::busy;
-    }
-    const BOOL framebuffer_only = capture.empty();
-    if (impl_->layer.framebufferOnly != framebuffer_only)
-      impl_->layer.framebufferOnly = framebuffer_only;
-    id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
-    if (!drawable) {
-      { std::lock_guard<std::mutex> lock(impl_->book->mutex); ++impl_->book->stats.dropped_no_drawable; }
-      error = "Native Metal nextDrawable unavailable; pump AppKit and retry";
-      return SubmitResult::busy;
-    }
     id<MTLTexture> target_tex = drawable.texture;
     const uint32_t dst_w = uint32_t(target_tex.width);
     const uint32_t dst_h = uint32_t(target_tex.height);
@@ -1132,6 +1371,8 @@ kernel void build_temporal_inputs_ms(
     slot.comparison_tolerance=1;
     slot.row_bytes = impl_->row_bytes;
     slot.frame = impl_->next_frame++;
+    impl_->slot_reserved[index] = false;
+    reserve_guard.active = false;
     const uint64_t frame = slot.frame;
     const std::shared_ptr<Bookkeeping> book = impl_->book;
     // The completion callback owns the pacing reservation from here on.
@@ -1155,11 +1396,6 @@ kernel void build_temporal_inputs_ms(
       }
     }
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-      if (paced) {
-        std::lock_guard<std::mutex> lock(book->mutex);
-        if (book->pacing_in_flight) --book->pacing_in_flight;
-        book->cv.notify_all();
-      }
       if (pres_record) {
         uint64_t start_ns = 0;
         uint64_t end_ns = 0;
@@ -1178,13 +1414,15 @@ kernel void build_temporal_inputs_ms(
       }
       {
         std::lock_guard<std::mutex> lock(book->mutex);
-        if (!book->active || book->generation != generation) return;
-        for (auto& record : book->records) {
-          if (record.frame == frame && !record.done) {
-            record.done = true;
-            ++book->stats.completed;
-            --book->pending_callbacks;
-            break;
+        if (paced && book->pacing_in_flight) --book->pacing_in_flight;
+        if (book->active && book->generation == generation) {
+          for (auto& record : book->records) {
+            if (record.frame == frame && !record.done) {
+              record.done = true;
+              ++book->stats.completed;
+              --book->pending_callbacks;
+              break;
+            }
           }
         }
       }
@@ -1237,6 +1475,7 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
                             const std::filesystem::path& capture,
                             std::string& error) {
   if (!OnMainThread(error)) return SubmitResult::error;
+  impl_->DrainAsyncWorker();
   @autoreleasepool {
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) {
@@ -1472,42 +1711,46 @@ Stats Backend::statistics() const {
   return impl_->book->stats;
 }
 
-DisplayMetrics Backend::displayMetrics(double window_seconds) const {
+DisplayMetrics Backend::displayMetrics(double window_seconds, bool compute_percentiles) const {
   DisplayMetrics out;
-  std::vector<double> times;
+  std::array<double, Bookkeeping::kPresentedRing> times{};
+  size_t count = 0;
   {
     std::lock_guard<std::mutex> lock(impl_->book->mutex);
     out.presented = impl_->book->stats.presented;
     out.coalesced = impl_->book->stats.coalesced_presents;
     out.last_presented_time = impl_->book->stats.last_presented_time;
     const auto& ring = impl_->book->presented_times;
-    const size_t count = impl_->book->presented_count;
+    count = impl_->book->presented_count;
     const size_t start = (impl_->book->presented_next + ring.size() - count) % ring.size();
-    times.reserve(count);
-    for (size_t i = 0; i < count; ++i) times.push_back(ring[(start + i) % ring.size()]);
+    for (size_t i = 0; i < count; ++i) times[i] = ring[(start + i) % ring.size()];
   }
-  if (times.size() < 2) return out;
-  out.last_interval_ms = (times.back() - times[times.size() - 2]) * 1000.0;
+  if (count < 2) return out;
+  out.last_interval_ms = (times[count - 1] - times[count - 2]) * 1000.0;
   // Ring is chronological; keep only samples inside the window ending at the
   // most recent displayed frame.
-  const double cutoff = times.back() - std::max(0.0, window_seconds);
+  const double cutoff = times[count - 1] - std::max(0.0, window_seconds);
   size_t first = 0;
-  while (first + 1 < times.size() && times[first] < cutoff) ++first;
-  std::vector<double> deltas_ms;
-  deltas_ms.reserve(times.size() - first);
-  for (size_t i = first + 1; i < times.size(); ++i) {
-    const double delta = (times[i] - times[i - 1]) * 1000.0;
-    if (delta > 0.0) deltas_ms.push_back(delta);
-  }
-  if (deltas_ms.empty()) return out;
+  while (first + 1 < count && times[first] < cutoff) ++first;
+  std::array<double, Bookkeeping::kPresentedRing> deltas_ms{};
+  size_t delta_count = 0;
   double sum = 0.0;
-  for (double d : deltas_ms) sum += d;
-  out.samples = deltas_ms.size();
-  out.frame_time_ms = sum / double(deltas_ms.size());
+  for (size_t i = first + 1; i < count; ++i) {
+    const double delta = (times[i] - times[i - 1]) * 1000.0;
+    if (delta > 0.0) {
+      deltas_ms[delta_count++] = delta;
+      sum += delta;
+    }
+  }
+  if (delta_count == 0) return out;
+  out.samples = delta_count;
+  out.frame_time_ms = sum / double(delta_count);
   out.fps = out.frame_time_ms > 0.0 ? 1000.0 / out.frame_time_ms : 0.0;
-  std::sort(deltas_ms.begin(), deltas_ms.end());
-  out.median_ms = deltas_ms[deltas_ms.size() / 2];
-  out.p99_ms = deltas_ms[size_t(0.99 * double(deltas_ms.size() - 1))];
+  if (compute_percentiles) {
+    std::sort(deltas_ms.begin(), deltas_ms.begin() + delta_count);
+    out.median_ms = deltas_ms[delta_count / 2];
+    out.p99_ms = deltas_ms[size_t(0.99 * double(delta_count - 1))];
+  }
   return out;
 }
 
@@ -1534,6 +1777,7 @@ std::string Backend::device_name() const {
 
 bool Backend::Shutdown(std::string& error) {
   if (!OnMainThread(error)) return false;
+  impl_->StopAsyncWorker();
   @autoreleasepool {
     std::lock_guard<std::mutex> slot_lock(impl_->slot_mutex);
     if (!impl_->initialized) return true;

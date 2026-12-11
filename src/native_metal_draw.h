@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <memory>
+#include <span>
 #include <rex/xenos/register.h>
 #include <rex/xenos/fetch.h>
 #include "native_metal_shader.h"
@@ -155,12 +156,12 @@ struct DrawResult {
 // targets in native_metal_scene_coverage_test, never guest presentation.
 bool ExecuteDraw(void* device,void* queue,void* target,const uint8_t* memory,
   const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
-  uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<ResolvedTexture>& resolved,const std::vector<InlineCopy>& copies,
+  uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<ResolvedTexture>& resolved,std::span<const InlineCopy> copies,
   const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,bool verify_pixels=true,void* depth=nullptr,uint32_t diagnostic_mode=0,uint32_t render_scale=1,bool downsample_gbuffer_linear=false);
 // Observed depth-only EDRAM mode: no PS, depth test off, stencil Always/Replace.
 bool ExecuteStencilDraw(void* device,void* queue,void* depth,const uint8_t* memory,
   const rex::xenos::RegisterFile& regs,uint64_t vertex_hash,const std::vector<uint32_t>& vertex,
-  uint64_t pixel_hash,const std::vector<uint32_t>& pixel,const std::vector<InlineCopy>& copies,
+  uint64_t pixel_hash,const std::vector<uint32_t>& pixel,std::span<const InlineCopy> copies,
   const std::filesystem::path& dir,DrawResult&,std::string&,bool evidence=true,uint32_t render_scale=1);
 bool LoadGuestTexture(void* device, const uint8_t* memory, const rex::xenos::TextureFetch& fetch,
   const std::vector<ResolvedTexture>& resolved, const std::filesystem::path& dir, void*& out_texture,

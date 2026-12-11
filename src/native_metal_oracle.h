@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -139,7 +140,7 @@ class OracleHarness {
                           const rex::xenos::RegisterFile& regs,
                           const uint8_t* guest_memory,
                           const std::vector<ResolvedTexture>& resolved,
-                          const std::vector<InlineCopy>& copies,
+                          std::span<const InlineCopy> copies,
                           const DrawResult& result, bool capture,
                           const std::filesystem::path& draw_dir,
                           uint32_t render_scale, std::string& error) const;

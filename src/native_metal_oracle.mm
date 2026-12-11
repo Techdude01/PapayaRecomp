@@ -629,7 +629,7 @@ bool OracleHarness::EvaluateSceneProbe(
     const std::filesystem::path& directory, uint64_t sequence, void* device_ptr, void* queue_ptr,
     void* target_ptr, void* depth_tex_ptr, const native_x_renderer::Command& c,
     const rex::xenos::RegisterFile& regs, const uint8_t* guest_memory,
-    const std::vector<ResolvedTexture>& resolved, const std::vector<InlineCopy>& copies,
+    const std::vector<ResolvedTexture>& resolved, std::span<const InlineCopy> copies,
     const DrawResult& result, bool capture, const std::filesystem::path& draw_dir,
     uint32_t render_scale, std::string& error) const {
   auto device = (__bridge id<MTLDevice>)device_ptr;

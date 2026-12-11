@@ -190,9 +190,24 @@ struct SubmissionBatch {
     }
   };
 
+  struct FrameSettings {
+    bool upscale_audit_enabled = false;
+    bool texture_dump_dir_empty = true;
+    bool hd_pack_sync = false;
+    bool private_guest_textures = true;
+    bool trust_dxt_write_watch = true;
+    bool r8_upscale = true;
+    bool memory_optimizations = false;
+    bool half_pixel_offset = true;
+    bool capture_gameplay_frame = false;
+    uint32_t anisotropy = 16;
+  };
+  FrameSettings frame_settings;
+
   struct EncoderState {
-    id<MTLRenderPipelineState> pipeline = nil;
-    id<MTLDepthStencilState> dss = nil;
+    // State caches own these objects for the life of the process.
+    __unsafe_unretained id<MTLRenderPipelineState> pipeline = nil;
+    __unsafe_unretained id<MTLDepthStencilState> dss = nil;
     bool has_dss = false;
     uint32_t stencil_ref_front = UINT32_MAX;
     uint32_t stencil_ref_back = UINT32_MAX;
@@ -212,7 +227,8 @@ struct SubmissionBatch {
     bool has_fill_mode = false;
     id<MTLBuffer> bound_root = nil;
     size_t bound_root_offset = SIZE_MAX;
-    id<MTLBuffer> bound_views = nil;
+    // The active submission owns the vertex buffer.
+    __unsafe_unretained id<MTLBuffer> bound_views = nil;
     id<MTLBuffer> bound_samplers = nil;
     bool has_base_resources = false;
     id<MTLBuffer> bound_base_shared = nil;
@@ -222,10 +238,15 @@ struct SubmissionBatch {
 
     std::array<const void*, 32> bound_ps_textures{}, bound_vs_textures{};
     std::array<const void*, 16> bound_ps_samplers{}, bound_vs_samplers{};
-    uint64_t bound_vs_sys_hash = 0, bound_ps_sys_hash = 0;
-    bool has_vs_sys_hash = false, has_ps_sys_hash = false;
-
-    DeclaredResidency residency;
+    alignas(16) std::array<uint8_t, 336> bound_vs_sys{}, bound_ps_sys{};
+    bool has_vs_sys = false, has_ps_sys = false;
+    std::array<uint8_t, 4096> bound_vfb{}, bound_pfb{};
+    size_t bound_vfb_size = 0, bound_pfb_size = 0;
+    std::array<uint8_t, 768> bound_vs_fetches{}, bound_ps_fetches{};
+    size_t bound_vs_fetches_size = 0;
+    bool has_ps_fetches = false;
+    std::array<uint8_t, 160> bound_vs_bl{}, bound_ps_bl{};
+    bool has_vs_bl = false, has_ps_bl = false;
 
     void Reset() {
       pipeline = nil;
@@ -242,7 +263,12 @@ struct SubmissionBatch {
       bound_vs_textures.fill(nullptr);
       bound_ps_samplers.fill(nullptr);
       bound_vs_samplers.fill(nullptr);
-      has_vs_sys_hash = has_ps_sys_hash = false;
+      has_vs_sys = has_ps_sys = false;
+      bound_vfb_size = 0;
+      bound_pfb_size = 0;
+      bound_vs_fetches_size = 0;
+      has_ps_fetches = false;
+      has_vs_bl = has_ps_bl = false;
       has_depth_bias = false;
       has_fill_mode = false;
       bound_root = nil;
@@ -254,7 +280,6 @@ struct SubmissionBatch {
       bound_base_constants = nil;
       bound_views_offset = SIZE_MAX;
       bound_samplers_offset = SIZE_MAX;
-      residency.Reset();
     }
   };
 
