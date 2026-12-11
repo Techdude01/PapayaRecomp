@@ -11,12 +11,13 @@ Measured in-game on Apple M3 Pro (`t=[60,92)s` steady gameplay window vs full re
 | --- | ---: | ---: | ---: | ---: | --- |
 | 720p native | 240 | 240 | 250.3 / 231.4 | 193.9 | `6a54a6` |
 | 1080p native | 240 | 180 | 189.4 / 179.1 | 152.5 | `af1c42` |
-| 1440p native | 180 | 120 | 133.0 / 126.8 | 126.9 | `1b4b4b` |
+| 1440p native | 180 | 120–180 | 157.3 / 156.0 | 152.8 | `935678` |
 | 4K MetalFX Spatial (`1080p -> 4K`) | 120 | 120 | 123.0 / 119.5 | 101.5 | `f22de2` |
 | 4K native | 60 | 60 | 60.8 / 59.7 | 54.0 | `c776da` |
 
 ### Bandwidth & Standalone Profile Baseline (`docs/BENCHMARKING.md`)
-- **Accepted 1440p @ 180 Hz profile:** `metal-native-1440p-bandwidth` (~8.13 ms mean interval / ~123 guest FPS on `heavy-scene-title-hold`).
+- **Latest 1440p @ 180 Hz Amazon standalone baseline (`2026-12-10`, `74f5850` / `935678`):** `metal-native-1440p-standalone` with Direct Xenos-to-MSL + ThinLTO/PGO: `6.545 ms` full replay mean (`152.8` guest FPS), `6.069 ms` heavy mean (`164.8 FPS` via `metal-ab`; `>=1200`-draw section averages `157.3` guest / `156.0` displayed FPS, `158.0` median displayed). Earlier `e483498` (`9dbd91`) measured `6.002 ms` heavy mean / `6.588 ms` full replay mean.
+- **Historical accepted 1440p @ 180 Hz profile (`2026-11-20`):** `metal-native-1440p-bandwidth` (~8.13 ms mean interval / ~123 guest FPS on `heavy-scene-title-hold`).
 - **Acceptance threshold:** `>= 0.05 ms` matched mean frame-interval gain (never accept/reject sub-0.2 ms deltas from a single unmatched run due to ±0.8 ms run-to-run drift).
 
 ---

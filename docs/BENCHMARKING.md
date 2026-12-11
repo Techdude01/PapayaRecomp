@@ -4,7 +4,8 @@ Use `tools/run-game` / `tools/run-cvar` for benchmark runs, `tools/metal-ab` (or
 
 ## Active baseline (Native Metal 1440p @ 180 Hz)
 
-- **Accepted profile:** `metal-native-1440p-bandwidth` (accepted 2026-11-20: compact resolves, full-clear attachment discards, native 320×180 offscreen targets; ~8.13 ms mean interval / ~123 guest FPS on `heavy-scene-title-hold`).
+- **Latest standalone 1440p @ 180 Hz Amazon baseline (`2026-12-10`):** `metal-native-1440p-standalone` on ThinLTO/PGO (`935678`, commit `74f5850`: `6.069 ms` heavy mean / `6.545 ms` full replay mean, `152.8` full / `157.3` heavy guest FPS; prior `9dbd91` `6.002 ms` heavy mean).
+- **Historical accepted profile (`2026-11-20`):** `metal-native-1440p-bandwidth` (compact resolves, full-clear attachment discards, native 320×180 offscreen targets; ~8.13 ms mean interval / ~123 guest FPS on `heavy-scene-title-hold`).
 - **Post-Step 3 control profile:** `metal-native-1440p-direct-resolve`.
 - **Acceptance threshold:** **≥ 0.05 ms** matched mean frame-interval gain, backed by correctness, stability, and gross visual health checks (supersedes older 1 ms / 3 ms Vulkan thresholds for this series).
 - **Run-to-run variance:** Unchanged full-replay runs can drift by up to ±0.8 ms across sessions. Never accept or reject sub-0.2 ms deltas from a single unmatched run; use matched pairs with cooldown.

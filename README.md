@@ -52,7 +52,7 @@ Want to build from source or try dev builds? See [docs/BUILDING.md](docs/BUILDIN
 
 ## Performance
 
-On an Apple M3 Pro, *Cosmic Destruction* runs at **4K 120 FPS** (MetalFX Spatial), **1440p 120+ FPS**, and **720p 240 FPS** using the Native Metal backend.
+On an Apple M3 Pro, *Cosmic Destruction* runs at **4K 120 FPS** (MetalFX Spatial), **1440p 150+ FPS**, and **720p 240 FPS** using the Native Metal backend.
 
 <details>
 <summary>M3 Pro benchmark breakdown</summary>
@@ -63,7 +63,7 @@ Measured in-game on an M3 Pro using the Native Metal backend:
 | --- | --- | ---: | ---: |
 | 720p native | 60 / 120 / 180 / 240 | 240 FPS | ~250 FPS (~231 displayed) |
 | 1080p native | 60 / 120 / 180 / 240 | 180 FPS | ~189 FPS (~179 displayed) |
-| 1440p native | 60 / 120 / 180 / 240 | 120 FPS | ~138-140 FPS (~127+ displayed) |
+| 1440p native | 60 / 120 / 180 / 240 | 120–180 FPS | ~157–160 FPS (~156+ displayed) |
 | 4K (MetalFX Spatial) | 60 / 120 | 120 FPS | ~123 FPS (~120 displayed) |
 | 4K native | 60 | 60 FPS | ~61 FPS (~60 displayed) |
 

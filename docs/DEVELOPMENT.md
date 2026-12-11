@@ -48,9 +48,11 @@ These are selected Native Metal diagnostic replays on an Apple M3 Pro using ReXG
 | --- | ---: | ---: | ---: | ---: | --- |
 | 720p native | 240 | 240 | 250.3 / 231.4 | 193.9 | `6a54a6` |
 | 1080p native | 240 | 180 | 189.4 / 179.1 | 152.5 | `af1c42` |
-| 1440p native | 180 | 120 | 133.0 / 126.8 | 126.9 | `1b4b4b` |
+| 1440p native | 180 | 120–180 | 157.3 / 156.0 | 152.8 | `935678` |
 | 4K MetalFX Spatial | 120 | 120 | 123.0 / 119.5 | 101.5 | `f22de2` |
 | 4K native | 60 | 60 | 60.8 / 59.7 | 54.0 | `c776da` |
+
+The `1440p native` row (`935678`, commit `74f5850`) uses the ThinLTO/PGO `metal-native-1440p-standalone` Amazon trace (`1,512` draws/frame heavy section; `158.0` median displayed FPS, `6.069 ms` heavy mean); the other rows reflect earlier saved captures on their listed targets.
 
 The launcher exposes 30, 60, 120, 180, and 240 FPS on native 720p, 1080p, and 1440p. At 4K, the maximum selectable target is 60 FPS in native mode and 120 FPS with MetalFX Spatial. The current 4K MetalFX default renders at 1080p before upscaling to 4K. A target indicates the guest setting, and actual cadence varies by scene and settings.
 
