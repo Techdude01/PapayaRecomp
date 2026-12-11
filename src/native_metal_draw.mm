@@ -1710,10 +1710,11 @@ struct PipelineKey {
 static_assert(std::has_unique_object_representations_v<PipelineKey>);
 struct PipelineKeyHash {
   size_t operator()(const PipelineKey& k) const noexcept {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
+    static_assert(sizeof(PipelineKey) % sizeof(uint64_t) == 0);
+    const uint64_t* w = reinterpret_cast<const uint64_t*>(&k);
     uint64_t h = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < sizeof(PipelineKey); ++i) {
-      h ^= p[i];
+    for (size_t i = 0; i < sizeof(PipelineKey) / sizeof(uint64_t); ++i) {
+      h ^= w[i] + 0x9e3779b97f4a7c15ULL;
       h *= 0x100000001b3ULL;
     }
     return static_cast<size_t>(h);
@@ -1730,20 +1731,26 @@ const void* GetGuestPipeline(id<MTLDevice> d, const PipelineKey& pso_key,
     PipelineKey key{};
     void* ptr = nullptr;
   };
-  static thread_local std::array<LocalPsoSlot, 64> s_tls_pso{};
-  static thread_local size_t last_slot = 0;
-  const auto& previous = s_tls_pso[last_slot];
-  const bool previous_hit = previous.ptr && previous.key == pso_key;
-  const size_t pso_hash = previous_hit ? previous.hash : PipelineKeyHash{}(pso_key);
-  last_slot = pso_hash & 63;
-  auto& tls_slot = s_tls_pso[last_slot];
-  if (previous_hit || (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key)) {
+  static thread_local std::array<LocalPsoSlot, 256> s_tls_pso{};
+  static thread_local std::array<size_t, 4> s_recent{{0, 0, 0, 0}};
+  static thread_local size_t s_recent_next = 0;
+  for (const size_t slot : s_recent) {
+    const auto& recent = s_tls_pso[slot & 255];
+    if (recent.ptr && recent.key == pso_key) return recent.ptr;
+  }
+  const size_t pso_hash = PipelineKeyHash{}(pso_key);
+  auto& tls_slot = s_tls_pso[pso_hash & 255];
+  if (tls_slot.ptr && tls_slot.hash == pso_hash && tls_slot.key == pso_key) {
+    s_recent[s_recent_next & 3] = pso_hash & 255;
+    ++s_recent_next;
     return tls_slot.ptr;
   } else {
     std::lock_guard<std::mutex> lock(s_pso_mutex);
     auto it = s_pipeline_cache.find(pso_key);
     if (it != s_pipeline_cache.end()) {
       tls_slot = {pso_hash, pso_key, (__bridge void*)it->second};
+      s_recent[s_recent_next & 3] = pso_hash & 255;
+      ++s_recent_next;
       return tls_slot.ptr;
     }
   }
@@ -2137,6 +2144,31 @@ bool DecodeDmaIndexData(void* dst, const void* src, size_t count, bool is16,
   }
   auto* out = static_cast<uint32_t*>(dst);
   const auto* in_bytes = static_cast<const uint8_t*>(src);
+  if (((uintptr_t)in_bytes & 3) == 0) {
+    const uint32_t* in32 = reinterpret_cast<const uint32_t*>(in_bytes);
+    switch (swap) {
+      case x::Endian::kNone:
+        for (size_t i = 0; i < count; ++i) out[i] = in32[i] & x::kVertexIndexMask;
+        return true;
+      case x::Endian::k8in16:
+        for (size_t i = 0; i < count; ++i) {
+          const uint32_t v = in32[i];
+          out[i] = (((v << 8) & 0xFF00FF00u) | ((v >> 8) & 0x00FF00FFu)) & x::kVertexIndexMask;
+        }
+        return true;
+      case x::Endian::k8in32:
+        for (size_t i = 0; i < count; ++i) out[i] = __builtin_bswap32(in32[i]) & x::kVertexIndexMask;
+        return true;
+      case x::Endian::k16in32:
+        for (size_t i = 0; i < count; ++i) {
+          const uint32_t v = in32[i];
+          out[i] = ((v >> 16) | (v << 16)) & x::kVertexIndexMask;
+        }
+        return true;
+      default:
+        break;
+    }
+  }
   switch (swap) {
     case x::Endian::kNone:
       for (size_t i = 0; i < count; ++i) {
