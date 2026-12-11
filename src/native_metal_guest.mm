@@ -2272,8 +2272,24 @@ fragment half4 light_fragment(float4 position [[position]],
                         r.submit_id, r.seq_val, r.progress_val, r.native_publish, guest_wb_seq);
           }
         };
-        // Encoding a draw is not a completion boundary. Standalone and hybrid
-        // submissions both retire on the queue that consumed the guest data.
+        if (gpu_interrupt_dispatcher && delay_us == 0) {
+          // Standalone: the executor runs commands in FIFO order, so by the
+          // time this retirement is processed the segment's guest data has
+          // already been encoded into (and copied to) Metal staging. Publish
+          // at this commit boundary instead of GPU completion: the guest
+          // thread is the sole producer of new segments, so completion-based
+          // publication collapses the pipeline to depth 1 (encode -> park ->
+          // GPU -> wake) and the GPU starves during every encode gap, which
+          // shows up as a large frame-time tail once GPU work per segment
+          // grows (4K). True completion is still enforced where the guest
+          // actually synchronizes: DrainSubmissions (sync_gpu / Synchronize /
+          // BlockUntilIdle) waits on the queue, and staging-slot reuse in
+          // Prepare waits on the retired command buffer. Hybrid mode (no
+          // dispatcher) keeps completion-based retirement below.
+          if (r.seq_val != 0) RecordCommittedRetirementSeq(r.seq_val);
+          on_gpu_complete(true, static_cast<uint32_t>(MTLCommandBufferStatusCompleted));
+          return true;
+        }
         if (submission.command) {
           if (present_commands >= 16) {
             // Coalesce all draws + retirements into the frame's single MTLCommandBuffer.
