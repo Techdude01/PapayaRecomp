@@ -39,6 +39,12 @@ int main() {
     x.r6.u64 = n & 2 ? 4 : 1;
     x.r4.u64 = rng() % (257 - x.r6.u32);
     x.r5.u64 = 16 * (rng() % 1020);
+    // Exercise exact aliases and every aligned partial overlap in both banks.
+    if (n < 28) {
+      using D = cosmic_destruct::Ben10DeviceOffsets;
+      const auto bank = n & 1 ? D::kVsFloatConstants : D::kPsFloatConstants;
+      x.r5.u64 = x.r3.u32 + bank + 16 * x.r4.u32 + 16 * (n / 4 - 3);
+    }
     x.r7.u64 = (uint64_t(rng()) << 32) | rng();
     x.ctr.u64 = rng();
     memset(x.v62.u8, 55, 16);

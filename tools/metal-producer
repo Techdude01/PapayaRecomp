@@ -1,0 +1,82 @@
+#!/usr/bin/env -S uv run --no-project python
+"""Attribute sampled Main XThread CPU time from an xctrace time-profile XML export."""
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import xml.etree.ElementTree as ET
+
+
+def category(stack, hooks):
+    # Walk leaf first. Each sample belongs to one bucket even when a hook
+    # calls the original guest function, which in turn calls another hook.
+    for name in stack:
+        if "CommandQueue::Publish" in name:
+            return "Queue publication"
+        if "CommandQueue::" in name:
+            return "Other queue operations"
+        if "StateTracker::ScanPackets" in name:
+            return "Packet scan"
+        if "StateTracker::" in name:
+            return "State gathering and updates"
+        if "native_x_renderer::" in name:
+            return "NativeX hooks and capture"
+        if name in ("sub_824868B8", "sub_82481B50", "__imp__sub_82481B50"):
+            return "Fence / timeout helpers"
+        if name in hooks:
+            return "D3D wrappers (includes inlined code)"
+        if name.startswith(("sub_", "__imp__sub_", "__save", "__rest")):
+            return "Recompiled guest"
+    return "Other or unresolved"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("xml", type=Path)
+    parser.add_argument("--start", type=float, default=0, help="seconds from trace start")
+    parser.add_argument("--end", type=float, default=float("inf"), help="exclusive, seconds")
+    args = parser.parse_args()
+    source = Path(__file__).resolve().parents[1] / "src/native_x_renderer_ben10.cpp"
+    hooks = {"sub_" + addr for addr in re.findall(
+        r"^#define PAPAYA_ADDR_\w+ ([0-9A-F]{8})$", source.read_text(), re.M)}
+    root = ET.parse(args.xml)
+    ids = {x.get("id"): x for x in root.iter() if "id" in x.attrib}
+
+    def resolve(x):
+        return ids[x.get("ref")] if "ref" in x.attrib else x
+
+    totals, leaves, threads = Counter(), Counter(), set()
+    samples = 0
+    for node in root.iter("node"):
+        schema = node.find("schema")
+        if schema is None or schema.get("name") != "time-profile":
+            continue
+        for row in node.iter("row"):
+            fields = {x.tag: resolve(x) for x in row}
+            thread = fields["thread"].get("fmt", "")
+            if not thread.startswith("Main XThread"):
+                continue
+            t = int(fields["sample-time"].text) / 1e9
+            if not args.start <= t < args.end:
+                continue
+            threads.add(thread)
+            bt = fields.get("tagged-backtrace", ())
+            stack = [resolve(x).get("name", "?") for x in bt if x.tag == "frame"]
+            weight = int(fields["weight"].text)
+            totals[category(stack, hooks)] += weight
+            leaves[stack[0] if stack else "?"] += weight
+            samples += 1
+    if len(threads) != 1 or not totals.total():
+        parser.error("expected one sampled Main XThread in this time window")
+    print(f"{samples} samples, {totals.total()/1e6:.1f} weighted ms, {threads.pop()}")
+    for label, weight in totals.most_common():
+        print(f"{100*weight/totals.total():5.1f}% {weight/1e6:7.1f} ms  {label}")
+    if not totals["Queue publication"]:
+        print("No distinct Publish samples. Inlined publication cannot be separated.")
+    print("Top leaves")
+    for name, weight in leaves.most_common(8):
+        print(f"{100*weight/totals.total():5.1f}%  {name[:80]}")
+
+
+if __name__ == "__main__":
+    main()

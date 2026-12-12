@@ -203,7 +203,7 @@ void Run(NSView* parent, NSView* sentinel) {
   CAMetalLayer* layer = (CAMetalLayer*)child.layer;
   Require(layer.device != nil && layer.pixelFormat == MTLPixelFormatBGRA8Unorm &&
                layer.framebufferOnly && layer.maximumDrawableCount == 3 &&
-              !layer.allowsNextDrawableTimeout && !layer.presentsWithTransaction,
+              layer.allowsNextDrawableTimeout && !layer.presentsWithTransaction,
           "incorrect native layer format/lifetime/timeout configuration");
   Require(parent.layer == original_layer && parent.wantsLayer == original_wants_layer,
           "Initialize changed the borrowed backing layer");
@@ -400,6 +400,8 @@ void Run(NSView* parent, NSView* sentinel) {
 
     Backend uncapped;
     Require(uncapped.Initialize(view, 67, 23, error), error);
+    // Let AppKit commit the new layer before timing the unpumped burst.
+    Pump(std::chrono::milliseconds(50));
     id<MTLDevice> dev = (__bridge id<MTLDevice>)uncapped.borrowed_device();
     auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                  width:67

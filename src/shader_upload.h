@@ -8,7 +8,7 @@ namespace cosmic_destruct {
 // Aligned single-vector and matrix cases of 8247AF40 / 8247B018.
 // Preserve the scratch registers as well as the device shadow and dirty bits.
 template <bool pixel>
-inline bool UploadConstants(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool UploadConstants(PPCContext& ctx, uint8_t* base) {
   using D = Ben10DeviceOffsets;
   constexpr uint32_t bank = pixel ? D::kPsFloatConstants : D::kVsFloatConstants;
   constexpr uint32_t dirty = pixel ? D::kPsConstantsDirty : D::kVsConstantsDirty;
@@ -30,21 +30,28 @@ inline bool UploadConstants(PPCContext& ctx, uint8_t* base) {
   auto load = [](const uint8_t* p, auto& reg) {
     auto v = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(p));
     simde_mm_store_si128(reinterpret_cast<simde__m128i*>(reg.u8), rex::ppc::simd::ToGuestByteOrder(v));
+    return v;
   };
-  load(from, ctx.v63);
+  auto store = [](uint8_t* p, simde__m128i v) {
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(p), v);
+  };
+  const auto first = load(from, ctx.v63);
   if (count == 4) {
-    load(from + 16, ctx.v62);
-    load(from + 32, ctx.v61);
-    load(from + 48, ctx.v60);
+    const auto second = load(from + 16, ctx.v62);
+    const auto third = load(from + 32, ctx.v61);
+    const auto fourth = load(from + 48, ctx.v60);
     ctx.v59 = ctx.v60;
-    std::memmove(to, from, 64);
+    store(to, first);
+    store(to + 16, second);
+    store(to + 32, third);
+    store(to + 48, fourth);
     ctx.r4.u64 = 64;
     ctx.r6.u64 = 32;
     ctx.r8.u64 = 48;
     ctx.r9.u64 = 0;
   } else {
     ctx.v62 = {};
-    std::memmove(to, from, 16);
+    store(to, first);
     ctx.r8.u64 = 128;
     ctx.r9.u64 = 1;
   }

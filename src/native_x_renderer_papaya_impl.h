@@ -240,7 +240,7 @@ using cosmic_destruct::ReadGuestU32;
 
 // Only Cosmic Destruction has verified register and shadow layouts for these setters.
 template <::native_x_renderer::Call call>
-static inline bool TryConstantUpload(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] static inline bool TryConstantUpload(PPCContext& ctx, uint8_t* base) {
 #if defined(PAPAYA_FAST_CONSTANT_UPLOAD)
   using Call = ::native_x_renderer::Call;
   static_assert(call == Call::kSetVertexShaderConstantF || call == Call::kSetPixelShaderConstantF);
@@ -250,18 +250,12 @@ static inline bool TryConstantUpload(PPCContext& ctx, uint8_t* base) {
 #endif
 }
 
-// Fast-path for pure shadow-only D3D setters (SetVertexShaderConstantF, SetPixelShaderConstantF)
-// that never write PM4 packets or call any sub-function. Skips NXR hooks unless trace/observer is on.
+// Keep setter instrumentation out of ThinLTO's inlined upload
+// sites. Pass both flags through so the decision uses one snapshot per call.
 #define BEN10_NXR_PURE_SHADOW_HOOK(address, call_id, telemetry_counter, on_enter_action) \
   REX_EXTERN(PAPAYA_IMP_SUB(address));                                                   \
-  REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                    \
-    const bool full_track = ::native_x_renderer::detail::g_track_shadow_setters;         \
-    const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);            \
-    if (!full_track && !telem_active) [[likely]] {                                       \
-      if (TryConstantUpload<::native_x_renderer::Call::k##call_id>(ctx, base)) return;   \
-      PAPAYA_IMP_SUB(address)(ctx, base);                                                \
-      return;                                                                            \
-    }                                                                                    \
+  [[gnu::noinline]] static void Tracked##call_id(PPCContext& ctx, uint8_t* base,         \
+                                                 bool full_track, bool telem_active) {    \
     if (telem_active) {                                                                  \
       uint64_t count = telemetry_counter.fetch_add(1, std::memory_order_relaxed);        \
       on_enter_action;                                                                   \
@@ -275,6 +269,16 @@ static inline bool TryConstantUpload(PPCContext& ctx, uint8_t* base) {
       ::native_x_renderer::detail::Leave(::native_x_renderer::Call::k##call_id, ctx, base); \
       --g_nxr_hook_depth;                                                                \
     }                                                                                    \
+  }                                                                                       \
+  REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                     \
+    const bool full_track = ::native_x_renderer::detail::g_track_shadow_setters;          \
+    const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);             \
+    if (!full_track && !telem_active) [[likely]] {                                        \
+      if (TryConstantUpload<::native_x_renderer::Call::k##call_id>(ctx, base)) return;    \
+      PAPAYA_IMP_SUB(address)(ctx, base);                                                 \
+      return;                                                                             \
+    }                                                                                     \
+    Tracked##call_id(ctx, base, full_track, telem_active);                               \
   }
 
 // Fast-path for D3D setters that write the device shadow and almost never emit PM4 packets.
