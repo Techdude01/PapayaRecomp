@@ -63,6 +63,18 @@ endif()
 rexglue_setup_target(cosmic_destruct)
 target_link_libraries(cosmic_destruct PRIVATE native_x_renderer)
 
+option(COSMIC_SHADER_UPLOAD_PROBE "Measure repeated guest shader constants" OFF)
+if(COSMIC_SHADER_UPLOAD_PROBE)
+    set_property(SOURCE src/native_x_renderer_ben10.cpp APPEND PROPERTY COMPILE_DEFINITIONS COSMIC_SHADER_UPLOAD_PROBE)
+endif()
+
+option(COSMIC_INDEXED_REGISTER_PROBE "Compare indexed register emissions against PM4 scans" OFF)
+if(COSMIC_INDEXED_REGISTER_PROBE)
+    target_sources(cosmic_destruct PRIVATE src/indexed_register_probe.cpp)
+    set_property(SOURCE "${NATIVEX_ROOT}/NativeXRenderer/src/state.cpp"
+        TARGET_DIRECTORY native_x_renderer APPEND PROPERTY COMPILE_DEFINITIONS NXR_REGISTER_PROBE)
+endif()
+
 if(APPLE)
     include(cmake/metal-live.cmake)
     target_sources(cosmic_metal_shader PRIVATE src/native_metal_depth_resolve.mm)

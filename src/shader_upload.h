@@ -5,6 +5,11 @@
 #include <rex/ppc/vmx.h>
 
 namespace cosmic_destruct {
+#ifdef COSMIC_SHADER_UPLOAD_PROBE
+void ObserveShaderUpload(const uint8_t* from, const uint8_t* to, uint32_t bytes,
+                         const uint8_t* dirty, uint64_t mask);
+#endif
+
 // Aligned single-vector and matrix cases of 8247AF40 / 8247B018.
 // Preserve the scratch registers as well as the device shadow and dirty bits.
 template <bool pixel>
@@ -25,6 +30,10 @@ template <bool pixel>
   const uint32_t offset = bank + 16 * index;
   auto* from = rex::memory::GuestPtr<const uint8_t*>(base, src);
   auto* to = rex::memory::GuestPtr<uint8_t*>(base, dev + offset);
+#ifdef COSMIC_SHADER_UPLOAD_PROBE
+  ObserveShaderUpload(from, to, uint32_t(count * 16),
+                      rex::memory::GuestPtr<const uint8_t*>(base, dev + dirty), ctx.r7.u64);
+#endif
   // The guest loads the entire group before storing it. Preserve that
   // ordering for overlapping ranges and reverse bytes only for VMX state.
   auto load = [](const uint8_t* p, auto& reg) {
