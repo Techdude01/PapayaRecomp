@@ -205,6 +205,9 @@ struct Backend::Impl {
   size_t async_tail = 0;
   size_t async_count = 0;
   size_t async_next_copy = 0;
+  size_t async_active_slot = kSlotCount;
+  size_t async_pending_slot = kSlotCount;
+  AsyncPresentJob async_pending_job{};
   bool async_worker_running = false;
   bool async_worker_stop = false;
   bool async_job_active = false;
@@ -375,7 +378,9 @@ struct Backend::Impl {
   bool DrainAsyncWorker(std::string& error) {
     std::unique_lock<std::mutex> lock(async_mutex);
     if (!async_worker_running) return true;
-    async_cv.wait(lock, [&] { return async_count == 0 && !async_job_active; });
+    async_cv.wait(lock, [&] {
+      return async_count == 0 && async_pending_slot == kSlotCount && !async_job_active;
+    });
     if (async_last_error.empty()) return true;
     error = async_last_error;
     return false;
@@ -393,6 +398,8 @@ struct Backend::Impl {
     if (worker.joinable()) worker.join();
     std::lock_guard<std::mutex> lock(async_mutex);
     async_head = async_tail = async_count = async_next_copy = 0;
+    async_active_slot = kSlotCount;
+    async_pending_slot = kSlotCount;
     async_worker_stop = false;
     async_job_active = false;
     for (auto& c : async_copies) {
@@ -578,6 +585,7 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
     }
     size_t copy_idx = 0;
     id<MTLTexture> dst_tex = nil;
+    bool superseded = false;
     {
       std::unique_lock<std::mutex> lock(impl_->async_mutex);
       if (impl_->async_worker_stop) {
@@ -595,12 +603,22 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
             {
               std::unique_lock<std::mutex> wlock(impl_->async_mutex);
               impl_->async_cv.wait(wlock, [&] {
-                return impl_->async_count > 0 || impl_->async_worker_stop;
+                return impl_->async_count > 0 || impl_->async_pending_slot != kSlotCount ||
+                       impl_->async_worker_stop;
               });
-              if (impl_->async_count == 0 && impl_->async_worker_stop) break;
-              job = impl_->async_queue[impl_->async_head];
-              impl_->async_head = (impl_->async_head + 1) % kSlotCount;
-              --impl_->async_count;
+              if (impl_->async_count == 0 && impl_->async_pending_slot == kSlotCount &&
+                  impl_->async_worker_stop) {
+                break;
+              }
+              if (impl_->async_pending_slot != kSlotCount) {
+                job = impl_->async_pending_job;
+                impl_->async_pending_slot = kSlotCount;
+              } else {
+                job = impl_->async_queue[impl_->async_head];
+                impl_->async_head = (impl_->async_head + 1) % kSlotCount;
+                --impl_->async_count;
+              }
+              impl_->async_active_slot = job.copy_slot;
               impl_->async_job_active = true;
               job_tex = impl_->async_copies[job.copy_slot].texture;
             }
@@ -614,6 +632,7 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
             {
               std::lock_guard<std::mutex> wlock(impl_->async_mutex);
               impl_->async_copies[job.copy_slot].in_use = false;
+              impl_->async_active_slot = kSlotCount;
               impl_->async_job_active = false;
               if (res == SubmitResult::error && impl_->async_last_error.empty()) {
                 impl_->async_last_error = job_error.empty() ? "async present failed" : job_error;
@@ -623,27 +642,37 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
           }
         });
       }
-      copy_idx = impl_->async_next_copy;
-      // Slots are returned in FIFO order, after the worker submits its read
-      // to the same Metal queue. Never overwrite a pending snapshot.
-      auto ready = [&] {
-        return !impl_->async_copies[copy_idx].in_use || impl_->async_worker_stop ||
-               !impl_->async_last_error.empty();
-      };
-      if (impl_->uncapped_present && !ready()) {
-        lock.unlock();
-        std::lock_guard book_lock(impl_->book->mutex);
-        ++impl_->book->stats.dropped_busy_slots;
-        return SubmitResult::busy;
-      }
-      impl_->async_cv.wait(lock, ready);
-      if (!impl_->async_last_error.empty()) {
-        error = impl_->async_last_error;
-        return SubmitResult::error;
-      }
-      if (impl_->async_worker_stop) {
-        error = "Native Metal backend is shutting down";
-        return SubmitResult::error;
+      if (impl_->uncapped_present) {
+        if (!impl_->async_last_error.empty()) {
+          error = impl_->async_last_error;
+          return SubmitResult::error;
+        }
+        // Latest-frame mailbox: kSlotCount == 3 guarantees a free slot distinct
+        // from async_active_slot and async_pending_slot so uncapped producers never block.
+        copy_idx = kSlotCount;
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (i != impl_->async_active_slot && i != impl_->async_pending_slot) {
+            copy_idx = i;
+            break;
+          }
+        }
+      } else {
+        copy_idx = impl_->async_next_copy;
+        // Slots are returned in FIFO order, after the worker submits its read
+        // to the same Metal queue. Never overwrite a pending snapshot.
+        auto ready = [&] {
+          return !impl_->async_copies[copy_idx].in_use || impl_->async_worker_stop ||
+                 !impl_->async_last_error.empty();
+        };
+        impl_->async_cv.wait(lock, ready);
+        if (!impl_->async_last_error.empty()) {
+          error = impl_->async_last_error;
+          return SubmitResult::error;
+        }
+        if (impl_->async_worker_stop) {
+          error = "Native Metal backend is shutting down";
+          return SubmitResult::error;
+        }
       }
       auto& slot_copy = impl_->async_copies[copy_idx];
       const uint32_t w = uint32_t(src_tex.width);
@@ -686,8 +715,6 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
       [blit endEncoding];
       [blit_cmd commit];
 
-      slot_copy.in_use = true;
-      impl_->async_next_copy = (copy_idx + 1) % kSlotCount;
       Impl::AsyncPresentJob job{};
       job.copy_slot = copy_idx;
       job.source_width = source_width;
@@ -697,9 +724,24 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
       std::copy_n(letterbox_rect.data(), 4, job.letterbox.data());
       job.guest_frame_id = guest_frame_id;
       job.min_present_duration_s = min_present_duration_s;
-      impl_->async_queue[impl_->async_tail] = job;
-      impl_->async_tail = (impl_->async_tail + 1) % kSlotCount;
-      ++impl_->async_count;
+      slot_copy.in_use = true;
+      if (impl_->uncapped_present) {
+        if (impl_->async_pending_slot != kSlotCount) {
+          impl_->async_copies[impl_->async_pending_slot].in_use = false;
+          superseded = true;
+        }
+        impl_->async_pending_slot = copy_idx;
+        impl_->async_pending_job = job;
+      } else {
+        impl_->async_next_copy = (copy_idx + 1) % kSlotCount;
+        impl_->async_queue[impl_->async_tail] = job;
+        impl_->async_tail = (impl_->async_tail + 1) % kSlotCount;
+        ++impl_->async_count;
+      }
+    }
+    if (superseded) {
+      std::lock_guard<std::mutex> book_lock(impl_->book->mutex);
+      ++impl_->book->stats.coalesced_presents;
     }
     impl_->async_cv.notify_one();
     return SubmitResult::submitted;

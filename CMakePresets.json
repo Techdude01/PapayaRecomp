@@ -177,7 +177,10 @@
             "name": "mac-arm64-release",
             "displayName": "macOS ARM64 Release",
             "inherits": "mac-arm64-base",
-            "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "COSMIC_ENABLE_THINLTO": "ON"
+            }
         },
         {
             "name": "mac-arm64-relwithdebinfo",
