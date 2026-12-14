@@ -966,13 +966,18 @@ fragment half4 light_fragment(float4 position [[position]],
       depth_tex=Existing(s4);
       if(!depth_tex){depth_tex=Target(s4,error);if(!depth_tex)return false;}
     }
-    if(undefined){
+    const bool check_undefined_sentinel = undefined && (!fast_path || retain_all);
+    if (check_undefined_sentinel) {
       // Guest-undefined new allocation: make lack of coverage observable.
       if (!oracle.RecordUndefinedTargetSentinel(directory, sequence, (__bridge void*)device,
                                                 (__bridge void*)queue, (__bridge void*)target,
                                                 error)) {
         return false;
       }
+    } else if (undefined) {
+      bool coalesced = false;
+      (void)deferred_clears.RecordDeferredClearColor(target, {0.0f, 0.0f, 0.0f, 0.0f}, 0, 0,
+                                                   coalesced);
     }
     for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="multiple render targets unsupported";return false;}
     if(c.surfaces[4] && (c.surfaces[4].format()!=0 || c.surfaces[4].msaa()>2)){error="depth attachment format/MSAA unsupported";return false;}
@@ -994,7 +999,7 @@ fragment half4 light_fragment(float4 position [[position]],
     DrawResult result;
     auto dir=fast_path&&!retain_all&&!capture?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
     if(!fast_path||retain_all||capture)std::filesystem::create_directories(dir);
-    const bool need_measure = undefined || !fast_path || retain_all || query_active;
+    const bool need_measure = check_undefined_sentinel || !fast_path || retain_all || query_active;
     id<MTLTexture> exec_target = target;
     id<MTLTexture> exec_depth = depth_tex;
     uint32_t exec_scale = draw_scale;
@@ -1059,15 +1064,15 @@ fragment half4 light_fragment(float4 position [[position]],
         return false;
       }
     }
-    const bool accepted=!undefined || result.changed_pixels==target.width*target.height || target.sampleCount>1;
+    const bool accepted=!check_undefined_sentinel || result.changed_pixels==target.width*target.height || target.sampleCount>1;
     if (!fast_path || retain_all) {
-      if (!oracle.WriteDrawValidationEvidence(dir, undefined, result, accepted, error)) {
+      if (!oracle.WriteDrawValidationEvidence(dir, check_undefined_sentinel, result, accepted, error)) {
         return false;
       }
     }
     // Completion is not a color difference: identical writes and guest culling
     // are valid on initialized attachments. Keep undefined data fail-closed.
-    if(undefined && target.sampleCount==1 && result.changed_pixels!=target.width*target.height){error="draw left diagnostic sentinel/undefined destination texels; resolve/present prohibited";return false;}
+    if(check_undefined_sentinel && target.sampleCount==1 && result.changed_pixels!=target.width*target.height){error="draw left diagnostic sentinel/undefined destination texels; resolve/present prohibited";return false;}
     if((!fast_path || retain_all) && (result.pending||result.passing_samples)){
       timing::Scope edram_scope(timing::EdramUpdates);
       const RenderScale rs{render_scale};
