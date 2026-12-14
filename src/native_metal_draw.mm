@@ -1,4 +1,5 @@
 #include "native_metal_draw.h"
+#include "native_metal_vertex_compare.h"
 #include "native_metal_msl_translator.h"
 #include "native_metal_recipes.h"
 #include "native_metal_scale.h"
@@ -32,6 +33,7 @@
 #include <fstream>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <type_traits>
@@ -245,6 +247,7 @@ struct CachedGuestTex {
   uint64_t hd_hash = 0;
   bool hd_replaced = false;
   bool hd_from_extra = false;
+  bool is_dxt = false;
 };
 
 struct TexKey {
@@ -468,6 +471,7 @@ void ClearGuestMemoryOwnership() {
 }
 
 static std::atomic<uint64_t> s_tex_cache_epoch{1};
+static std::atomic<uint64_t> s_dxt_cache_epoch{1};
 // 64 KiB page bitmap covering the 512 MiB guest physical address space (8192 pages = 1 KiB).
 // Lets InvalidateTextureCacheRange reject non-overlapping EDRAM resolves in O(1) without
 // locking s_tex_cache_mutex, scanning s_tex_cache, or bumping s_tex_cache_epoch.
@@ -503,6 +507,7 @@ void InvalidateTextureCacheRange(uint32_t address, uint32_t size) {
   if (size == 0) return;
   if (!AnyTexCachePageSet(address, size)) return;
   bool any_overlapped = false;
+  bool any_dxt_overlapped = false;
   {
     std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
     uint64_t write_start = address;
@@ -514,16 +519,21 @@ void InvalidateTextureCacheRange(uint32_t address, uint32_t size) {
         entry.last_verified_batch = UINT64_MAX;
         entry.watch_covers_writes = false;
         any_overlapped = true;
+        if (entry.is_dxt) any_dxt_overlapped = true;
       }
     }
   }
   if (any_overlapped) {
     s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   }
+  if (any_dxt_overlapped) {
+    s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void ClearTextureCache() {
   s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(s_tex_cache_mutex);
   s_tex_cache.clear();
   s_texture_views.fill({});
@@ -1057,6 +1067,7 @@ class HdPackAsyncLoader {
         if (became_ready) {
           // Wake DXT fast-path cache so cached non-HD entries upgrade on next draw.
           s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+          s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
@@ -1269,6 +1280,9 @@ bool TryUpgradeCachedEntryToHd(id<MTLDevice> d, id<MTLCommandQueue> upload_queue
   entry.hd_replaced = true;
   entry.hd_from_extra = ready.from_extra;
   s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  if (entry.is_dxt) {
+    s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+  }
   if (UpscaleAuditState::Enabled()) {
     auto& audit = UpscaleAuditState::Get();
     if (ready.from_extra) {
@@ -1671,20 +1685,29 @@ bool GuestTexture(id<MTLDevice> d,const uint8_t* memory,const x::TextureFetch& f
      out = private_texture;
    }
  }
+  const bool is_dxt = (fetch.format == x::TextureFormat::k_DXT1 ||
+                       fetch.format == x::TextureFormat::k_DXT4_5);
   if (it != s_tex_cache.end()) {
     RemoveTextureViews(it->second.texture);
     s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (is_dxt || it->second.is_dxt) {
+      s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
   } else if (s_tex_cache.size() >= 4096) {
     const auto oldest = std::min_element(s_tex_cache.begin(), s_tex_cache.end(),
         [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
     RemoveTextureViews(oldest->second.texture);
+    const bool oldest_was_dxt = oldest->second.is_dxt;
     s_tex_cache.erase(oldest);
     s_tex_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (is_dxt || oldest_was_dxt) {
+      s_dxt_cache_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   s_tex_cache.insert_or_assign(tkey, CachedGuestTex{
       out, levels, mem_hash, current_batch, session, ++s_texture_access,
       uint32_t(base_origin), base_extent, uint32_t(mip_origin), mip_extent,
-      watch_covers_writes, hd_content_hash, hd_replaced, hd_from_extra});
+      watch_covers_writes, hd_content_hash, hd_replaced, hd_from_extra, is_dxt});
   if (out_hd_replaced) *out_hd_replaced = hd_replaced;
   MarkTexCachePages(uint32_t(base_origin), base_extent);
   if (mip_extent) MarkTexCachePages(uint32_t(mip_origin), mip_extent);
@@ -2025,10 +2048,11 @@ static id<MTLTexture> DetilePendingPartialResolve(id<MTLDevice> device, id<MTLCo
   desc.storageMode = MTLStorageModePrivate;
   desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
   auto texture = [device newTextureWithDescriptor:desc];
-  auto guest = active_submission->GuestMemoryBuffer(device, memory);
+  uint32_t detile_offset = base;
+  auto guest = active_submission->GuestMemoryRangeBuffer(device, memory, base, extent, detile_offset);
   std::string error;
   if (!texture || !DetileGuestColor((__bridge void*)device, (__bridge void*)queue,
-                                     (__bridge void*)guest, base, (__bridge void*)offset_buffer,
+                                     (__bridge void*)guest, detile_offset, (__bridge void*)offset_buffer,
                                      (__bridge void*)texture, fetch.endianness == x::Endian::k8in32,
                                      error)) return nil;
   timing::CountAllocation();
@@ -2250,6 +2274,104 @@ id<MTLBuffer> DecodeDmaIndices(id<MTLDevice> d, const uint8_t* memory, const x::
   return buf;
 }
 namespace {
+constexpr size_t kVertexRingBytes = 32u << 20;
+
+bool UploadVertexStreams(id<MTLDevice> d, id<MTLBuffer> shared, const x::RegisterFile& regs,
+                         std::span<const uint8_t> slots, std::span<const InlineCopy> copies,
+                         std::array<size_t, 96>& vertex_ring_offsets,
+                         id<MTLBuffer> __strong& draw_shared, std::string& e) {
+   timing::Scope vertex_timing(timing::VertexCopy);
+   // Fetch descriptors are draw-local: relocate their addresses into a
+   // completion-fenced shared ring rather than blitting a guest address space.
+   auto& ring=active_submission->vertices[active_submission->batch_id%SubmissionBatch::kFrames];
+   if(!ring)ring=[d newBufferWithLength:kVertexRingBytes options:MTLResourceStorageModeShared];
+   draw_shared=ring;
+   if(!ring){e="batched vertex ring allocation failed";return false;}
+   auto* destination = static_cast<uint8_t*>(ring.contents);
+   const auto* source = static_cast<const uint8_t*>(shared.contents);
+   uint64_t previous_key = 0;
+   size_t previous_offset = 0;
+   for (uint32_t slot : slots) {
+     const auto fetch = regs.GetVertexFetch(slot);
+     const uint64_t address = uint64_t(fetch.address) * 4;
+     const uint64_t bytes = uint64_t(fetch.size) * 4;
+     const uint64_t key = (address << 32) | bytes;
+     // Adjacent fetch descriptors can use different formats over the same
+     // stream. The inline overlays and the snapshot are common to this draw.
+     if (key == previous_key) {
+       vertex_ring_offsets[slot] = previous_offset;
+       continue;
+     }
+     previous_key = key;
+     const bool has_inline_overlay = !copies.empty() && std::any_of(copies.begin(), copies.end(), [&](const InlineCopy& copy) {
+       const uint64_t start = copy.address & 0x1fffffffu;
+       return start < address + bytes && address < start + copy.size;
+     });
+     auto* entry = has_inline_overlay ? nullptr : active_submission->FindVertexUpload(key);
+     const bool reused_key = entry && entry->generation == active_submission->vertex_upload_gen;
+     uint64_t watch_epoch = 0;
+     bool watch_clean = false;
+     if (entry && bytes >= 4096 && active_submission->frame_settings.VertexWriteWatchEnabled()) {
+       const auto* arm_watch = active_submission->texture_write_watch;
+       if (arm_watch && *arm_watch) {
+         watch_clean = reused_key &&
+             active_submission->vertex_watch.Clean(address, bytes, entry->watch_epoch);
+         if (watch_clean) {
+           watch_epoch = active_submission->vertex_watch.Epoch();
+           if (timing::active) {
+             ++timing::active->counters.vertex_watch_clean;
+             timing::active->counters.vertex_watch_clean_bytes += bytes;
+           }
+         } else {
+           (*arm_watch)(address, bytes);
+           watch_epoch = active_submission->vertex_watch.Epoch();
+           if (timing::active) {
+             ++timing::active->counters.vertex_watch_armed;
+             if (reused_key && entry->watch_epoch) {
+               ++timing::active->counters.vertex_watch_invalidated;
+             }
+           }
+         }
+       }
+     }
+     // Raw host physical writes may bypass SDK notifications. Only a provider
+     // guaranteeing coverage for this whole range can authorize skipping bytes.
+     const auto& covers = active_submission->texture_write_coverage;
+     if (watch_clean && active_submission->frame_settings.vertex_write_watch_fast_path &&
+         !active_submission->frame_settings.vertex_write_watch_shadow &&
+         covers && covers(address, bytes)) {
+       entry->watch_epoch = watch_epoch;
+       if (timing::active) ++timing::active->counters.vertex_watch_skipped_compares;
+       vertex_ring_offsets[slot] = previous_offset = entry->offset;
+       continue;
+     }
+     const bool bytes_match = reused_key &&
+         VertexBytesEqual(source + address, destination + entry->offset, bytes);
+     if (watch_clean && !bytes_match && timing::active) {
+       ++timing::active->counters.vertex_watch_false_clean;
+     }
+     if (bytes_match) {
+       entry->watch_epoch = watch_epoch;
+       vertex_ring_offsets[slot] = previous_offset = entry->offset;
+       continue;
+     }
+     if (entry) {
+       *entry = {key, active_submission->vertex_offset,
+                 watch_clean ? 0 : watch_epoch, active_submission->vertex_upload_gen};
+     }
+     const size_t offset = active_submission->vertex_offset;
+     vertex_ring_offsets[slot] = previous_offset = offset;
+     std::memcpy(destination + offset, source + address, bytes);
+     for(const auto& copy:copies){
+       const uint64_t start=copy.address&0x1fffffff,end=start+copy.size;
+       const uint64_t lo=std::max(start,address),hi=std::min(end,address+bytes);
+       if(lo<hi)std::memcpy(destination + offset + lo - address,copy.data+lo-start,hi-lo);
+     }
+     active_submission->vertex_offset+=(bytes+255)&~size_t(255);
+   }
+   return true;
+}
+
 bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::RegisterFile& regs,uint64_t vh,const std::vector<uint32_t>& vs,uint64_t ph,const std::vector<uint32_t>& ps,const std::vector<ResolvedTexture>& resolved,std::span<const InlineCopy> copies,const std::filesystem::path& dir,DrawResult& result,std::string& e,bool debug_evidence,bool verify_pixels,void* dt_ptr,uint32_t diagnostic_mode,uint32_t render_scale,bool downsample_gbuffer_linear){
   const bool measure_samples=diagnostic_mode!=0,coverage_only=diagnostic_mode==2;
   const bool audit_enabled = active_submission
@@ -2540,17 +2662,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
  const bool planar = is_planar;
  bool defer_draw=active_submission && !verify_pixels && !debug_evidence && !measure_samples;
  if(timing::active){if(defer_draw)++timing::active->draws_deferred;else ++timing::active->draws_synchronous;}
- constexpr size_t kVertexRingBytes=32u<<20;
- std::array<uint8_t,96> vertex_slots;
- size_t vertex_slot_count = 0;
- for (uint32_t group = 0; group < 3; ++group) {
-   uint32_t bits = shaders.vertex_constants.vertex_fetch_bitmap[group];
-   while (bits != 0) {
-     vertex_slots[vertex_slot_count++] = uint8_t(group * 32 + std::countr_zero(bits));
-     bits &= bits - 1;
-   }
- }
- const auto active_vertex_slots = std::span(vertex_slots).first(vertex_slot_count);
+ const auto& active_vertex_slots = shaders.vertex_slots;
  std::array<size_t,96> vertex_ring_offsets;
  if(defer_draw){
    size_t required=0;
@@ -2608,7 +2720,12 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
                                     options:MTLResourceStorageModeShared];
  }
  uint32_t addr=0,w=0,h=0,sw=0;
- nlohmann::json guest_texture_json,plane_evidence;
+ static thread_local nlohmann::json s_unused_json;
+ std::optional<nlohmann::json> guest_texture_json_opt, plane_evidence_opt;
+ nlohmann::json& guest_texture_json =
+     debug_evidence ? guest_texture_json_opt.emplace() : s_unused_json;
+ nlohmann::json& plane_evidence =
+     (debug_evidence && planar) ? plane_evidence_opt.emplace() : s_unused_json;
 
  static std::unordered_map<void*,id<MTLTexture>> s_null_black;
  static void* s_last_null_dev = nullptr;
@@ -2651,23 +2768,13 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
    if(fetch.dimension!=x::DataDimension::k2DOrStacked||fetch.stacked){
      e="texture fetch outside supported 2D contract: fetch="+std::to_string(fetch_idx);return false;
    }
-   struct DxtFastSlot {
-     uint64_t epoch = 0;
-     uint64_t session = 0;
-     void* dev = nullptr;
-     std::array<uint32_t, 6> raw{};
-     id<MTLTexture> base = nil;
-     id<MTLTexture> view = nil;
-     bool hd_replaced = false;
-   };
-   static std::array<DxtFastSlot, 512> s_dxt_fast{};
    const bool can_batch_fast = !debug_evidence && !planar && active_submission && copies.empty() && !audit_enabled;
    const bool can_dxt_fast = !debug_evidence && !planar && active_submission &&
        trust_dxt_write_watch &&
        (fetch.format == x::TextureFormat::k_DXT1 || fetch.format == x::TextureFormat::k_DXT4_5);
    std::array<uint32_t, 6> raw_fetch{};
-   size_t dxt_slot_idx = 0;
-   uint64_t cur_epoch = 0;
+   SubmissionBatch::DxtSlot* dxt_slot = nullptr;
+   uint64_t cur_epoch = 0, dxt_epoch = 0;
    if (can_batch_fast || can_dxt_fast) {
      std::memcpy(raw_fetch.data(), &fetch, sizeof(raw_fetch));
      cur_epoch = s_tex_cache_epoch.load(std::memory_order_relaxed);
@@ -2691,15 +2798,22 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
      }
    }
    if (can_dxt_fast) {
-     uint64_t fh = raw_fetch[0] ^ (uint64_t(raw_fetch[1]) * 0x9e3779b97f4a7c15ull) ^
-                   (uint64_t(raw_fetch[2]) << 7) ^ (uint64_t(raw_fetch[3]) << 17) ^
-                   (uint64_t(raw_fetch[4]) << 27) ^ (uint64_t(raw_fetch[5]) << 37);
-     dxt_slot_idx = size_t((fh ^ (fh >> 16)) & 511u);
-     const auto& ds = s_dxt_fast[dxt_slot_idx];
-     if (ds.base && ds.view &&
-         ds.view.textureType == (shaders.is_msl ? MTLTextureType2D : MTLTextureType2DArray) &&
-         ds.epoch == cur_epoch && ds.session == active_submission->texture_cache_session &&
-         ds.dev == (__bridge void*)d && ds.raw == raw_fetch) {
+     dxt_epoch = s_dxt_cache_epoch.load(std::memory_order_relaxed);
+     // Include mip address and sampler words as well as base address. A
+     // masked low-bit index made whole groups of aligned fetches collide.
+     const uint64_t hash = XXH3_64bits(raw_fetch.data(), sizeof(raw_fetch));
+     bool hit = false;
+     dxt_slot = &active_submission->FindDxtSlot(hash, raw_fetch, dxt_epoch, (__bridge void*)d, hit);
+     if (timing::active) ++timing::active->counters.dxt_cache_lookups;
+     const auto& ds = *dxt_slot;
+     if (hit && ds.base && ds.view &&
+         ds.view.textureType == (shaders.is_msl ? MTLTextureType2D : MTLTextureType2DArray)) {
+       if (timing::active) {
+         ++timing::active->counters.dxt_cache_hits;
+         const auto& slots = active_submission->dxt_slots;
+         if (dxt_slot != &slots[hash & (slots.size() - 1)])
+           ++timing::active->counters.dxt_cache_collision_hits;
+       }
        timing::CountTextureVerificationHit();
        timing::CountTextureHit();
        if (ds.hd_replaced && fetch_idx < 32) hd_replaced_mask |= 1u << fetch_idx;
@@ -2865,7 +2979,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
    }
    out_base=base;out_view=resolved_view;
    // Cache verified batch-local texture fetches (including resolved render targets)
-   // within the current texture_fetch_generation; keep cross-batch s_dxt_fast DXT-only.
+   // within the current texture_fetch_generation; keep cross-batch reuse DXT-only.
    if (can_batch_fast && !partial_source && !detiled_fetches[fetch_idx]) {
      const bool this_scaled = source && source->render_scale > 1;
      active_submission->texture_fetch_cache[fetch_idx & 31u] = {
@@ -2873,17 +2987,15 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
          base, resolved_view, this_hd_replaced, this_scaled, this_bilinear_upsample,
          source != nullptr, shaders.is_msl, downsample_gbuffer_linear};
    }
-   if (can_dxt_fast && !source && !partial_source) {
-     s_dxt_fast[dxt_slot_idx] = {cur_epoch, active_submission->texture_cache_session,
-                                 (__bridge void*)d, raw_fetch,
-                                 base, resolved_view, this_hd_replaced};
+   if (dxt_slot && !source && !partial_source) {
+     *dxt_slot = {dxt_epoch, active_submission->texture_cache_session, (__bridge void*)d,
+                  raw_fetch, base, resolved_view, this_hd_replaced};
    }
    return true;
  };
 
- auto create_sampler = [&](const MslSamplerBinding& sb, bool& clamp_neg_lod, uint32_t* out_max_aniso = nullptr) -> __unsafe_unretained id<MTLSamplerState> {
+ auto create_sampler = [&](const MslSamplerBinding& sb, const x::TextureFetch& fetch, bool& clamp_neg_lod, uint32_t* out_max_aniso = nullptr) -> __unsafe_unretained id<MTLSamplerState> {
    clamp_neg_lod = false;
-   auto fetch=regs.GetTextureFetch(sb.fetch_constant);
    x::TextureFilter mag=sb.mag_filter==x::TextureFilter::kUseFetchConst?fetch.mag_filter:sb.mag_filter;
    x::TextureFilter min=sb.min_filter==x::TextureFilter::kUseFetchConst?fetch.min_filter:sb.min_filter;
    if (sb.fetch_constant < 32 && (bilinear_upsample_mask & (1u << sb.fetch_constant))) {
@@ -2935,6 +3047,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
      mip = x::TextureFilter::kLinear;
      clamp_neg_lod = true;
    }
+   if (out_max_aniso) *out_max_aniso = uint32_t(max_aniso);
    const uint64_t skey_bits =
        (uint64_t(uint32_t(mag) & 3u)) |
        (uint64_t(uint32_t(min) & 3u) << 2) |
@@ -2947,8 +3060,8 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
        (uint64_t(uint32_t(fetch.mip_min_level) & 15u) << 22) |
        (uint64_t(base_map ? 1u : 0u) << 26);
    struct SamplerFastSlot { void* dev = nullptr; uint64_t bits = 0; void* ptr = nullptr; };
-   static std::array<SamplerFastSlot, 64> s_sampler_fast{};
-   const size_t s_idx = size_t((skey_bits ^ (skey_bits >> 7) ^ (skey_bits >> 14)) & 63u);
+   static std::array<SamplerFastSlot, 256> s_sampler_fast{};
+   const size_t s_idx = size_t((skey_bits ^ (skey_bits >> 8) ^ (skey_bits >> 16)) & 255u);
    if (s_sampler_fast[s_idx].ptr && s_sampler_fast[s_idx].dev == (__bridge void*)d &&
        s_sampler_fast[s_idx].bits == skey_bits) {
      return (__bridge id<MTLSamplerState>)s_sampler_fast[s_idx].ptr;
@@ -2970,37 +3083,43 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
      samp=[d newSamplerStateWithDescriptor:sd];
      if(samp)s_sampler_cache.emplace(map_key, samp);
    }
-   if (out_max_aniso) *out_max_aniso = uint32_t(max_aniso);
    if (samp) s_sampler_fast[s_idx] = {(__bridge void*)d, skey_bits, (__bridge void*)samp};
    return samp;
  };
 
- // Populate pixel shader bindings (unretained: every texture/sampler is owned by a persistent cache or draw_keepalive)
- std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_ps_textures{};
- std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_ps_samplers{};
+ // Populate pixel shader bindings (unretained: every texture/sampler is owned by a persistent cache or draw_keepalive).
+ // Track valid slots via bitmasks so unpopulated slots need no upfront zeroing.
+ std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_ps_textures;
+ std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_ps_samplers;
  std::array<float, kMslMaxSamplerBindings> msl_ps_lod_bias{};
- std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_vs_textures{};
- std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_vs_samplers{};
- std::array<float, kMslMaxSamplerBindings> msl_vs_lod_bias{};
+ std::array<__unsafe_unretained id<MTLTexture>, kMslMaxTextureBindings> msl_vs_textures;
+ std::array<__unsafe_unretained id<MTLSamplerState>, kMslMaxSamplerBindings> msl_vs_samplers;
+ std::array<float, kMslMaxSamplerBindings> msl_vs_lod_bias;
+ uint32_t ps_tex_mask = 0, ps_samp_mask = 0, vs_tex_mask = 0, vs_samp_mask = 0;
 
  for (const auto& tb : pixel_textures) {
    __unsafe_unretained id<MTLTexture> base = nil, view = nil;
    if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
    if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
-     msl_ps_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
+     const id<MTLTexture> tex = tb.is_signed ? null_texture : view;
+     if (tex) {
+       msl_ps_textures[tb.bindless_descriptor_index] = tex;
+       ps_tex_mask |= uint32_t{1} << tb.bindless_descriptor_index;
+     }
    }
  }
  for (const auto& sb : pixel_samplers) {
    bool clamp_neg_lod = false;
    uint32_t max_aniso_used = 1;
-   __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, clamp_neg_lod, &max_aniso_used);
-   if (!samp) { e = "pixel sampler creation failed"; return false; }
    const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
+   __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, s_fetch, clamp_neg_lod, &max_aniso_used);
+   if (!samp) { e = "pixel sampler creation failed"; return false; }
    float bias = float(s_fetch.lod_bias) / 32.0f;
    if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
    if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
      msl_ps_samplers[sb.bindless_descriptor_index] = samp;
      msl_ps_lod_bias[sb.bindless_descriptor_index] = bias;
+     ps_samp_mask |= uint32_t{1} << sb.bindless_descriptor_index;
    }
    if (audit_enabled) {
      auto& audit = UpscaleAuditState::Get();
@@ -3032,18 +3151,27 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
    __unsafe_unretained id<MTLTexture> base = nil, view = nil;
    if (!load_texture_fetch(tb.fetch_constant, base, view)) return false;
    if (tb.bindless_descriptor_index < kMslMaxTextureBindings) {
-     msl_vs_textures[tb.bindless_descriptor_index] = tb.is_signed ? null_texture : view;
+     const id<MTLTexture> tex = tb.is_signed ? null_texture : view;
+     if (tex) {
+       msl_vs_textures[tb.bindless_descriptor_index] = tex;
+       vs_tex_mask |= uint32_t{1} << tb.bindless_descriptor_index;
+     }
    }
  }
- for (const auto& sb : shaders.vertex_samplers) {
-   bool clamp_neg_lod = false;
-   __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, clamp_neg_lod);
-   if (!samp) { e = "vertex sampler creation failed"; return false; }
-   float bias = float(regs.GetTextureFetch(sb.fetch_constant).lod_bias) / 32.0f;
-   if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
-   if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
-     msl_vs_samplers[sb.bindless_descriptor_index] = samp;
-     msl_vs_lod_bias[sb.bindless_descriptor_index] = bias;
+ if (!shaders.vertex_samplers.empty()) {
+   msl_vs_lod_bias.fill(0.0f);
+   for (const auto& sb : shaders.vertex_samplers) {
+     bool clamp_neg_lod = false;
+     const auto s_fetch = regs.GetTextureFetch(sb.fetch_constant);
+     __unsafe_unretained id<MTLSamplerState> samp = create_sampler(sb, s_fetch, clamp_neg_lod);
+     if (!samp) { e = "vertex sampler creation failed"; return false; }
+     float bias = float(s_fetch.lod_bias) / 32.0f;
+     if (clamp_neg_lod && bias < 0.0f) bias = 0.0f;
+     if (sb.bindless_descriptor_index < kMslMaxSamplerBindings) {
+       msl_vs_samplers[sb.bindless_descriptor_index] = samp;
+       msl_vs_lod_bias[sb.bindless_descriptor_index] = bias;
+       vs_samp_mask |= uint32_t{1} << sb.bindless_descriptor_index;
+     }
    }
  }
 
@@ -3212,7 +3340,6 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
        bound_w, bound_h});
  }
  sys_vp_timing.Stop();
- auto pack=[&](const rg::Shader::ConstantRegisterMap& m,uint32_t base,void* destination){auto* p=static_cast<uint8_t*>(destination);if(!m.float_count)std::memset(p,0,16);for(int b=0;b<4;++b){uint64_t bits=m.float_bitmap[b];while(bits){int i=__builtin_ctzll(bits);bits&=bits-1;std::memcpy(p,&regs[base+(b<<8)+(i<<2)],16);p+=16;}}};
  const size_t vfloat_size=16*std::max(1u,shaders.vertex_constants.float_count),pfloat_size=16*std::max(1u,shaders.pixel_constants.float_count);
  timing::Scope snapshot_timing(timing::GuestSnapshot);
  auto shared=GetSharedGuestMemoryBuffer(d, memory);
@@ -3220,15 +3347,18 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
  if(!shared){e="shared-memory buffer mapping failed";return false;}
  id<MTLBuffer> draw_shared = shared;
  auto cmd=BatchCommand(q,defer_draw);
- std::vector<std::pair<uint32_t, std::vector<uint8_t>>> original_words;
-  if(!defer_draw)for(auto& copy:copies){
+ std::unique_ptr<std::vector<std::pair<uint32_t, std::vector<uint8_t>>>> original_words;
+  if(!defer_draw && !copies.empty()){
+   original_words = std::make_unique<std::vector<std::pair<uint32_t, std::vector<uint8_t>>>>();
+   for(auto& copy:copies){
    uint32_t physical=copy.address&0x1fffffff;
    if(copy.data && copy.size && uint64_t(physical)+copy.size <= shared.length){
      std::vector<uint8_t> orig(copy.size);
      std::memcpy(orig.data(), (uint8_t*)shared.contents + physical, copy.size);
-     original_words.emplace_back(physical, std::move(orig));
+     original_words->emplace_back(physical, std::move(orig));
      std::memcpy((uint8_t*)shared.contents + physical, copy.data, copy.size);
    }
+  }
  }
   if(debug_evidence){
   nlohmann::json vertices=nlohmann::json::array();
@@ -3243,86 +3373,11 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
   }
   if(debug_evidence){std::ofstream meta(dir/"vertex-fetches.json");meta<<vertices.dump(2);meta.close();if(!meta){e="vertex fetch metadata write failed";return false;}}
  }
- nlohmann::json inline_json;
  for(auto& copy:copies){uint32_t physical=copy.address&0x1fffffff;if(!copy.data||!copy.size||uint64_t(physical)+copy.size>shared.length){e="inline copy outside guest physical memory";return false;}
-   if(debug_evidence)inline_json.push_back({{"address",physical},{"size",copy.size}});
-  if(debug_evidence)std::ofstream(dir/("inline-"+std::to_string(physical)+".bin"),std::ios::binary).write((const char*)copy.data,copy.size);}
+   if(debug_evidence)std::ofstream(dir/("inline-"+std::to_string(physical)+".bin"),std::ios::binary).write((const char*)copy.data,copy.size);}
  if(defer_draw){
-   timing::Scope vertex_timing(timing::VertexCopy);
-   // Fetch descriptors are draw-local: relocate their addresses into a
-   // completion-fenced shared ring rather than blitting a guest address space.
-   auto& ring=active_submission->vertices[active_submission->batch_id%SubmissionBatch::kFrames];
-   if(!ring)ring=[d newBufferWithLength:kVertexRingBytes options:MTLResourceStorageModeShared];
-   draw_shared=ring;
-   if(!ring){e="batched vertex ring allocation failed";return false;}
-   auto* destination = static_cast<uint8_t*>(ring.contents);
-   const auto* source = static_cast<const uint8_t*>(shared.contents);
-   for (uint32_t slot : active_vertex_slots) {
-     const auto fetch = regs.GetVertexFetch(slot);
-     const uint64_t address = uint64_t(fetch.address) * 4;
-     const uint64_t bytes = uint64_t(fetch.size) * 4;
-     const uint64_t key = (address << 32) | bytes;
-     const bool has_inline_overlay = !copies.empty() && std::any_of(copies.begin(), copies.end(), [&](const InlineCopy& copy) {
-       const uint64_t start = copy.address & 0x1fffffffu;
-       return start < address + bytes && address < start + copy.size;
-     });
-     auto* entry = has_inline_overlay ? nullptr : active_submission->FindVertexUpload(key);
-     const bool reused_key = entry && entry->generation == active_submission->vertex_upload_gen;
-     uint64_t watch_epoch = 0;
-     bool watch_clean = false;
-     if (entry && bytes >= 4096 && active_submission->frame_settings.VertexWriteWatchEnabled()) {
-       const auto* arm_watch = active_submission->texture_write_watch;
-       if (arm_watch && *arm_watch) {
-         watch_clean = reused_key &&
-             active_submission->VertexWatchClean(address, bytes, entry->watch_epoch);
-         if (watch_clean) {
-           watch_epoch = entry->watch_epoch;
-           if (timing::active) {
-             ++timing::active->counters.vertex_watch_clean;
-             timing::active->counters.vertex_watch_clean_bytes += bytes;
-           }
-         } else {
-           (*arm_watch)(address, bytes);
-           watch_epoch = active_submission->vertex_watch_epoch;
-           if (timing::active) {
-             ++timing::active->counters.vertex_watch_armed;
-             if (reused_key && entry->watch_epoch) {
-               ++timing::active->counters.vertex_watch_invalidated;
-             }
-           }
-         }
-       }
-     }
-     if (watch_clean && active_submission->frame_settings.vertex_write_watch_fast_path &&
-         !active_submission->frame_settings.vertex_write_watch_shadow) {
-       if (timing::active) ++timing::active->counters.vertex_watch_skipped_compares;
-       vertex_ring_offsets[slot] = entry->offset;
-       continue;
-     }
-     const bool bytes_match = reused_key &&
-         std::memcmp(source + address, destination + entry->offset, bytes) == 0;
-     if (watch_clean && !bytes_match && timing::active) {
-       ++timing::active->counters.vertex_watch_false_clean;
-     }
-     if (bytes_match) {
-       entry->watch_epoch = watch_epoch;
-       vertex_ring_offsets[slot] = entry->offset;
-       continue;
-     }
-     if (entry) {
-       *entry = {key, active_submission->vertex_offset,
-                 watch_clean ? 0 : watch_epoch, active_submission->vertex_upload_gen};
-     }
-     const size_t offset = active_submission->vertex_offset;
-     vertex_ring_offsets[slot] = offset;
-     std::memcpy(destination + offset, source + address, bytes);
-     for(const auto& copy:copies){
-       const uint64_t start=copy.address&0x1fffffff,end=start+copy.size;
-       const uint64_t lo=std::max(start,address),hi=std::min(end,address+bytes);
-       if(lo<hi)std::memcpy(destination + offset + lo - address,copy.data+lo-start,hi-lo);
-     }
-     active_submission->vertex_offset+=(bytes+255)&~size_t(255);
-   }
+   if (!UploadVertexStreams(d, shared, regs, active_vertex_slots, copies,
+                            vertex_ring_offsets, draw_shared, e)) return false;
  }
   id<MTLBuffer> visibility = defer_draw ? nil : [d newBufferWithLength:8 options:MTLResourceStorageModeShared];
  bool blend_on=!(blend.color_srcblend==x::BlendFactor::kOne&&blend.color_destblend==x::BlendFactor::kZero&&blend.color_comb_fcn==x::BlendOp::kAdd&&blend.alpha_srcblend==x::BlendFactor::kOne&&blend.alpha_destblend==x::BlendFactor::kZero&&blend.alpha_comb_fcn==x::BlendOp::kAdd);
@@ -3484,11 +3539,18 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
    }
  }
   {
-    MSLSystemConstants msl_vs_sys = sys;
-    pack_texture_constants(msl_vs_sys, shaders.vertex_textures);
-    std::memcpy(msl_vs_sys.lod_bias, msl_vs_lod_bias.data(), sizeof(msl_vs_sys.lod_bias));
-    alignas(16) uint8_t vfb_local[4096];
-    alignas(16) uint8_t pfb_local[4096];
+    const MSLSystemConstants* vs_sys_ptr = &sys;
+    MSLSystemConstants msl_vs_sys;
+    if (!shaders.vertex_textures.empty() || !shaders.vertex_samplers.empty()) {
+      msl_vs_sys = sys;
+      if (!shaders.vertex_textures.empty()) pack_texture_constants(msl_vs_sys, shaders.vertex_textures);
+      if (!shaders.vertex_samplers.empty()) {
+        std::memcpy(msl_vs_sys.lod_bias, msl_vs_lod_bias.data(), sizeof(msl_vs_sys.lod_bias));
+      }
+      vs_sys_ptr = &msl_vs_sys;
+    }
+    alignas(16) uint8_t vfb_scratch[4096];
+    alignas(16) uint8_t pfb_scratch[4096];
     alignas(16) uint8_t fetches_local[768];
     if (shaders.vertex_fetches_bytes) {
       std::memcpy(fetches_local, &regs[x::Register::SHADER_CONSTANT_FETCH_00_0],
@@ -3503,21 +3565,16 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
       }
     }
     auto* es = can_dedup ? &active_submission->encoder_state : nullptr;
-    if (es) static_assert(sizeof(msl_vs_sys) == sizeof(es->bound_vs_sys));
+    if (es) static_assert(sizeof(*vs_sys_ptr) == sizeof(es->bound_vs_sys));
     if (!es || !es->has_vs_sys ||
-        std::memcmp(es->bound_vs_sys.data(), &msl_vs_sys, sizeof(msl_vs_sys)) != 0) {
-      [enc setVertexBytes:&msl_vs_sys length:sizeof(msl_vs_sys) atIndex:0];
+        std::memcmp(es->bound_vs_sys.data(), vs_sys_ptr, sizeof(*vs_sys_ptr)) != 0) {
+      [enc setVertexBytes:vs_sys_ptr length:sizeof(*vs_sys_ptr) atIndex:0];
       if (es) {
-        std::memcpy(es->bound_vs_sys.data(), &msl_vs_sys, sizeof(msl_vs_sys));
+        std::memcpy(es->bound_vs_sys.data(), vs_sys_ptr, sizeof(*vs_sys_ptr));
         es->has_vs_sys = true;
       }
     }
-    const bool vs_uses_bl = shaders.vertex_constants.loop_bitmap != 0 ||
-        (shaders.vertex_constants.bool_bitmap[0] | shaders.vertex_constants.bool_bitmap[1] |
-         shaders.vertex_constants.bool_bitmap[2] | shaders.vertex_constants.bool_bitmap[3] |
-         shaders.vertex_constants.bool_bitmap[4] | shaders.vertex_constants.bool_bitmap[5] |
-         shaders.vertex_constants.bool_bitmap[6] | shaders.vertex_constants.bool_bitmap[7]) != 0;
-    if (vs_uses_bl) {
+    if (shaders.vertex_layout.uses_bool_or_loop) {
       const void* vs_bl_ptr = &regs[x::Register::SHADER_CONSTANT_BOOL_000_031];
       if (!es || !es->has_vs_bl || std::memcmp(es->bound_vs_bl.data(), vs_bl_ptr, 160) != 0) {
         [enc setVertexBytes:vs_bl_ptr length:160 atIndex:1];
@@ -3528,7 +3585,8 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
       }
     }
     if (shaders.vertex_constants.float_count > 0) {
-      pack(shaders.vertex_constants, std::to_underlying(x::Register::SHADER_CONSTANT_000_X), vfb_local);
+      const void* vfb_local = shaders.vertex_layout.Pack(
+          &regs[x::Register::SHADER_CONSTANT_000_X], vfb_scratch);
       if (!es || vfloat_size > es->bound_vfb.size() ||
           es->bound_vfb_size != vfloat_size ||
           std::memcmp(es->bound_vfb.data(), vfb_local, vfloat_size) != 0) {
@@ -3560,7 +3618,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
     }
     for (const auto& tb : shaders.vertex_textures) {
       if (tb.bindless_descriptor_index < kMslMaxTextureBindings &&
-          msl_vs_textures[tb.bindless_descriptor_index]) {
+          (vs_tex_mask & (uint32_t{1} << tb.bindless_descriptor_index))) {
         const void* resource = (__bridge const void*)msl_vs_textures[tb.bindless_descriptor_index];
         if (!es || es->bound_vs_textures[tb.bindless_descriptor_index] != resource) {
           [enc setVertexTexture:msl_vs_textures[tb.bindless_descriptor_index] atIndex:tb.bindless_descriptor_index];
@@ -3570,7 +3628,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
     }
     for (const auto& sb : shaders.vertex_samplers) {
       if (sb.bindless_descriptor_index < kMslMaxSamplerBindings &&
-          msl_vs_samplers[sb.bindless_descriptor_index]) {
+          (vs_samp_mask & (uint32_t{1} << sb.bindless_descriptor_index))) {
         const void* resource = (__bridge const void*)msl_vs_samplers[sb.bindless_descriptor_index];
         if (!es || es->bound_vs_samplers[sb.bindless_descriptor_index] != resource) {
           [enc setVertexSamplerState:msl_vs_samplers[sb.bindless_descriptor_index] atIndex:sb.bindless_descriptor_index];
@@ -3590,12 +3648,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
           es->has_ps_sys = true;
         }
       }
-      const bool ps_uses_bl = shaders.pixel_constants.loop_bitmap != 0 ||
-          (shaders.pixel_constants.bool_bitmap[0] | shaders.pixel_constants.bool_bitmap[1] |
-           shaders.pixel_constants.bool_bitmap[2] | shaders.pixel_constants.bool_bitmap[3] |
-           shaders.pixel_constants.bool_bitmap[4] | shaders.pixel_constants.bool_bitmap[5] |
-           shaders.pixel_constants.bool_bitmap[6] | shaders.pixel_constants.bool_bitmap[7]) != 0;
-      if (ps_uses_bl) {
+      if (shaders.pixel_layout.uses_bool_or_loop) {
         const void* ps_bl_ptr = &regs[x::Register::SHADER_CONSTANT_BOOL_000_031];
         if (!es || !es->has_ps_bl || std::memcmp(es->bound_ps_bl.data(), ps_bl_ptr, 160) != 0) {
           [enc setFragmentBytes:ps_bl_ptr length:160 atIndex:1];
@@ -3606,7 +3659,8 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
         }
       }
       if (shaders.pixel_constants.float_count > 0) {
-        pack(shaders.pixel_constants, std::to_underlying(x::Register::SHADER_CONSTANT_256_X), pfb_local);
+        const void* pfb_local = shaders.pixel_layout.Pack(
+            &regs[x::Register::SHADER_CONSTANT_256_X], pfb_scratch);
         if (!es || pfloat_size > es->bound_pfb.size() ||
             es->bound_pfb_size != pfloat_size ||
             std::memcmp(es->bound_pfb.data(), pfb_local, pfloat_size) != 0) {
@@ -3633,7 +3687,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
       uint32_t dirty_textures = 0;
       for (const auto& binding : pixel_textures) {
         const auto slot = binding.bindless_descriptor_index;
-        if (slot < kMslMaxTextureBindings && msl_ps_textures[slot]) {
+        if (slot < kMslMaxTextureBindings && (ps_tex_mask & (uint32_t{1} << slot))) {
           const void* resource = (__bridge const void*)msl_ps_textures[slot];
           if (!es || es->bound_ps_textures[slot] != resource) {
             dirty_textures |= uint32_t{1} << slot;
@@ -3644,7 +3698,7 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
       uint32_t dirty_samplers = 0;
       for (const auto& binding : pixel_samplers) {
         const auto slot = binding.bindless_descriptor_index;
-        if (slot < kMslMaxSamplerBindings && msl_ps_samplers[slot]) {
+        if (slot < kMslMaxSamplerBindings && (ps_samp_mask & (uint32_t{1} << slot))) {
           const void* resource = (__bridge const void*)msl_ps_samplers[slot];
           if (!es || es->bound_ps_samplers[slot] != resource) {
             dirty_samplers |= uint32_t{1} << slot;
@@ -3969,18 +4023,24 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
  result.pending=defer_draw;
  auto* b=(const uint8_t*)before.contents;auto* c=(const uint8_t*)after.contents;if(verify_pixels)for(size_t i=0;i<size;i+=4)result.changed_pixels+=std::memcmp(b+i,c+i,4)!=0;
   if(!defer_draw)std::memcpy(&result.passing_samples,visibility.contents,8);
- for(const auto& orig: original_words){
-   std::memcpy((uint8_t*)shared.contents + orig.first, orig.second.data(), orig.second.size());
-   InvalidateTextureCacheRange(orig.first, orig.second.size());
+ if (original_words) {
+   for(const auto& orig: *original_words){
+     std::memcpy((uint8_t*)shared.contents + orig.first, orig.second.data(), orig.second.size());
+     InvalidateTextureCacheRange(orig.first, orig.second.size());
+   }
  }
  cleanup_timing.Stop();
  timing::Scope evidence_timing(timing::DrawEvidence);
+ result.vertex_hash=vh;result.pixel_hash=ph;
  if(debug_evidence) {
    std::ofstream(dir/"target-before.rgba",std::ios::binary).write((const char*)b,size);
    std::ofstream(dir/"target-after.rgba",std::ios::binary).write((const char*)c,size);
+   nlohmann::json inline_json;
+   for (const auto& copy : copies) {
+     inline_json.push_back({{"address", copy.address & 0x1fffffffu}, {"size", copy.size}});
+   }
+   std::ofstream(dir/"draw.json")<<nlohmann::json({{"vertex_hash",vh},{"pixel_hash",ph},{"texture_address",addr},{"texture_size",{w,h}},{"swizzle",sw},{"viewport",{vp.xy_offset[0],vp.xy_offset[1],vp.xy_extent[0],vp.xy_extent[1]}},{"scissor",{sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]}},{"blend",blend.value},{"cull_front",uint32_t(mode.cull_front)},{"cull_back",uint32_t(mode.cull_back)},{"face_cw",uint32_t(mode.face)},{"changed_pixels",result.changed_pixels},{"passing_samples",result.passing_samples},{"gpu_completed",true},{"inline_copies",inline_json},{"guest_texture",guest_texture_json}}).dump(2);
  }
- result.vertex_hash=vh;result.pixel_hash=ph;
-  if(debug_evidence)std::ofstream(dir/"draw.json")<<nlohmann::json({{"vertex_hash",vh},{"pixel_hash",ph},{"texture_address",addr},{"texture_size",{w,h}},{"swizzle",sw},{"viewport",{vp.xy_offset[0],vp.xy_offset[1],vp.xy_extent[0],vp.xy_extent[1]}},{"scissor",{sc.offset[0],sc.offset[1],sc.extent[0],sc.extent[1]}},{"blend",blend.value},{"cull_front",uint32_t(mode.cull_front)},{"cull_back",uint32_t(mode.cull_back)},{"face_cw",uint32_t(mode.face)},{"changed_pixels",result.changed_pixels},{"passing_samples",result.passing_samples},{"gpu_completed",true},{"inline_copies",inline_json},{"guest_texture",guest_texture_json}}).dump(2);
  return true;
  }
 }  // namespace
@@ -4030,14 +4090,21 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
   // copies are overlaid there, so the GPU never depends on the 512 MiB guest
   // mapping being stable while a batch is in flight.
   bool defer_stencil = active_submission && !debug_evidence;
-  constexpr size_t kStencilRingBytes=16u<<20;
+  std::array<size_t,96> vertex_ring_offsets;
   if(defer_stencil){
     size_t required=0;
-    for(uint32_t slot=0;slot<96;++slot)if(shaders.vertex_constants.vertex_fetch_bitmap[slot/32]&(1u<<(slot%32))){
-      auto f=regs.GetVertexFetch(slot);required+=(size_t(f.size)*4+255)&~size_t(255);
+    for (uint32_t slot : shaders.vertex_slots) {
+      auto f = regs.GetVertexFetch(slot);
+      const uint64_t address = uint64_t(f.address) * 4, bytes = uint64_t(f.size) * 4;
+      if (f.type != x::FetchConstantType::kVertex || !bytes || address + bytes > (512ull << 20)) {
+        e = "stencil deferred vertex fetch bounds invalid";
+        return false;
+      }
+      if (!active_submission->EnsureGuestMemoryReady(address, bytes, e)) return false;
+      required += (bytes + 255) & ~size_t(255);
     }
-    if(required>kStencilRingBytes)defer_stencil=false;
-    else if(active_submission->vertex_offset+required>kStencilRingBytes){
+    if(required>kVertexRingBytes)defer_stencil=false;
+    else if(active_submission->vertex_offset+required>kVertexRingBytes){
       if(!active_submission->Flush(e, /*async=*/true))return false;
     }
   }
@@ -4094,21 +4161,14 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
     }
   }
   if(defer_stencil){
-    auto& ring=active_submission->vertices[active_submission->batch_id%SubmissionBatch::kFrames];
-    if(!ring)ring=[d newBufferWithLength:kStencilRingBytes options:MTLResourceStorageModeShared];
-    if(!ring){e="stencil deferred vertex ring allocation failed";return false;}
-    draw_shared=ring;
-    for(uint32_t slot=0;slot<96;++slot)if(shaders.vertex_constants.vertex_fetch_bitmap[slot/32]&(1u<<(slot%32))){
-      auto f=regs.GetVertexFetch(slot);uint64_t address=uint64_t(f.address)<<2,bytes=uint64_t(f.size)<<2;
-      if(f.type!=x::FetchConstantType::kVertex || !bytes || address+bytes>shared.length){e="stencil deferred vertex fetch bounds invalid";return false;}
-      std::memcpy(static_cast<uint8_t*>(ring.contents)+active_submission->vertex_offset,static_cast<const uint8_t*>(shared.contents)+address,bytes);
-      for(const auto& copy:copies){
-        const uint64_t start=copy.address&0x1fffffff,end=start+copy.size;
-        const uint64_t lo=std::max(start,address),hi=std::min(end,address+bytes);
-        if(lo<hi)std::memcpy(static_cast<uint8_t*>(ring.contents)+active_submission->vertex_offset+lo-address,copy.data+lo-start,hi-lo);
+    for (const auto& copy : copies) {
+      if (!copy.data || !copy.size || uint64_t(copy.address & 0x1fffffffu) + copy.size > shared.length) {
+        e = "stencil inline copy outside guest memory";
+        return false;
       }
-      active_submission->vertex_offset+=(bytes+255)&~size_t(255);
     }
+    if (!UploadVertexStreams(d, shared, regs, shaders.vertex_slots, copies,
+                             vertex_ring_offsets, draw_shared, e)) return false;
   }
   static id<MTLBuffer> unused;
   if (!unused) unused = [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -4120,18 +4180,11 @@ bool ExecuteStencilDraw(void* dp,void* qp,void* tp,const uint8_t* memory,const x
   }
   std::memcpy(msl_fetches_local, &regs[x::Register::SHADER_CONSTANT_FETCH_00_0], 768);
   if (defer_stencil) {
-    size_t end = active_submission->vertex_offset, total = 0;
-    for (uint32_t slot = 0; slot < 96; ++slot)
-      if (shaders.vertex_constants.vertex_fetch_bitmap[slot / 32] & (1u << (slot % 32)))
-        total += (size_t(regs.GetVertexFetch(slot).size) * 4 + 255) & ~size_t(255);
-    size_t offset = end - total;
-    for (uint32_t slot = 0; slot < 96; ++slot)
-      if (shaders.vertex_constants.vertex_fetch_bitmap[slot / 32] & (1u << (slot % 32))) {
-        auto f = regs.GetVertexFetch(slot);
-        f.address = offset / 4;
-        std::memcpy(msl_fetches_local + slot * sizeof(f), &f, sizeof(f));
-        offset += (size_t(f.size) * 4 + 255) & ~size_t(255);
-      }
+    for (uint32_t slot : shaders.vertex_slots) {
+      auto f = regs.GetVertexFetch(slot);
+      f.address = vertex_ring_offsets[slot] / 4;
+      std::memcpy(msl_fetches_local + slot * sizeof(f), &f, sizeof(f));
+    }
   }
   if (visibility) std::memset(visibility.contents,0,8);
   PipelineKey stencil_key{};

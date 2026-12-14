@@ -68,6 +68,9 @@ struct FrameCounters {
   uint64_t gpu_partial_resolve_detiles = 0;
   uint64_t guest_texture_hits = 0;
   uint64_t guest_texture_verification_hits = 0;
+  uint64_t dxt_cache_lookups = 0;
+  uint64_t dxt_cache_hits = 0;
+  uint64_t dxt_cache_collision_hits = 0;
   uint64_t guest_texture_hash_calls = 0;
   uint64_t guest_texture_hashed_bytes = 0;
   uint64_t guest_texture_decode_bytes = 0;
@@ -158,6 +161,8 @@ struct Frame {
   size_t depth_producer_trace_count=0;
   uint64_t depth_producer_traces_dropped=0;
   std::array<uint64_t, 256> texture_keys{};
+  // Index + 1 so a zero-valued texture key is representable. At most 50% full.
+  std::array<uint16_t, 512> texture_slots{};
   size_t texture_key_count = 0;
   std::array<uint64_t, 256> shader_keys{};
   size_t shader_key_count = 0;
@@ -282,13 +287,17 @@ inline void CountDraw(uint64_t prims, uint64_t indices) {
 inline void RecordTextureIdentity(uint32_t address, uint32_t format, uint32_t width, uint32_t height) {
   if (active) {
     uint64_t key = (uint64_t(address) << 32) | (uint64_t(format) << 24) | (uint64_t(width & 0xfff) << 12) | (height & 0xfff);
-    for (size_t i = 0; i < active->texture_key_count; ++i) {
-      if (active->texture_keys[i] == key) return;
+    auto& frame = *active;
+    if (frame.texture_key_count == frame.texture_keys.size()) return;
+    const uint64_t mixed = (key ^ (key >> 32)) * 0x9e3779b97f4a7c15ull;
+    size_t slot = mixed >> 55;
+    while (const uint16_t index = frame.texture_slots[slot]) {
+      if (frame.texture_keys[index - 1] == key) return;
+      slot = (slot + 1) & (frame.texture_slots.size() - 1);
     }
-    if (active->texture_key_count < active->texture_keys.size()) {
-      active->texture_keys[active->texture_key_count++] = key;
-      active->counters.unique_textures = uint32_t(active->texture_key_count);
-    }
+    frame.texture_keys[frame.texture_key_count++] = key;
+    frame.texture_slots[slot] = uint16_t(frame.texture_key_count);
+    frame.counters.unique_textures = uint32_t(frame.texture_key_count);
   }
 }
 inline void RecordShaderIdentity(uint64_t vh, uint64_t ph) {

@@ -111,7 +111,10 @@ bool TranslateStageMsl(AnalyzedMslShader& shader, bool pixel, uint64_t modificat
               (detail.empty() ? "" : (": " + detail));
       return false;
     }
-    (pixel ? out.pixel_constants : out.vertex_constants) = shader.GetConstantRegisterMap();
+    const auto& constants = shader.GetConstantRegisterMap();
+    (pixel ? out.pixel_constants : out.vertex_constants) = constants;
+    (pixel ? out.pixel_layout : out.vertex_layout).Build(constants);
+    if (!pixel) out.vertex_slots = ActiveVertexSlots(constants);
     (pixel ? out.pixel_textures : out.vertex_textures) = shader.GetTextureBindingsAfterTranslation();
     (pixel ? out.pixel_samplers : out.vertex_samplers) = shader.GetSamplerBindingsAfterTranslation();
     if (pixel) {

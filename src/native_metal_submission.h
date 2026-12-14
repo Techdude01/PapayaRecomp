@@ -1,6 +1,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include "native_metal_timing.h"
+#include "native_metal_vertex_watch.h"
 #include "native_metal_census.h"
 #include "native_metal_settings.h"
 #include <string>
@@ -16,14 +17,21 @@ namespace cosmic::metal {
 struct SubmissionBatch {
   // Persists across asynchronous commits. CPU fallback must also wait for
   // submitted writers, not merely flush the currently open command buffer.
-  std::vector<std::pair<uint64_t,uint64_t>> guest_writes;
+  struct GuestWriteRange {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    uint64_t batch = 0;
+  };
+  std::vector<GuestWriteRange> guest_writes;
   void MarkGuestWrite(uint64_t base,uint64_t size){
-    for(auto& r:guest_writes)if(r.first==base){r.second=std::max(r.second,base+size);return;}
-    guest_writes.emplace_back(base,base+size);
+    for(auto& r:guest_writes){
+      if(r.start==base){r.end=std::max(r.end,base+size);r.batch=batch_id;return;}
+    }
+    guest_writes.push_back({base,base+size,batch_id});
   }
   bool HasPendingGuestWrite(uint64_t base, uint64_t size) const {
     for (const auto& range : guest_writes) {
-      if (base < range.second && base + size > range.first) return true;
+      if (base < range.end && base + size > range.start) return true;
     }
     return false;
   }
@@ -76,6 +84,36 @@ struct SubmissionBatch {
   bool dedup_residency=true;
   bool allow_invalid_texture_fetches = false;
   static inline std::atomic<uint64_t> next_texture_cache_session{1};
+  // Cross-batch reuse is limited to verified DXT fetches. Keep the table on
+  // the executor so another executor cannot replace its retained resources.
+  struct DxtSlot {
+    uint64_t epoch = 0;
+    uint64_t session = 0;
+    void* dev = nullptr;
+    std::array<uint32_t, 6> raw{};
+    id<MTLTexture> base = nil;
+    id<MTLTexture> view = nil;
+    bool hd_replaced = false;
+  };
+  std::array<DxtSlot, 1024> dxt_slots{};
+
+  DxtSlot& FindDxtSlot(uint64_t hash, const std::array<uint32_t, 6>& raw,
+                       uint64_t epoch, void* device, bool& hit) {
+    const size_t mask = dxt_slots.size() - 1;
+    hit = false;
+    for (size_t probe = 0; probe < 8; ++probe) {
+      auto& slot = dxt_slots[(hash + probe) & mask];
+      if (slot.epoch != epoch || slot.session != texture_cache_session ||
+          slot.dev != device) return slot;
+      if (slot.raw == raw) {
+        hit = true;
+        return slot;
+      }
+    }
+    // A crowded cluster falls back to replacing its home slot.
+    return dxt_slots[hash & mask];
+  }
+
   struct TextureFetchCacheEntry {
     std::array<uint32_t, 6> raw{};
     uint64_t generation = 0;
@@ -95,6 +133,20 @@ struct SubmissionBatch {
   const std::function<void(uint32_t, uint32_t)>* texture_write_watch = nullptr;
   std::function<bool(uint32_t, uint32_t)> texture_write_coverage;
   id<MTLBuffer> shared_guest_memory = nil;
+  struct GuestRangeBufferEntry {
+    void* device = nullptr;
+    const uint8_t* memory = nullptr;
+    uint32_t aligned_base = 0;
+    uint32_t aligned_length = 0;
+    id<MTLBuffer> buffer = nil;
+  };
+  std::array<GuestRangeBufferEntry, 8> guest_range_buffers{};
+  size_t next_guest_range_slot = 0;
+
+  ~SubmissionBatch() {
+    guest_range_buffers = {};
+    shared_guest_memory = nil;
+  }
 
   id<MTLBuffer> GuestMemoryBuffer(id<MTLDevice> device, const uint8_t* memory) {
     if (!memory) return nil;
@@ -103,6 +155,45 @@ struct SubmissionBatch {
                            length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
     }
     return shared_guest_memory;
+  }
+
+  // Wrap only the page-aligned guest range needed for a compute scatter/detile
+  // so Metal does not pin/track the entire 512 MiB guest RAM buffer on a switch.
+  id<MTLBuffer> GuestMemoryRangeBuffer(id<MTLDevice> device, const uint8_t* memory,
+                                       uint32_t base, uint32_t size, uint32_t& out_offset) {
+    if (!device || !memory) return nil;
+    constexpr uint64_t kMemBytes = 512ull << 20;
+    constexpr uint64_t kPageMask = 0x3FFFull;
+    if (size == 0 || uint64_t(base) + size > kMemBytes) {
+      out_offset = base;
+      return GuestMemoryBuffer(device, memory);
+    }
+    const uint32_t aligned_base = base & ~uint32_t(kPageMask);
+    const uint64_t raw_end = (uint64_t(base) + size + kPageMask) & ~kPageMask;
+    const uint32_t aligned_end = static_cast<uint32_t>(std::min<uint64_t>(raw_end, kMemBytes));
+    const uint32_t aligned_length = aligned_end - aligned_base;
+    void* dev_ptr = (__bridge void*)device;
+    for (const auto& entry : guest_range_buffers) {
+      if (entry.buffer && entry.device == dev_ptr && entry.memory == memory &&
+          aligned_base >= entry.aligned_base &&
+          uint64_t(aligned_end) <= uint64_t(entry.aligned_base) + entry.aligned_length) {
+        out_offset = base - entry.aligned_base;
+        return entry.buffer;
+      }
+    }
+    id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:const_cast<uint8_t*>(memory + aligned_base)
+                                                  length:aligned_length
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+    if (!buf) {
+      out_offset = base;
+      return GuestMemoryBuffer(device, memory);
+    }
+    guest_range_buffers[next_guest_range_slot] = {
+        dev_ptr, memory, aligned_base, aligned_length, buf};
+    next_guest_range_slot = (next_guest_range_slot + 1) & (guest_range_buffers.size() - 1);
+    out_offset = base - aligned_base;
+    return buf;
   }
 
   struct DeclaredResidency {
@@ -354,6 +445,7 @@ struct SubmissionBatch {
   static constexpr size_t kConstantRingBytes = 32u << 20;
   size_t constant_ring_bytes = kConstantRingBytes;
   std::array<id<MTLCommandBuffer>,kFrames> pending{};
+  std::array<uint64_t,kFrames> pending_batch_ids{};
   std::array<id<MTLBuffer>,kFrames> vertices{};
   size_t vertex_offset=0;
   struct VertexUploadEntry {
@@ -364,25 +456,10 @@ struct SubmissionBatch {
   };
   std::array<VertexUploadEntry, 1024> vertex_upload_offsets{};
   uint64_t vertex_upload_gen = 1;
-  uint64_t vertex_watch_epoch = 1;
-  std::array<uint64_t, 8192> vertex_watch_pages{};
+  VertexWriteWatch vertex_watch;
 
   void InvalidateVertexWatch(uint32_t address, uint32_t size) {
-    if (!frame_settings.VertexWriteWatchEnabled() || !size || address >= (512u << 20)) return;
-    const uint64_t end = std::min(uint64_t(address) + size, uint64_t{512} << 20);
-    const uint64_t epoch = ++vertex_watch_epoch;
-    for (size_t page = address >> 16; page <= (end - 1) >> 16; ++page) {
-      vertex_watch_pages[page] = epoch;
-    }
-  }
-
-  bool VertexWatchClean(uint32_t address, uint32_t size, uint64_t epoch) const {
-    if (!epoch) return false;
-    const uint64_t last_page = (uint64_t(address) + size - 1) >> 16;
-    for (size_t page = address >> 16; page <= last_page; ++page) {
-      if (vertex_watch_pages[page] > epoch) return false;
-    }
-    return true;
+    if (frame_settings.VertexWriteWatchEnabled()) vertex_watch.Invalidate(address, size);
   }
 
   VertexUploadEntry* FindVertexUpload(uint64_t key) {
@@ -457,6 +534,13 @@ struct SubmissionBatch {
     }
     timing::Gpu(old.GPUStartTime, old.GPUEndTime);
     old = nil;
+    const uint64_t completed_batch = pending_batch_ids[slot_index];
+    pending_batch_ids[slot_index] = 0;
+    if (completed_batch != 0 && !guest_writes.empty()) {
+      std::erase_if(guest_writes, [completed_batch](const GuestWriteRange& r) {
+        return r.batch <= completed_batch;
+      });
+    }
     return true;
   }
   bool Prepare(std::string& error) {
@@ -541,6 +625,7 @@ struct SubmissionBatch {
         dispatch_semaphore_signal(semaphore);
       }];
       CommitPrePassUploads(false);
+      pending_batch_ids[batch_id % kFrames] = batch_id;
       pending[batch_id%kFrames]=submitted;[submitted commit];
       if (flushed_seq != 0) RecordCommittedRetirementSeq(flushed_seq);
       ++batch_id;vertex_offset=0;++vertex_upload_gen;++texture_fetch_generation;index_offset=0;constant_offset=0;return true;
@@ -568,6 +653,7 @@ struct SubmissionBatch {
       census->OnSubmissionCompleted(record, start_ns, end_ns, static_cast<uint32_t>(submitted.status));
     }
     guest_writes.clear(); // This queue's older submissions are also complete.
+    pending_batch_ids.fill(0);
     ++batch_id;vertex_offset=0;++vertex_upload_gen;++texture_fetch_generation;index_offset=0;constant_offset=0;
     for (auto& fn : *completions) {
       if (fn) fn(true, static_cast<uint32_t>(submitted.status));
@@ -591,7 +677,7 @@ struct SubmissionBatch {
         old = nil;
       }
     }
-    if(ok)guest_writes.clear();
+    if(ok){guest_writes.clear();pending_batch_ids.fill(0);}
     return ok;
   }
 };

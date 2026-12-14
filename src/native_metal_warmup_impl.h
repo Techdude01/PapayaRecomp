@@ -112,7 +112,11 @@ void RunWarmupImpl(void* device, const std::filesystem::path& game_root,
   pthread_set_qos_class_self_np(qos, 0);
   const auto started = std::chrono::steady_clock::now();
   const uint32_t scale = scales.front();
-  WarmupGuestColorDetile(device);
+  std::string resolve_error;
+  if (!WarmupColorResolvePipelines(device, resolve_error)) {
+    std::fprintf(stderr, "[METAL_WARMUP] color resolve will retry on demand: %s\n",
+                 resolve_error.c_str());
+  }
   auto snapshot = recipes::Load();
   MergeSeedIntoSnapshot(game_root, snapshot, blocking_precache);
 

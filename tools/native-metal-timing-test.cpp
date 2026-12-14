@@ -5,6 +5,19 @@ namespace t=cosmic::metal::timing;
 static void Check(bool b,const char* m){if(!b)throw std::runtime_error(m);}
 int main()try{
   t::Frame frame,other;
+  {
+    t::Frame identities;
+    t::Activate active(identities);
+    for (unsigned i = 0; i < 300; ++i) {
+      for (int repeat = 0; repeat < 2; ++repeat)
+        t::RecordTextureIdentity(i << 12, 0, 0, 0);
+      Check(identities.counters.unique_textures == std::min(i + 1, 256u),
+            "texture identity collision, duplicate or capacity");
+    }
+    identities = {};
+    t::RecordTextureIdentity(0, 0, 0, 0);
+    Check(identities.counters.unique_textures == 1, "identity survived frame reset");
+  }
   {t::Activate active(frame);
     {t::Scope outer(t::Draw);{t::Scope inner(t::GuestSnapshot);t::Snapshot(512u<<20);inner.Stop();inner.Stop();}}
     {t::Activate nested(other);t::Scope scope(t::Resolve);t::Snapshot(8);}

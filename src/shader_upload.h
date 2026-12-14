@@ -10,6 +10,14 @@ void ObserveShaderUpload(const uint8_t* from, const uint8_t* to, uint32_t bytes,
                          const uint8_t* dirty, uint64_t mask);
 #endif
 
+inline bool CanUploadConstants(uint64_t count, uint32_t index, uint32_t src, uint32_t dev) {
+  // Fall back for unaligned VMX pairs, nonstandard device addresses and
+  // spans crossing the SDK physical alias or the end of guest memory.
+  return !((count != 1 && count != 4) || ((src | dev) & 15) ||
+      index > 256 - count || dev >= 0x7fff0000 || src >= 0xffffffc0 ||
+      (src < 0xe0000000 && src > 0xe0000000 - 64));
+}
+
 // Aligned single-vector and matrix cases of 8247AF40 / 8247B018.
 // Preserve the scratch registers as well as the device shadow and dirty bits.
 template <bool pixel>
@@ -21,11 +29,7 @@ template <bool pixel>
   const auto index = ctx.r4.u32;
   const auto src = ctx.r5.u32;
   const auto dev = ctx.r3.u32;
-  // Fall back for unaligned VMX pairs, nonstandard device addresses and
-  // spans crossing the SDK physical alias or the end of guest memory.
-  if ((count != 1 && count != 4) || ((src | dev) & 15) ||
-      index > 256 - count || dev >= 0x7fff0000 || src >= 0xffffffc0 ||
-      (src < 0xe0000000 && src > 0xe0000000 - 64)) return false;
+  if (!CanUploadConstants(count, index, src, dev)) return false;
 
   const uint32_t offset = bank + 16 * index;
   auto* from = rex::memory::GuestPtr<const uint8_t*>(base, src);

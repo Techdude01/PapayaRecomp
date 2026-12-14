@@ -4,26 +4,117 @@
 #include "native_metal_depth_resolve.h"
 #include "native_metal_submission.h"
 #include "commands.h"
-#include <rex/graphics/pipeline/texture/util.h>
-#include <rex/cvar.h>
+#include <rex/xenos/texture.h>
+#include "native_metal_settings.h"
 #import <Metal/Metal.h>
 #include <cstring>
 #include <cmath>
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 using namespace cosmic::metal;
 using native_x_renderer::Command;
-REXCVAR_DECLARE(bool, native_metal_compact_resolves);
-REXCVAR_DECLARE(bool, native_metal_native_small_targets);
 static void Check(bool b,const std::string& s){if(!b)throw std::runtime_error(s);}
 static std::vector<uint32_t> Read(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLTexture> t){
   auto b=[d newBufferWithLength:t.width*t.height*4 options:MTLResourceStorageModeShared];
   auto cmd=[q commandBuffer];auto blit=[cmd blitCommandEncoder];
   [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:{} sourceSize:MTLSizeMake(t.width,t.height,1)
-    toBuffer:b destinationOffset:0 destinationBytesPerRow:t.width*4 destinationBytesPerImage:t.width*t.height*4];
+    toBuffer:b destinationOffset:0 destinationBytesPerRow:t.width*4 destinationBytesPerImage:t.width*t.height*4
+    options:(t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone)];
   [blit endEncoding];[cmd commit];[cmd waitUntilCompleted];Check(cmd.status==MTLCommandBufferStatusCompleted,"readback");
   auto p=static_cast<const uint32_t*>(b.contents);return {p,p+t.width*t.height};
+}
+
+static void TestDxtCache(id<MTLDevice> device) {
+  SubmissionBatch batch;
+  void* dev = (__bridge void*)device;
+  bool hit = false;
+  std::array<uint32_t, 6> raw{};
+  // Force collisions at the last slot, varying only the mip address.
+  for (uint32_t i = 0; i < 8; ++i) {
+    raw[5] = i << 12;
+    auto& slot = batch.FindDxtSlot(511, raw, 1, dev, hit);
+    Check(!hit, "DXT collision falsely matched");
+    slot = {1, batch.texture_cache_session, dev, raw};
+  }
+  for (uint32_t i = 0; i < 8; ++i) {
+    raw[5] = i << 12;
+    batch.FindDxtSlot(511, raw, 1, dev, hit);
+    Check(hit, "DXT entry lost on wrap");
+  }
+  raw[5] = 8 << 12;
+  auto& victim = batch.FindDxtSlot(511, raw, 1, dev, hit);
+  Check(!hit && &victim == &batch.dxt_slots[511], "DXT overflow did not fall back");
+  raw[5] = 0;
+  batch.FindDxtSlot(511, raw, 2, dev, hit);
+  Check(!hit, "DXT stale epoch");
+  batch.FindDxtSlot(511, raw, 1, nullptr, hit);
+  Check(!hit, "DXT wrong device");
+  ++batch.texture_cache_session;
+  batch.FindDxtSlot(511, raw, 1, dev, hit);
+  Check(!hit, "DXT stale session");
+}
+
+// Reproduce the partial RGBA8 route without a title, display, or guest capture.
+static void TestPartialResolveWarmup(id<MTLDevice> d, id<MTLCommandQueue> q) {
+  void* device = (__bridge void*)d;
+  void* queue = (__bridge void*)q;
+  std::string error;
+  timing::Frame cold, warm;
+  {
+    timing::Activate active(cold);
+    Check(WarmupColorResolvePipelines(device, error), error);
+  }
+  Check(cold.calls[timing::ShaderTranslateCompile] == 4, "missing cold resolve pipeline");
+  timing::Activate active(warm);
+  Check(WarmupColorResolvePipelines(device, error), error);
+
+  constexpr unsigned side = 512;
+  auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                              width:side height:side mipmapped:NO];
+  td.storageMode = MTLStorageModeShared;
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+  auto src = [d newTextureWithDescriptor:td];
+  auto resolved = [d newTextureWithDescriptor:td];
+  auto detiled = [d newTextureWithDescriptor:td];
+  auto seeded = [d newTextureWithDescriptor:td];
+  std::vector<uint32_t> pixels(side * side), offsets(side * side);
+  for (unsigned i = 0; i < pixels.size(); ++i) {
+    pixels[i] = 0xff000000u | ((i * 193u) & 0xffffffu);
+    offsets[i] = rex::xenos::GetTiledOffset2D(i % side, i / side, side, 2);
+  }
+  [src replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0
+            withBytes:pixels.data() bytesPerRow:side * 4];
+  auto guest = [d newBufferWithLength:pixels.size() * 4 options:MTLResourceStorageModeShared];
+
+  // The untouched lower band must survive through guest memory, not come
+  // from the source texture. Use a non-tile-aligned cutoff.
+  std::memset(guest.contents, 0x5a, guest.length);
+  const cosmic::metal::Rect rect{0, 0, side, side - 13};
+  const size_t written = rect.width * rect.height;
+  std::vector<uint32_t> scatter_offsets(offsets.begin(), offsets.begin() + written);
+  std::fill(pixels.begin() + written, pixels.end(), 0x5a5a5a5au);
+  Check(RenderResolveColorPrivate(device, queue, (__bridge void*)src, (__bridge void*)resolved,
+                                  rect, 0, 0, true, error), error);
+  Check(ScatterResolvedColorToGuestGpu(device, queue, (__bridge void*)resolved, (__bridge void*)guest,
+                                       rect, 0, 0, false, 0, 2, scatter_offsets, error), error);
+  // Scatter takes byte offsets. DetilePendingPartialResolve supplies word indices.
+  for (auto& offset : offsets) offset /= sizeof(uint32_t);
+  auto indices = [d newBufferWithBytes:offsets.data() length:offsets.size() * 4
+                                options:MTLResourceStorageModeShared];
+  {
+    SubmissionBatch batch;
+    SubmissionScope scope(&batch);
+    Check(DetileGuestColor(device, queue, (__bridge void*)guest, 0, (__bridge void*)indices,
+                           (__bridge void*)detiled, true, error), error);
+    Check(SeedResolvedColorFromGuest(device, queue, (__bridge void*)detiled, (__bridge void*)seeded,
+                                     side, side, true, error, true), error);
+    Check(batch.Flush(error), error);
+  }
+  Check(warm.calls[timing::ShaderTranslateCompile] == 0, "hot partial resolve recompiled a shader");
+  Check(Read(d, q, seeded) == pixels, "resolve/scatter/detile/seed changed RGBA8 pixels");
 }
 
 static void TestScaledColorScatter(id<MTLDevice> d,id<MTLCommandQueue> q){
@@ -38,7 +129,7 @@ static void TestScaledColorScatter(id<MTLDevice> d,id<MTLCommandQueue> q){
   std::memset(guest.contents,0xCD,guest.length);
   std::vector<uint32_t> offsets;
   for(unsigned y=0;y<9;++y)for(unsigned x=0;x<17;++x)
-    offsets.push_back(rex::graphics::texture_util::GetTiledOffset2D(x+4,y+7,64,2));
+    offsets.push_back(rex::xenos::GetTiledOffset2D(x+4,y+7,64,2));
   std::string error;
   Check(ResolveColorGpu((__bridge void*)d,(__bridge void*)q,(__bridge void*)source,(__bridge void*)target,
     (__bridge void*)guest,{3,5,17,9},4,7,-1,false,base,2,offsets,error,nullptr,false,2),error);
@@ -64,7 +155,7 @@ static void BenchmarkSingleResolve(id<MTLDevice> d,id<MTLCommandQueue> q,const s
  [blit endEncoding];[command commit];[command waitUntilCompleted];
  auto guest=[d newBufferWithLength:16u<<20 options:MTLResourceStorageModeShared];
  std::vector<uint32_t> offsets(size_t(gw)*gh);
- for(uint32_t y=0;y<gh;++y)for(uint32_t x=0;x<gw;++x)offsets[y*gw+x]=rex::graphics::texture_util::GetTiledOffset2D(x,y,gw,2);
+ for(uint32_t y=0;y<gh;++y)for(uint32_t x=0;x<gw;++x)offsets[y*gw+x]=rex::xenos::GetTiledOffset2D(x,y,gw,2);
  auto gpu_offsets=[d newBufferWithBytes:offsets.data() length:offsets.size()*4 options:MTLResourceStorageModeShared];
  std::ofstream log(out/"resolve-gpu-pairs.csv");log<<"round,direct,iterations,gpu_ms_per_resolve\n";
  std::string error;
@@ -148,7 +239,7 @@ static void TestTiledDepthResolveChecks(id<MTLDevice> d, id<MTLCommandQueue> q, 
   Check(r->ram_scatter_pending, "GPU-only full resolve unexpectedly scattered to guest RAM");
   const auto retained_depth = Read(d,q,(__bridge id<MTLTexture>)r->texture);
   for (const auto& [row, expected_depth] : {std::pair{100u,0.25f},std::pair{500u,0.75f}}) {
-    const auto offset = rex::graphics::texture_util::GetTiledOffset2D(500,row,1280,2);
+    const auto offset = rex::xenos::GetTiledOffset2D(500,row,1280,2);
     uint32_t raw;
     std::memcpy(&raw,memory.data()+dest_base+offset,sizeof(raw));
     Check(raw==0xccccccccu,"deferred full resolve wrote the guest RAM sentinel");
@@ -156,7 +247,7 @@ static void TestTiledDepthResolveChecks(id<MTLDevice> d, id<MTLCommandQueue> q, 
     std::memcpy(&z,&retained_depth[row*1280+500],sizeof(z));
     Check(std::fabs(z-expected_depth)<1e-5f,"retained tiled depth mismatch");
   }
-  const uint32_t off_bottom = rex::graphics::texture_util::GetTiledOffset2D(500,500,1280,2);
+  const uint32_t off_bottom = rex::xenos::GetTiledOffset2D(500,500,1280,2);
 
   // Check guard bytes outside tiled footprint (1280 * 736 * 4 = 3768320 bytes) remain untouched sentinel 0xCC
   uint32_t guard_off = 3768320;
@@ -354,9 +445,9 @@ static void TestCompactResolves(id<MTLDevice> d, id<MTLCommandQueue> q,
   executor.SetGuestDirectWriter([](uint32_t,uint32_t){return true;});
   executor.SetFastPath(true);
   executor.SetDeferColorResolve(true);
+  (void)GetNativeMetalSettings().compact_resolves.Set(true);
+  (void)GetNativeMetalSettings().native_small_targets.Set(true);
   Check(executor.SetRenderScale(2,error),error);
-  REXCVAR_SET(native_metal_compact_resolves,true);
-  REXCVAR_SET(native_metal_native_small_targets,true);
   Command clear;
   clear.type=Command::Type::kClear;
   clear.r[1]=0x31;
@@ -410,13 +501,23 @@ static void TestCompactResolves(id<MTLDevice> d, id<MTLCommandQueue> q,
           "lower-band write did not expand coverage and backing");
     auto expanded=(__bridge id<MTLTexture>)retained->texture;
     const auto pixels=Read(d,q,expanded);
-    Check(expanded.height==192 && std::equal(first.begin(),first.end(),pixels.begin()),
+    // A partial resolve promotes a blitted depth/stencil backing to R32Float
+    // through the guest D24 conversion. Compare in the destination format.
+    const bool convert_depth = depth && native.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                               expanded.pixelFormat == MTLPixelFormatR32Float;
+    const auto preserved = [convert_depth](uint32_t before, uint32_t after) {
+      if (!convert_depth) return before == after;
+      const float z = std::bit_cast<float>(before);
+      const auto z24 = std::min(uint32_t(z * 16777215.0f + 0.5f), 0xFFFFFFu);
+      return std::bit_cast<uint32_t>(DepthUnorm24ToFloat(z24)) == after;
+    };
+    Check(expanded.height==192 && std::equal(first.begin(),first.end(),pixels.begin(),preserved),
           "lower-band write damaged previously retained contents");
     Check(std::all_of(pixels.begin()+first.size(),pixels.end(),[&](uint32_t p){return matches(p,0xff00ff00,0.25f);}),
           "expanded backing lost the new lower-band contents");
   }
-  REXCVAR_SET(native_metal_native_small_targets,false);
-  REXCVAR_SET(native_metal_compact_resolves,false);
+  (void)GetNativeMetalSettings().native_small_targets.Set(false);
+  (void)GetNativeMetalSettings().compact_resolves.Set(false);
 }
 
 int main(int argc,char** argv)try{@autoreleasepool{
@@ -431,6 +532,8 @@ int main(int argc,char** argv)try{@autoreleasepool{
     std::cout<<"Native 320x180 attachments, compact color/depth resolves, and backing growth passed\n";
     return 0;
   }
+  TestDxtCache(d);
+  TestPartialResolveWarmup(d,q);
   for(uint32_t scale:{1u,2u})for(uint32_t msaa=0;msaa<=2;++msaa){
     GuestExecutor e;Check(e.Initialize((__bridge void*)d,(__bridge void*)q,out/(std::to_string(scale)+"-"+std::to_string(msaa)),error),error);
     e.SetGuestMemory(memory.data());e.SetGuestDirectWriter([](uint32_t,uint32_t){return true;});
@@ -441,7 +544,8 @@ int main(int argc,char** argv)try{@autoreleasepool{
     Check(e.Execute(clear,error),error);
     Check(e.Synchronize(error),error);
     auto source=(__bridge id<MTLTexture>)e.GetExistingTexture(clear.surfaces[4]);
-    const uint32_t expected_msaa = scale == 2 ? 0 : std::min(msaa, 1u);
+    // Without MetalFX, auto MSAA caps guest samples at 2x at either scale.
+    const uint32_t expected_msaa = std::min(msaa, 1u);
     Check(source.width==64*scale&&source.height==32*scale&&source.sampleCount==(1u<<expected_msaa),
           "scaled depth attachment and production auto MSAA");
     Check(FillRect((__bridge void*)d,(__bridge void*)q,(__bridge void*)source,{8,12,15,13},{},true,0.75f,true,0x3B,error),error);
@@ -463,7 +567,7 @@ int main(int argc,char** argv)try{@autoreleasepool{
     for(unsigned y=0;y<9;++y)for(unsigned x=0;x<17;++x){
       auto word=packed[((y+5)*scale+scale/2)*64*scale+(x+3)*scale+scale/2];float expected=DepthUnorm24ToFloat(word>>8);uint32_t bits;std::memcpy(&bits,&expected,4);
       Check(raw[((y+7)*scale+scale/2)*64*scale+(x+4)*scale+scale/2]==bits,"retained depth differs from quantized guest word");
-      auto offset=rex::graphics::texture_util::GetTiledOffset2D(x+4,y+7,64,2);uint32_t guest;
+      auto offset=rex::xenos::GetTiledOffset2D(x+4,y+7,64,2);uint32_t guest;
       std::memcpy(&guest,memory.data()+0x10000+offset,4);Check(__builtin_bswap32(guest)==word,"scatter endian/stencil/offset mismatch");
     }
     resolve.source_rect={0,0,64,32};resolve.dest_point={0,0};Check(e.Execute(resolve,error),error);

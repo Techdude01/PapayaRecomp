@@ -43,7 +43,7 @@ bool ScatterResolvedColorToGuestGpu(void* device,void* queue,void* resolved_text
 // The offset buffer contains one validated word offset per output texel.
 bool DetileGuestColor(void* device, void* queue, void* guest_buffer, uint32_t base,
                       void* offsets, void* destination, bool swap_endian, std::string& error);
-void WarmupGuestColorDetile(void* device);
+bool WarmupColorResolvePipelines(void* device, std::string& error);
 // LOAD/STORE preserves every texel/sample and aspect outside the selected rect.
 bool FillRect(void* device, void* queue, void* texture, Rect rect,
               const std::array<float,4>& color, bool depth, float z,

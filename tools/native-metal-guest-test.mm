@@ -2,8 +2,7 @@
 #include "commands.h"
 #include "native_metal_depth_resolve.h"
 #include "native_metal_submission.h"
-#include <rex/graphics/pipeline/texture/util.h>
-#include <rex/graphics/xenos.h>
+#include <rex/xenos/texture.h>
 #include <cstring>
 #import <Metal/Metal.h>
 #include <filesystem>
@@ -39,7 +38,7 @@ int main(int argc,char** argv) try {
     e.SetGuestWriter([&](uint32_t a,std::span<const uint8_t> bytes,std::string&){Require(a+bytes.size()<=guest.size(),"write range");for(size_t i=0;i<bytes.size();++i){guest[a+i]=bytes[i];touched[a+i]=true;}return true;});
     Require(e.Execute(resolve,error),error);
     for(uint32_t y=0;y<32;++y)for(uint32_t x=0;x<64;++x){
-      auto a=0x10000+rex::graphics::texture_util::GetTiledOffset2D(x,y,64,2);
+      auto a=0x10000+rex::xenos::GetTiledOffset2D(x,y,64,2);
       Require(guest[a]==255&&guest[a+1]==255&&guest[a+2]==255&&guest[a+3]==0xA7,"actual tiled endian destination bytes");
     }
     for(size_t i=0;i<guest.size();++i)if(!touched[i])Require(guest[i]==0xCD,"resolve overwrote outside destination texels");
@@ -53,7 +52,7 @@ int main(int argc,char** argv) try {
     std::fill(guest.begin(),guest.end(),0xCD);std::fill(touched.begin(),touched.end(),false);
     Require(e.Execute(color_resolve,error),error);
     for(uint32_t y=0;y<32;++y)for(uint32_t x=0;x<64;++x){
-      auto a=0x10000+rex::graphics::texture_util::GetTiledOffset2D(x,y,64,2);
+      auto a=0x10000+rex::xenos::GetTiledOffset2D(x,y,64,2);
       if(y<16)Require(guest[a]==255&&guest[a+1]==255&&guest[a+2]==0&&guest[a+3]==0,"packed color band destination/endian/swap");
       else Require(guest[a]==0xCD&&guest[a+1]==0xCD&&guest[a+2]==0xCD&&guest[a+3]==0xCD,"color band overwrote untouched destination");
     }

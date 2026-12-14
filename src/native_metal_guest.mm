@@ -1254,8 +1254,6 @@ fragment half4 light_fragment(float4 position [[position]],
         target->dirty_by_cpu = false;
       }
       target->half_res_light = from_half_res_light && !reconstruct_lights;
-      auto resolve_guest_buffer = submission.GuestMemoryBuffer(device, guest_memory);
-      if(!resolve_guest_buffer){error="GPU resolve guest-memory mapping failed";return false;}
       auto& gpu_offsets = entry.gpu;
       if(!gpu_offsets)gpu_offsets=[device newBufferWithBytes:offsets.data() length:offsets.size()*4 options:MTLResourceStorageModeShared];
       if(!gpu_offsets){error="GPU resolve offset allocation failed";return false;}
@@ -1273,6 +1271,13 @@ fragment half4 light_fragment(float4 position [[position]],
           (GetNativeMetalSettings().defer_tiled_ram_scatter.Get()
                ? !can_defer_scatter
                : (dx != 0 || dy != 0 || uint32_t(w) != pitch || uint32_t(h) > dh));
+      auto get_scatter_guest_buffer = [&](uint32_t& out_offset) -> id<MTLBuffer> {
+        const uint64_t min_span = std::max<uint64_t>(uint64_t(max_offset) + 4u, uint64_t(pitch) * dh * 4u);
+        const uint32_t bounded_span = (base < (512ull << 20))
+            ? static_cast<uint32_t>(std::min<uint64_t>(min_span, (512ull << 20) - base))
+            : 0u;
+        return submission.GuestMemoryRangeBuffer(device, guest_memory, base, bounded_span, out_offset);
+      };
       Rect host_rect{};
       color_rs.Rectangle({uint32_t(x), uint32_t(y), uint32_t(w), uint32_t(h)}, host_rect);
       const uint32_t host_dx = color_rs.HostCoord(uint32_t(dx));
@@ -1317,12 +1322,15 @@ fragment half4 light_fragment(float4 position [[position]],
             target->swap_rb = false;
           }
           if (needs_immediate_ram) {
+            uint32_t scatter_offset = base;
+            id<MTLBuffer> scatter_buf = get_scatter_guest_buffer(scatter_offset);
+            if(!scatter_buf){error="GPU resolve guest-memory mapping failed";return false;}
             {
               timing::Scope write_scope(timing::ResolveGuestWrite);
               if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
             }
-            if(!ScatterResolvedColorToGuestGpu((__bridge void*)device,(__bridge void*)queue,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,target->swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale))return false;
+            if(!ScatterResolvedColorToGuestGpu((__bridge void*)device,(__bridge void*)queue,target->texture,(__bridge void*)scatter_buf,
+                rect,dx,dy,target->swap_rb,scatter_offset,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale))return false;
             target->ram_scatter_pending = false;
           } else {
             target->ram_scatter_pending = true;
@@ -1330,17 +1338,20 @@ fragment half4 light_fragment(float4 position [[position]],
           }
         } else {
           target->swap_rb = false;
+          uint32_t resolve_offset = base;
+          id<MTLBuffer> resolve_guest_buffer = get_scatter_guest_buffer(resolve_offset);
+          if(!resolve_guest_buffer){error="GPU resolve guest-memory mapping failed";return false;}
           if (needs_immediate_ram) {
             {
               timing::Scope write_scope(timing::ResolveGuestWrite);
               if(active_submission)active_submission->MarkGuestWrite(base,uint64_t(max_offset)+4);
             }
             if(!ResolveColorGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,true))return false;
+                rect,dx,dy,sample,swap_rb,resolve_offset,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,true))return false;
             target->ram_scatter_pending = false;
           } else {
             if(!ResolveColorGpu((__bridge void*)device,(__bridge void*)queue,(__bridge void*)source,target->texture,(__bridge void*)resolve_guest_buffer,
-                rect,dx,dy,sample,swap_rb,base,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,false))return false;
+                rect,dx,dy,sample,swap_rb,resolve_offset,endian,offsets,error,(__bridge void*)gpu_offsets,defer_resolve,color_scale,direct_single_color_resolve,false))return false;
             target->ram_scatter_pending = true;
             target->ram_scatter_bytes = max_offset + 4;
           }

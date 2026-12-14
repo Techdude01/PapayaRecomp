@@ -39,7 +39,7 @@ head_82166B08 = head_82166B08.replace("sub_8247AF40(", "head_sub_8247AF40(")
 head_82166B08 = head_82166B08.replace("sub_8247B018(", "head_sub_8247B018(")
 
 code = r"""#include "cosmic_destruct_pch.h"
-#include "shader_upload.h"
+#include "shader_direct_upload.h"
 #include "shader_packer.h"
 #include <algorithm>
 #include <chrono>
@@ -152,7 +152,8 @@ void InitContext(PPCContext& ctx, std::mt19937& rng, uint32_t r4, uint32_t r5, u
   else ctx.fpscr.DisableFlushMode();
 }
 
-bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, int trial) {
+unsigned direct_hits = 0;
+bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, int trial, bool direct = false) {
   // Randomize source buffer (including NaNs, -0.0, subnormals) and device shadow.
   uint8_t* src_o = rex::memory::GuestPtr<uint8_t*>(base_orig, kSrcBase);
   uint8_t* src_c = rex::memory::GuestPtr<uint8_t*>(base_cand, kSrcBase);
@@ -188,6 +189,7 @@ bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, i
     const uint32_t max_reg = (cnt == 4) ? 255u : 252u;
     uint32_t reg = (trial % 17 == 0) ? 0u : (trial % 19 == 0) ? max_reg : (rng() % (max_reg + 1));
     uint32_t ptr = kSrcBase + (rng() % 1024);
+    if (direct && (trial & 1)) ptr &= ~15u;
     if (trial % 23 == 0) ptr = 0u;  // null source pointer
     if (trial % 29 == 0) {
       // Overlapping device shadow (including partial overlap & exact alias).
@@ -231,6 +233,29 @@ bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, i
   std::memcpy(&ctx_cand, &ctx_orig, sizeof(ctx_orig));
   std::memcpy(&ctx_cand_snap, &ctx_orig, sizeof(ctx_orig));
 
+  if (direct) {
+    if (trial % 7 == 1) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x821673BC;
+    if (trial % 7 == 2) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x82167464;
+    if (trial % 7 == 3) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x12345678;
+    auto* stack_o = base_orig + kStackTop - 160;
+    auto* stack_c = base_cand + kStackTop - 160;
+    std::memset(stack_o, 0xA5, 160);
+    std::memset(stack_c, 0xA5, 160);
+    const bool handled = cosmic_destruct::TryDirectShaderUpload(ctx_cand, base_cand);
+    if (handled) {
+      ++direct_hits;
+      head_sub_82166B08(ctx_orig, base_orig);
+      if (kind > 1 || (stage != 0 && stage != 3) || ctx_cand_snap.lr == 0x12345678 || std::memcmp(dev_o, dev_c, kDeviceSize) ||
+          std::memcmp(stack_o, stack_c, 160) || std::memcmp(&ctx_orig, &ctx_cand, sizeof(ctx_orig))) {
+        std::fprintf(stderr, "Direct upload mismatch on trial %d stage %u\n", trial, stage);
+        return false;
+      }
+      return true;
+    }
+    if (std::memcmp(dev_o, dev_c, kDeviceSize) || std::memcmp(stack_o, stack_c, 160) ||
+        std::memcmp(&ctx_cand, &ctx_cand_snap, sizeof(ctx_cand))) return false;
+    return true;
+  }
   sub_82166B08(ctx_orig, base_orig);
   const bool handled = cosmic_destruct::PackAndUploadShaderConstants(ctx_cand, base_cand);
   if (!handled) {
@@ -323,9 +348,16 @@ int main() {
   for (int t = 0; t < 20000; ++t) {
     if (!RunParityTrial(base_orig, base_cand, rng, t)) return 1;
   }
+  std::mt19937 direct_rng(42);
+  for (int t = 0; t < 20000; ++t) {
+    if (!RunParityTrial(base_orig, base_cand, direct_rng, t, true)) return 3;
+  }
+  if (direct_hits < 1000) return 3;
+  std::printf("Direct upload parity passed %u full context, stack and device checks.\n", direct_hits);
   if (!RunFallbackSuite(base_cand, rng)) return 2;
   std::printf("Parity: PASSED 20,000 randomized/edge trials + 9 fallback untouched checks.\n");
 
+  if (std::getenv("COSMIC_PARITY_ONLY")) return 0;
   // Microbenchmark setup
   SeedBaseRegions(base_orig, __builtin_bswap32(0x3F800000u));
   uint8_t* src = rex::memory::GuestPtr<uint8_t*>(base_orig, kSrcBase);

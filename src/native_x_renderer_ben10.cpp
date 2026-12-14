@@ -1,6 +1,6 @@
 // cosmic_destruct - Ben 10: Ultimate Alien - Cosmic Destruction XDK D3D Hooks & Profile
 
-#include "shader_upload.h"
+#include "shader_direct_upload.h"
 
 #define PAPAYA_FAST_CONSTANT_UPLOAD 1
 #define PAPAYA_NXR_NAMESPACE cosmic_destruct
@@ -49,7 +49,16 @@
 
 #include "native_x_renderer_papaya_impl.h"
 
-#ifdef COSMIC_SHADER_UPLOAD_PROBE
+#ifndef COSMIC_SHADER_UPLOAD_PROBE
+REX_EXTERN(__imp__sub_82166B08);
+REX_HOOK_RAW(sub_82166B08) {
+  if (!native_x_renderer::detail::g_track_shadow_setters &&
+      !cosmic_destruct::g_hooks_active.load(std::memory_order_relaxed) &&
+      cosmic::metal::GetNativeMetalSettings().direct_shader_upload.Get() &&
+      cosmic_destruct::TryDirectShaderUpload(ctx, base)) return;
+  __imp__sub_82166B08(ctx, base);
+}
+#else
 // Identify the caller before the shared packing routine overwrites the guest LR.
 // Leave every guest store, dirty bit update and register side effect intact.
 namespace {

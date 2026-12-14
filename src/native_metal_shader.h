@@ -7,10 +7,13 @@
 
 #include <rex/xenos/register.h>
 #include "native_metal_msl_translator.h"
+#include "native_metal_draw_layout.h"
 
 namespace cosmic::metal {
 
 struct TranslatedPair {
+  ConstantLayout vertex_layout, pixel_layout;
+  std::vector<uint8_t> vertex_slots;
   bool pixel_uses_fetches = false;
   uint32_t vertex_fetches_bytes = 0;
   std::string vertex_msl, pixel_msl;

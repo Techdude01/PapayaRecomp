@@ -411,22 +411,11 @@ bool BlitResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,Rect host_rect,
  }
 }
 
-bool RenderResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,Rect host_rect,
-                              uint32_t host_dx,uint32_t host_dy,bool swap_rb,
-                              std::string& e,bool defer){
- @autoreleasepool {
- timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
- auto d=(__bridge id<MTLDevice>)dp;
- auto q=(__bridge id<MTLCommandQueue>)qp;
- auto source=(__bridge id<MTLTexture>)sp;auto target=(__bridge id<MTLTexture>)tp;
- if(!source||!target||source.sampleCount!=1||target.sampleCount!=1||
-    !Bounds(source,host_rect)||
-    uint64_t(host_dx)+host_rect.width>target.width||uint64_t(host_dy)+host_rect.height>target.height||
-    source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
-   e="Render single-sample color resolve contract invalid";return false;
- }
- static id<MTLRenderPipelineState> s_render_resolve_pso = nil;
- if(!s_render_resolve_pso){
+static id<MTLRenderPipelineState> RenderResolvePipeline(id<MTLDevice> d, std::string& e) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+ static id<MTLRenderPipelineState> pipeline = nil;
+ if (!pipeline || pipeline.device != d) {
    NSString* text=@R"(#include <metal_stdlib>
 using namespace metal;
 struct VertexOut {
@@ -449,15 +438,34 @@ fragment half4 resolve_fs(VertexOut in [[stage_in]],
   return c;
 }
 )";
-   auto library=Library(d,text,e);if(!library)return false;
+   auto library=Library(d,text,e);if(!library)return nil;
    auto desc=[MTLRenderPipelineDescriptor new];
    desc.vertexFunction=[library newFunctionWithName:@"resolve_vs"];
    desc.fragmentFunction=[library newFunctionWithName:@"resolve_fs"];
    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
    NSError* err=nil;
-   s_render_resolve_pso=[d newRenderPipelineStateWithDescriptor:desc error:&err];
-   if(!s_render_resolve_pso){e=err.localizedDescription.UTF8String?:"Render resolve PSO failed";return false;}
+   pipeline=[d newRenderPipelineStateWithDescriptor:desc error:&err];
+   if(!pipeline){e=err.localizedDescription.UTF8String?:"Render resolve PSO failed";return nil;}
  }
+  return pipeline;
+}
+
+bool RenderResolveColorPrivate(void* dp,void* qp,void* sp,void* tp,Rect host_rect,
+                              uint32_t host_dx,uint32_t host_dy,bool swap_rb,
+                              std::string& e,bool defer){
+ @autoreleasepool {
+ timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
+ auto d=(__bridge id<MTLDevice>)dp;
+ auto q=(__bridge id<MTLCommandQueue>)qp;
+ auto source=(__bridge id<MTLTexture>)sp;auto target=(__bridge id<MTLTexture>)tp;
+ if(!source||!target||source.sampleCount!=1||target.sampleCount!=1||
+    !Bounds(source,host_rect)||
+    uint64_t(host_dx)+host_rect.width>target.width||uint64_t(host_dy)+host_rect.height>target.height||
+    source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
+   e="Render single-sample color resolve contract invalid";return false;
+ }
+ auto pipeline = RenderResolvePipeline(d, e);
+ if (!pipeline) return false;
  auto command=BatchCommand(q,/*keep_render=*/false,/*keep_compute=*/false);
  auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
  const bool full_target = (host_dx == 0 && host_dy == 0 && host_rect.width == target.width && host_rect.height == target.height);
@@ -473,7 +481,7 @@ fragment half4 resolve_fs(VertexOut in [[stage_in]],
    c->RecordEncoderStart(MetalGpuCensus::encoding_frame_id,EncoderKind::kRender,EncoderRole::kColorResolve,
        EncoderBreakReason::kOther,ClearEligibility::kNone,sig);
  }
- [encoder setRenderPipelineState:s_render_resolve_pso];
+ [encoder setRenderPipelineState:pipeline];
  MTLViewport vp = { double(host_dx), double(host_dy), double(host_rect.width), double(host_rect.height), 0.0, 1.0 };
  [encoder setViewport:vp];
  MTLScissorRect sc = { host_dx, host_dy, host_rect.width, host_rect.height };
@@ -493,20 +501,11 @@ fragment half4 resolve_fs(VertexOut in [[stage_in]],
  }
 }
 
-bool SeedResolvedColorFromGuest(void* dp,void* qp,void* sp,void* tp,
-                                uint32_t dst_w,uint32_t dst_h,bool swap_rb,
-                                std::string& e,bool defer){
- @autoreleasepool {
-  auto d=(__bridge id<MTLDevice>)dp;
-  auto q=(__bridge id<MTLCommandQueue>)qp;
-  auto source=(__bridge id<MTLTexture>)sp;
-  auto target=(__bridge id<MTLTexture>)tp;
-  if(!d||!q||!source||!target||!dst_w||!dst_h||dst_w>target.width||dst_h>target.height||
-     source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
-    return false;
-  }
-  static id<MTLRenderPipelineState> s_seed_pso = nil;
-  if(!s_seed_pso){
+static id<MTLRenderPipelineState> SeedPipeline(id<MTLDevice> d, std::string& e) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  static id<MTLRenderPipelineState> pipeline = nil;
+  if (!pipeline || pipeline.device != d) {
     NSString* text=@R"(#include <metal_stdlib>
 using namespace metal;
 struct SeedOut {
@@ -529,15 +528,34 @@ fragment half4 seed_fs(SeedOut in [[stage_in]],
 }
 )";
     NSError* err=nil;
+    timing::Scope compile(timing::ShaderTranslateCompile);
     auto lib=[d newLibraryWithSource:text options:nil error:&err];
-    if(!lib){e=err?err.localizedDescription.UTF8String:"seed shader compile failed";return false;}
+    compile.Stop();
+    if(!lib){e=err?err.localizedDescription.UTF8String:"seed shader compile failed";return nil;}
     auto desc=[MTLRenderPipelineDescriptor new];
     desc.vertexFunction=[lib newFunctionWithName:@"seed_vs"];
     desc.fragmentFunction=[lib newFunctionWithName:@"seed_fs"];
     desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
-    s_seed_pso=[d newRenderPipelineStateWithDescriptor:desc error:&err];
-    if(!s_seed_pso){e=err?err.localizedDescription.UTF8String:"seed pso failed";return false;}
+    pipeline=[d newRenderPipelineStateWithDescriptor:desc error:&err];
+    if(!pipeline){e=err?err.localizedDescription.UTF8String:"seed pso failed";return nil;}
   }
+  return pipeline;
+}
+
+bool SeedResolvedColorFromGuest(void* dp,void* qp,void* sp,void* tp,
+                                uint32_t dst_w,uint32_t dst_h,bool swap_rb,
+                                std::string& e,bool defer){
+ @autoreleasepool {
+  auto d=(__bridge id<MTLDevice>)dp;
+  auto q=(__bridge id<MTLCommandQueue>)qp;
+  auto source=(__bridge id<MTLTexture>)sp;
+  auto target=(__bridge id<MTLTexture>)tp;
+  if(!d||!q||!source||!target||!dst_w||!dst_h||dst_w>target.width||dst_h>target.height||
+     source.pixelFormat!=MTLPixelFormatRGBA8Unorm||target.pixelFormat!=MTLPixelFormatRGBA8Unorm){
+    return false;
+  }
+  auto pipeline = SeedPipeline(d, e);
+  if (!pipeline) return false;
   auto command=BatchCommand(q);
   if(!command){e="seed command buffer unavailable";return false;}
   auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
@@ -548,7 +566,7 @@ fragment half4 seed_fs(SeedOut in [[stage_in]],
   if(!enc){e="seed render encoder unavailable";return false;}
   [enc setViewport:MTLViewport{0.0,0.0,double(dst_w),double(dst_h),0.0,1.0}];
   [enc setScissorRect:MTLScissorRect{0,0,dst_w,dst_h}];
-  [enc setRenderPipelineState:s_seed_pso];
+  [enc setRenderPipelineState:pipeline];
   [enc setFragmentTexture:source atIndex:0];
   uint32_t swap_flag=swap_rb?1u:0u;
   [enc setFragmentBytes:&swap_flag length:sizeof(swap_flag) atIndex:0];
@@ -558,22 +576,11 @@ fragment half4 seed_fs(SeedOut in [[stage_in]],
  }
 }
 
-bool ScatterResolvedColorToGuestGpu(void* dp,void* qp,void* sp,void* bp,Rect r,uint32_t dx,uint32_t dy,
-                                    bool swap,uint32_t base,uint32_t endian,
-                                    const std::vector<uint32_t>& offsets,std::string& e,
-                                    void* cached_offsets,bool defer,uint32_t render_scale){
- @autoreleasepool {
- timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
- auto d=(__bridge id<MTLDevice>)dp;auto q=(__bridge id<MTLCommandQueue>)qp;
- auto source=(__bridge id<MTLTexture>)sp;auto guest=(__bridge id<MTLBuffer>)bp;
- Rect host{};
- if(!RenderScale{render_scale}.Rectangle(r,host)||!Bounds(source,host)||!guest||
-    source.pixelFormat!=MTLPixelFormatRGBA8Unorm||source.sampleCount!=1||
-    (endian!=0&&endian!=2)||offsets.size()!=size_t(r.width)*r.height){
-   e="GPU 1x guest scatter contract invalid";return false;
- }
- static id<MTLComputePipelineState> s_scatter_pso = nil;
- if(!s_scatter_pso){
+static id<MTLComputePipelineState> ScatterPipeline(id<MTLDevice> d, std::string& e) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+ static id<MTLComputePipelineState> pipeline = nil;
+ if (!pipeline || pipeline.device != d) {
    NSString* text=@R"(#include <metal_stdlib>
 using namespace metal;
 kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]],
@@ -594,10 +601,29 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
   if(dest.w==2)word=((word&255)<<24)|((word&65280)<<8)|((word>>8)&65280)|(word>>24);
   guest[(dest.z+offsets[gp.y*r.z+gp.x])/4]=word;
 })";
-   auto library=Library(d,text,e);if(!library)return false;NSError* error=nil;
-   s_scatter_pso=[d newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_guest_1x"] error:&error];
-   if(!s_scatter_pso){e=error.localizedDescription.UTF8String?:"1x scatter pipeline failed";return false;}
+   auto library=Library(d,text,e);if(!library)return nil;NSError* error=nil;
+   pipeline=[d newComputePipelineStateWithFunction:[library newFunctionWithName:@"scatter_guest_1x"] error:&error];
+   if(!pipeline){e=error.localizedDescription.UTF8String?:"1x scatter pipeline failed";return nil;}
  }
+  return pipeline;
+}
+
+bool ScatterResolvedColorToGuestGpu(void* dp,void* qp,void* sp,void* bp,Rect r,uint32_t dx,uint32_t dy,
+                                    bool swap,uint32_t base,uint32_t endian,
+                                    const std::vector<uint32_t>& offsets,std::string& e,
+                                    void* cached_offsets,bool defer,uint32_t render_scale){
+ @autoreleasepool {
+ timing::Scope val_timing(timing::ResolveCpuValidationEncoding);
+ auto d=(__bridge id<MTLDevice>)dp;auto q=(__bridge id<MTLCommandQueue>)qp;
+ auto source=(__bridge id<MTLTexture>)sp;auto guest=(__bridge id<MTLBuffer>)bp;
+ Rect host{};
+ if(!RenderScale{render_scale}.Rectangle(r,host)||!Bounds(source,host)||!guest||
+    source.pixelFormat!=MTLPixelFormatRGBA8Unorm||source.sampleCount!=1||
+    (endian!=0&&endian!=2)||offsets.size()!=size_t(r.width)*r.height){
+   e="GPU 1x guest scatter contract invalid";return false;
+ }
+ auto pipeline = ScatterPipeline(d, e);
+ if (!pipeline) return false;
  auto offset_buffer=(__bridge id<MTLBuffer>)cached_offsets;
  if(!offset_buffer)offset_buffer=[d newBufferWithBytes:offsets.data() length:offsets.size()*4 options:MTLResourceStorageModeShared];
  auto command=BatchCommand(q,/*keep_render=*/false,/*keep_compute=*/defer);
@@ -608,7 +634,7 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
    if(defer&&active_submission)active_submission->compute_encoder=encoder;
  }
  uint32_t dest[4]={dx,dy,base,endian};int32_t options[4]={-1,swap,int32_t(RenderScale{render_scale}.Num()),0};
- [encoder setComputePipelineState:s_scatter_pso];[encoder setTexture:source atIndex:0];
+ [encoder setComputePipelineState:pipeline];[encoder setTexture:source atIndex:0];
  [encoder setBuffer:guest offset:0 atIndex:0];[encoder setBuffer:offset_buffer offset:0 atIndex:1];
  [encoder setBytes:&r length:sizeof(r) atIndex:2];[encoder setBytes:dest length:sizeof(dest) atIndex:3];
  [encoder setBytes:options length:sizeof(options) atIndex:4];
@@ -619,11 +645,17 @@ kernel void scatter_guest_1x(texture2d<float,access::read> source [[texture(0)]]
  }
 }
 
-void WarmupGuestColorDetile(void* device) {
+bool WarmupColorResolvePipelines(void* device, std::string& error) {
   @autoreleasepool {
-    if (!device) return;
-    std::string error;
-    (void)GuestColorDetilePipeline((__bridge id<MTLDevice>)device, error);
+    if (!device) { error = "missing color resolve device"; return false; }
+    auto d = (__bridge id<MTLDevice>)device;
+    // A partial RGBA8 resolve can require all four in one frame. Try each
+    // independently so a failed compile doesn't leave the others cold.
+    bool ready = GuestColorDetilePipeline(d, error) != nil;
+    ready &= RenderResolvePipeline(d, error) != nil;
+    ready &= ScatterPipeline(d, error) != nil;
+    ready &= SeedPipeline(d, error) != nil;
+    return ready;
   }
 }
 
@@ -651,6 +683,7 @@ bool DetileGuestColor(void* dp, void* qp, void* guest_buffer, uint32_t base,
   [encoder setBuffer:offset_buffer offset:0 atIndex:1];
   [encoder setBytes:&swap length:sizeof(swap) atIndex:2];
   [encoder setTexture:target atIndex:0];
+  [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   const NSUInteger rows = std::min<NSUInteger>(8, pipeline.maxTotalThreadsPerThreadgroup / 8);
   [encoder dispatchThreads:MTLSizeMake(target.width, target.height, 1)
      threadsPerThreadgroup:MTLSizeMake(8, rows, 1)];

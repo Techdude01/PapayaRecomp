@@ -62,6 +62,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
   REX_SETTING(bool, trust_dxt_write_watch, true,
               "[Perf] Trust physical memory write-watch invalidation for DXT textures");
+  REX_SETTING(bool, direct_shader_upload, false,
+              "[Perf] Fuse aligned Cosmic single-stage shader constant uploads");
   REX_SETTING(bool, vertex_write_watch_shadow, false,
               "[Diagnostic] Compare vertex write-watch predictions against ring bytes");
   REX_SETTING(bool, vertex_write_watch_fast_path, false,

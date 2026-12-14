@@ -2,6 +2,8 @@
 
 Use `tools/run-game` / `tools/run-cvar` for benchmark runs, `tools/metal-ab` (or `tools/compare-ab-frames` for visual frame diffs) for A/B triage, and `tools/crop-inspect` for gross visual checks. Each managed run writes self-contained artifacts under `out/runs/`. Record accepted baselines in [level-visual-acceptance.md](level-visual-acceptance.md).
 
+See the [Amazon and AmpFibian handoff](AMAZON-AMPFIBIAN-HANDOFF.md) for the combined route, the remaining transformation stall and the latest single-run comparison.
+
 ## Active baseline (Native Metal 1440p @ 180 Hz)
 
 - **Latest standalone 1440p @ 180 Hz Amazon baseline (`2026-12-10`):** `metal-native-1440p-standalone` on ThinLTO/PGO (`935678`, commit `74f5850`: `6.069 ms` heavy mean / `6.545 ms` full replay mean, `152.8` full / `157.3` heavy guest FPS; prior `9dbd91` `6.002 ms` heavy mean).
