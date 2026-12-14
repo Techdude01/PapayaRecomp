@@ -105,6 +105,45 @@ class MetalDeferredClearTracker {
             rect[2] >= int32_t(att_width) && rect[3] >= int32_t(att_height));
   }
 
+  // Pure-C++ core entrypoints (shared by ObjC wrappers and offline tests).
+  bool RecordDeferredClearColorPtr(void* texture_ptr,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint8_t sample_count,
+                                   const std::array<float, 4>& rgba,
+                                   uint32_t edram_base_tiles,
+                                   uint32_t edram_tile_count,
+                                   bool& was_coalesced);
+
+  bool RecordDeferredClearDepthStencilPtr(void* texture_ptr,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint8_t sample_count,
+                                          bool clear_depth, float depth_val,
+                                          bool clear_stencil, uint8_t stencil_val,
+                                          uint32_t edram_base_tiles,
+                                          uint32_t edram_tile_count,
+                                          bool& was_coalesced);
+
+  bool ConsumeForDrawPassPtr(void* color_ptr,
+                             void* depth_ptr,
+                             ConsumedLoadClear& color_consumed,
+                             ConsumedLoadClear& depth_stencil_consumed);
+
+  bool MaterializeTargetPtr(void* texture_ptr, ClearMaterializeReason reason, std::string& error);
+
+  bool MaterializeEdramRange(uint32_t base_tile, uint32_t tile_count, ClearMaterializeReason reason, std::string& error);
+
+  void DiscardPendingClearPtr(void* texture_ptr, ClearAspectMask aspects) noexcept;
+
+  bool HasPendingColorClearPtr(void* texture_ptr) const noexcept {
+    if (!enabled_ || !texture_ptr) return false;
+    for (const auto& entry : entries_) {
+      if (entry.active && entry.texture_ptr == texture_ptr && entry.color_pending) return true;
+    }
+    return false;
+  }
+
 #ifdef __OBJC__
   bool RecordDeferredClearColor(id<MTLTexture> texture,
                                 const std::array<float, 4>& rgba,
@@ -126,15 +165,8 @@ class MetalDeferredClearTracker {
 
   bool MaterializeTarget(id<MTLTexture> texture, ClearMaterializeReason reason, std::string& error);
 
-  bool MaterializeEdramRange(uint32_t base_tile, uint32_t tile_count, ClearMaterializeReason reason, std::string& error);
-
   bool HasPendingColorClear(id<MTLTexture> texture) const noexcept {
-    if (!enabled_ || !texture) return false;
-    void* ptr = (__bridge void*)texture;
-    for (const auto& entry : entries_) {
-      if (entry.active && entry.texture_ptr == ptr && entry.color_pending) return true;
-    }
-    return false;
+    return texture ? HasPendingColorClearPtr((__bridge void*)texture) : false;
   }
 #endif
 
@@ -147,6 +179,17 @@ class MetalDeferredClearTracker {
   static void SetActiveTracker(MetalDeferredClearTracker* tracker);
 
  private:
+  PendingClearEntry* RecordColorSlot(void* ptr, uint32_t width, uint32_t height,
+                                     uint8_t sample_count, const std::array<float, 4>& rgba,
+                                     uint32_t edram_base_tiles, uint32_t edram_tile_count,
+                                     bool& was_coalesced) noexcept;
+  PendingClearEntry* RecordDepthStencilSlot(void* ptr, uint32_t width, uint32_t height,
+                                            uint8_t sample_count,
+                                            bool clear_depth, float depth_val,
+                                            bool clear_stencil, uint8_t stencil_val,
+                                            uint32_t edram_base_tiles, uint32_t edram_tile_count,
+                                            bool& was_coalesced) noexcept;
+
   bool enabled_ = false;
   std::array<PendingClearEntry, kMaxPendingClearTargets> entries_{};
   MaterializeFn materialize_cb_;

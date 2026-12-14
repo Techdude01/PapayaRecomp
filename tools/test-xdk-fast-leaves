@@ -1,0 +1,469 @@
+#!/usr/bin/env -S uv run --no-project python
+"""Offline parity + microbenchmark harness for XDK fast leaves (SetTexture, EmitDirtyFloatConstants, Memcpy)."""
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+build = root / (sys.argv[1] if len(sys.argv) > 1 else "out/build/mac-arm64-lto")
+generated = root / "generated/default"
+source = root / "src/native_x_renderer_ben10.cpp"
+entry = next(e for e in json.loads((build / "compile_commands.json").read_text())
+             if e["file"] == str(source))
+flags = [a for a in shlex.split(entry["command"])
+         if a != "-c" and not a.startswith(("-fprofile", "-flto"))]
+
+wanted = {
+    "__savegprlr_20", "__restgprlr_20",
+    "__savegprlr_22", "__restgprlr_22",
+    "sub_821A81D8", "sub_824846E0",
+    "sub_8248D360", "sub_8245DC90",
+}
+functions = {}
+pattern = re.compile(
+    r"^DEFINE_REX_FUNC\((" + "|".join(re.escape(w) for w in wanted) + r")\)\s*\{.*?^\}",
+    re.M | re.S,
+)
+for path in generated.glob("cosmic_destruct_recomp.*.cpp"):
+    for match in pattern.finditer(path.read_text()):
+        functions[match[1]] = match[0]
+    if len(functions) == len(wanted):
+        break
+
+missing = wanted - functions.keys()
+if missing:
+    raise SystemExit(f"Missing generated functions: {sorted(missing)}")
+
+code = r"""#include "cosmic_destruct_pch.h"
+#include "xdk_fast_leaves.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <sys/mman.h>
+#include <vector>
+
+DECLARE_REX_FUNC(__savegprlr_20);
+DECLARE_REX_FUNC(__restgprlr_20);
+DECLARE_REX_FUNC(__savegprlr_22);
+DECLARE_REX_FUNC(__restgprlr_22);
+DECLARE_REX_FUNC(sub_8248BB68);
+DECLARE_REX_FUNC(sub_8248C980);
+DECLARE_REX_FUNC(sub_824846E0);
+DECLARE_REX_FUNC(sub_821A81D8);
+DECLARE_REX_FUNC(sub_8248D360);
+DECLARE_REX_FUNC(sub_8245DC90);
+
+DEFINE_REX_FUNC(sub_8248BB68) { std::abort(); }
+DEFINE_REX_FUNC(sub_8248C980) { std::abort(); }
+"""
+
+for name in ("__savegprlr_20", "__restgprlr_20", "__savegprlr_22", "__restgprlr_22",
+             "sub_824846E0", "sub_821A81D8", "sub_8248D360", "sub_8245DC90"):
+    code += functions[name] + "\n"
+
+code += r"""
+namespace {
+constexpr uint32_t kDeviceAddr = 0x40010000u;
+constexpr uint32_t kDeviceSize = 16384u;
+constexpr uint32_t kStackTop = 0x70010000u;
+constexpr uint32_t kRingAddr = 0x84000000u;
+constexpr uint32_t kRingSize = 65536u;
+constexpr uint32_t kTexNewAddr = 0x85000000u;
+constexpr uint32_t kTexOldAddr = 0x85010000u;
+constexpr uint32_t kTexBlockSize = 256u;
+constexpr uint32_t kSrcAddr = 0x86000000u;
+constexpr uint32_t kDstAddr = 0x86010000u;
+constexpr size_t kGuestMapSize = 0x100004000ULL;
+
+inline void WriteBe32(uint8_t* base, uint32_t addr, uint32_t val) {
+  const uint32_t be = __builtin_bswap32(val);
+  std::memcpy(rex::memory::GuestPtr<uint8_t*>(base, addr), &be, 4);
+}
+
+uint8_t* MapGuest() {
+  void* p = mmap(nullptr, kGuestMapSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) {
+    perror("mmap");
+    std::abort();
+  }
+  return static_cast<uint8_t*>(p);
+}
+
+bool NonVolatileEqual(const PPCContext& a, const PPCContext& b) {
+  if (a.r1.u64 != b.r1.u64 || a.r2.u64 != b.r2.u64 || a.r13.u64 != b.r13.u64 || a.lr != b.lr) return false;
+  if (a.fpscr.csr != b.fpscr.csr) return false;
+  if (a.cr2.eq != b.cr2.eq || a.cr2.lt != b.cr2.lt || a.cr2.gt != b.cr2.gt || a.cr2.so != b.cr2.so) return false;
+  if (a.cr3.eq != b.cr3.eq || a.cr3.lt != b.cr3.lt || a.cr3.gt != b.cr3.gt || a.cr3.so != b.cr3.so) return false;
+  if (a.cr4.eq != b.cr4.eq || a.cr4.lt != b.cr4.lt || a.cr4.gt != b.cr4.gt || a.cr4.so != b.cr4.so) return false;
+  const PPCRegister* ra = &a.r14;
+  const PPCRegister* rb = &b.r14;
+  for (int i = 0; i < 18; ++i) if (ra[i].u64 != rb[i].u64) return false;
+  const PPCRegister* fa = &a.f14;
+  const PPCRegister* fb = &b.f14;
+  for (int i = 0; i < 18; ++i) if (fa[i].u64 != fb[i].u64) return false;
+  const PPCVRegister* va = &a.v64;
+  const PPCVRegister* vb = &b.v64;
+  for (int i = 0; i < 64; ++i) if (std::memcmp(&va[i], &vb[i], 16) != 0) return false;
+  return true;
+}
+
+void FillRandom(uint8_t* p, uint32_t n, std::mt19937& rng) {
+  for (uint32_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(rng());
+}
+
+void InitCtx(PPCContext& ctx, std::mt19937& rng) {
+  std::memset(&ctx, 0, sizeof(ctx));
+  ctx.r1.u64 = kStackTop;
+  ctx.lr = 0x82123456u;
+  ctx.r20.u64 = rng();
+  ctx.r22.u64 = rng();
+  ctx.r28.u64 = rng();
+  ctx.r30.u64 = rng();
+  ctx.r31.u64 = rng();
+}
+
+bool TestSetTexture(uint8_t* base_o, uint8_t* base_c, std::mt19937& rng) {
+  for (int t = 0; t < 10000; ++t) {
+    uint8_t* dev_o = rex::memory::GuestPtr<uint8_t*>(base_o, kDeviceAddr);
+    uint8_t* dev_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDeviceAddr);
+    uint8_t* tn_o = rex::memory::GuestPtr<uint8_t*>(base_o, kTexNewAddr);
+    uint8_t* tn_c = rex::memory::GuestPtr<uint8_t*>(base_c, kTexNewAddr);
+    uint8_t* to_o = rex::memory::GuestPtr<uint8_t*>(base_o, kTexOldAddr);
+    uint8_t* to_c = rex::memory::GuestPtr<uint8_t*>(base_c, kTexOldAddr);
+    FillRandom(dev_o, kDeviceSize, rng);
+    FillRandom(tn_o, kTexBlockSize, rng);
+    FillRandom(to_o, kTexBlockSize, rng);
+
+    const uint32_t slot = rng() % 26u;
+    const uint32_t fence = 1u + (rng() % 100000u);
+    const uint32_t old_tex = (t % 3 == 0) ? 0u : kTexOldAddr;
+    const uint32_t new_tex = (t % 4 == 0) ? 0u : kTexNewAddr;
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kFenceCounter, fence);
+    WriteBe32(base_o, kDeviceAddr + (slot + 3180u) * 4u, old_tex);
+    // Exercise both 0x80000000+ (phys +0x1000) and 0x20000000 (phys +0) address encodings in t32/t48.
+    if (t % 5 == 0) {
+      WriteBe32(base_o, kTexNewAddr + 32u, (rng() & ~0xFFFu) | 0x80000000u);
+      WriteBe32(base_o, kTexNewAddr + 48u, (rng() & ~0xFFFu) | 0x80000000u);
+    }
+    std::memcpy(dev_c, dev_o, kDeviceSize);
+    std::memcpy(tn_c, tn_o, kTexBlockSize);
+    std::memcpy(to_c, to_o, kTexBlockSize);
+
+    PPCContext co{}, cc{};
+    InitCtx(co, rng);
+    co.r3.u64 = kDeviceAddr;
+    co.r4.u64 = slot;
+    co.r5.u64 = new_tex;
+    const bool direct_inner = (t & 1) != 0;
+    if (direct_inner) {
+      co.r6.u64 = 1ULL << (rng() % 64);
+    } else {
+      co.r6.u64 = rng();
+    }
+    std::memcpy(&cc, &co, sizeof(co));
+
+    if (direct_inner) {
+      sub_824846E0(co, base_o);
+      if (!cosmic_destruct::FastSetTexture(cc, base_c)) {
+        std::fprintf(stderr, "FastSetTexture unexpected fallback trial %d\n", t);
+        return false;
+      }
+    } else {
+      sub_821A81D8(co, base_o);
+      if (!cosmic_destruct::FastSetTextureWrapper(cc, base_c)) {
+        std::fprintf(stderr, "FastSetTextureWrapper unexpected fallback trial %d\n", t);
+        return false;
+      }
+      if (co.r3.u64 != cc.r3.u64) {
+        std::fprintf(stderr, "FastSetTextureWrapper r3 mismatch trial %d\n", t);
+        return false;
+      }
+    }
+    if (std::memcmp(dev_o, dev_c, kDeviceSize) != 0 ||
+        std::memcmp(to_o, to_c, kTexBlockSize) != 0 ||
+        !NonVolatileEqual(co, cc)) {
+      std::fprintf(stderr, "SetTexture parity mismatch on trial %d (inner=%d slot=%u)\n", t, direct_inner, slot);
+      return false;
+    }
+  }
+
+  // Fallback untouched checks: fence_counter==0 with old_tex!=0, slot>=26, null dev.
+  uint8_t* dev_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDeviceAddr);
+  WriteBe32(base_c, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kFenceCounter, 0u);
+  WriteBe32(base_c, kDeviceAddr + (3 + 3180u) * 4u, kTexOldAddr);
+  uint8_t dev_snap[kDeviceSize];
+  std::memcpy(dev_snap, dev_c, kDeviceSize);
+  PPCContext cc{}, snap{};
+  InitCtx(cc, rng);
+  cc.r3.u64 = kDeviceAddr; cc.r4.u64 = 3; cc.r5.u64 = kTexNewAddr;
+  std::memcpy(&snap, &cc, sizeof(cc));
+  if (cosmic_destruct::FastSetTextureWrapper(cc, base_c) ||
+      std::memcmp(dev_snap, dev_c, kDeviceSize) != 0 ||
+      std::memcmp(&snap, &cc, sizeof(cc)) != 0) {
+    std::fprintf(stderr, "SetTexture fallback mutated state\n");
+    return false;
+  }
+  cc.r4.u64 = 26;
+  std::memcpy(&snap, &cc, sizeof(cc));
+  if (cosmic_destruct::FastSetTextureWrapper(cc, base_c) ||
+      std::memcmp(&snap, &cc, sizeof(cc)) != 0) {
+    std::fprintf(stderr, "SetTexture slot OOB fallback failed\n");
+    return false;
+  }
+  return true;
+}
+
+bool TestEmitDirty(uint8_t* base_o, uint8_t* base_c, std::mt19937& rng) {
+  for (int t = 0; t < 10000; ++t) {
+    uint8_t* dev_o = rex::memory::GuestPtr<uint8_t*>(base_o, kDeviceAddr);
+    uint8_t* dev_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDeviceAddr);
+    uint8_t* ring_o = rex::memory::GuestPtr<uint8_t*>(base_o, kRingAddr);
+    uint8_t* ring_c = rex::memory::GuestPtr<uint8_t*>(base_c, kRingAddr);
+    uint8_t* src_o = rex::memory::GuestPtr<uint8_t*>(base_o, kSrcAddr);
+    uint8_t* src_c = rex::memory::GuestPtr<uint8_t*>(base_c, kSrcAddr);
+
+    FillRandom(dev_o, kDeviceSize, rng);
+    FillRandom(ring_o, kRingSize, rng);
+    FillRandom(src_o, 4096u, rng);
+
+    const uint32_t wptr_align = (t & 3) * 4u;
+    const uint32_t wptr = kRingAddr + 64u + wptr_align;
+    const uint32_t wend = kRingAddr + kRingSize - 16u;
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, wptr);
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferEnd, wend);
+
+    uint64_t mask = (uint64_t(rng()) << 32) | rng();
+    if (t % 17 == 0) mask = UINT64_MAX;
+    else if (t % 19 == 0) mask = 1ULL << (rng() % 64);
+    else if (t % 23 == 0) mask = 0xF00F000000000001ULL;
+    if (mask == 0) mask = 1ULL;
+
+    const uint32_t base_reg = 0x4000u + (rng() % 256u) * 4u;
+    std::memcpy(dev_c, dev_o, kDeviceSize);
+    std::memcpy(ring_c, ring_o, kRingSize);
+    std::memcpy(src_c, src_o, 4096u);
+
+    PPCContext co{}, cc{};
+    InitCtx(co, rng);
+    co.r3.u64 = kDeviceAddr;
+    co.r4.u64 = mask;
+    co.r5.u64 = base_reg;
+    co.r6.u64 = kSrcAddr;
+    std::memcpy(&cc, &co, sizeof(co));
+
+    sub_8248D360(co, base_o);
+    if (!cosmic_destruct::FastEmitDirtyFloatConstants(cc, base_c)) {
+      std::fprintf(stderr, "FastEmitDirtyFloatConstants unexpected fallback trial %d\n", t);
+      return false;
+    }
+    if (std::memcmp(dev_o, dev_c, kDeviceSize) != 0 ||
+        std::memcmp(ring_o, ring_c, kRingSize) != 0 ||
+        !NonVolatileEqual(co, cc)) {
+      std::fprintf(stderr, "EmitDirty parity mismatch on trial %d (align=%u mask=%llx)\n",
+                   t, wptr_align, (unsigned long long)mask);
+      return false;
+    }
+  }
+
+  // Fallback untouched check: ring near end.
+  uint8_t* dev_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDeviceAddr);
+  uint8_t* ring_c = rex::memory::GuestPtr<uint8_t*>(base_c, kRingAddr);
+  WriteBe32(base_c, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, kRingAddr + 64u);
+  WriteBe32(base_c, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferEnd, kRingAddr + 128u);
+  uint8_t dev_snap[kDeviceSize], ring_snap[kRingSize];
+  std::memcpy(dev_snap, dev_c, kDeviceSize);
+  std::memcpy(ring_snap, ring_c, kRingSize);
+  PPCContext cc{}, snap{};
+  InitCtx(cc, rng);
+  cc.r3.u64 = kDeviceAddr; cc.r4.u64 = 0xFF00000000000000ULL; cc.r5.u64 = 0x4000u; cc.r6.u64 = kSrcAddr;
+  std::memcpy(&snap, &cc, sizeof(cc));
+  if (cosmic_destruct::FastEmitDirtyFloatConstants(cc, base_c) ||
+      std::memcmp(dev_snap, dev_c, kDeviceSize) != 0 ||
+      std::memcmp(ring_snap, ring_c, kRingSize) != 0 ||
+      std::memcmp(&snap, &cc, sizeof(cc)) != 0) {
+    std::fprintf(stderr, "EmitDirty fallback mutated state\n");
+    return false;
+  }
+  return true;
+}
+
+bool TestMemcpy(uint8_t* base_o, uint8_t* base_c, std::mt19937& rng) {
+  const uint32_t sizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 512, 1024};
+  for (int t = 0; t < 10000; ++t) {
+    uint8_t* src_o = rex::memory::GuestPtr<uint8_t*>(base_o, kSrcAddr);
+    uint8_t* src_c = rex::memory::GuestPtr<uint8_t*>(base_c, kSrcAddr);
+    uint8_t* dst_o = rex::memory::GuestPtr<uint8_t*>(base_o, kDstAddr);
+    uint8_t* dst_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDstAddr);
+    FillRandom(src_o, 2048u, rng);
+    FillRandom(dst_o, 2048u, rng);
+    std::memcpy(src_c, src_o, 2048u);
+    std::memcpy(dst_c, dst_o, 2048u);
+
+    const uint32_t len = (t < 21 * 64) ? sizes[t % 21] : (rng() % 1025u);
+    const uint32_t soff = rng() % 16u;
+    const uint32_t doff = rng() % 16u;
+    PPCContext co{}, cc{};
+    InitCtx(co, rng);
+    co.r3.u64 = kDstAddr + doff;
+    co.r4.u64 = kSrcAddr + soff;
+    co.r5.u64 = len;
+    std::memcpy(&cc, &co, sizeof(co));
+
+    sub_8245DC90(co, base_o);
+    if (!cosmic_destruct::FastMemcpy(cc, base_c)) {
+      std::fprintf(stderr, "FastMemcpy unexpected fallback trial %d\n", t);
+      return false;
+    }
+    if (co.r3.u64 != cc.r3.u64 ||
+        std::memcmp(dst_o, dst_c, 2048u) != 0 ||
+        !NonVolatileEqual(co, cc)) {
+      std::fprintf(stderr, "Memcpy parity mismatch on trial %d (len=%u soff=%u doff=%u)\n", t, len, soff, doff);
+      return false;
+    }
+  }
+
+  // Fallback untouched check: overlapping buffers & 0xE0000000 crossing.
+  uint8_t* dst_c = rex::memory::GuestPtr<uint8_t*>(base_c, kDstAddr);
+  uint8_t snap_buf[256];
+  std::memcpy(snap_buf, dst_c, 256);
+  PPCContext cc{}, snap{};
+  InitCtx(cc, rng);
+  cc.r3.u64 = kDstAddr + 8; cc.r4.u64 = kDstAddr; cc.r5.u64 = 64;
+  std::memcpy(&snap, &cc, sizeof(cc));
+  if (cosmic_destruct::FastMemcpy(cc, base_c) ||
+      std::memcmp(snap_buf, dst_c, 256) != 0 ||
+      std::memcmp(&snap, &cc, sizeof(cc)) != 0) {
+    std::fprintf(stderr, "Memcpy overlap fallback failed\n");
+    return false;
+  }
+  cc.r3.u64 = kDstAddr; cc.r4.u64 = 0xDFFFFFE0u; cc.r5.u64 = 64;
+  std::memcpy(&snap, &cc, sizeof(cc));
+  if (cosmic_destruct::FastMemcpy(cc, base_c) || std::memcmp(&snap, &cc, sizeof(cc)) != 0) {
+    std::fprintf(stderr, "Memcpy alias fallback failed\n");
+    return false;
+  }
+  return true;
+}
+
+template <class Fn>
+double BenchMedianNs(Fn fn, int iters, int rounds) {
+  std::vector<double> samples;
+  samples.reserve(rounds);
+  fn();
+  for (int r = 0; r < rounds; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+      fn();
+      asm volatile("" : : : "memory");
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    samples.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count() / iters);
+  }
+  std::sort(samples.begin(), samples.end());
+  return samples[samples.size() / 2];
+}
+}  // namespace
+
+int main() {
+  uint8_t* base_o = MapGuest();
+  uint8_t* base_c = MapGuest();
+  std::mt19937 rng(123);
+
+  if (!TestSetTexture(base_o, base_c, rng)) return 1;
+  if (!TestEmitDirty(base_o, base_c, rng)) return 2;
+  if (!TestMemcpy(base_o, base_c, rng)) return 3;
+  std::printf("Parity: PASSED 10,000 SetTexture + 10,000 EmitDirty + 10,000 Memcpy trials + fallbacks.\n");
+
+  // Microbenchmark setup
+  constexpr int kIters = 300000;
+  constexpr int kRounds = 11;
+  std::printf("\n%-24s | %10s | %10s | %8s\n", "Scenario", "orig_ppc", "candidate", "speedup");
+  std::printf("-------------------------+------------+------------+---------\n");
+
+  auto report = [](const char* name, double o, double c) {
+    std::printf("%-24s | %7.2f ns | %7.2f ns | %6.2fx\n", name, o, c, o / c);
+  };
+
+  // 1. SetTexture non-null & null (sub_821A81D8)
+  WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kFenceCounter, 42u);
+  WriteBe32(base_o, kDeviceAddr + (2 + 3180u) * 4u, kTexOldAddr);
+  PPCContext ctx{};
+  InitCtx(ctx, rng);
+  double o_tex = BenchMedianNs([&]() {
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = 2; ctx.r5.u64 = kTexNewAddr;
+    sub_821A81D8(ctx, base_o);
+  }, kIters, kRounds);
+  double c_tex = BenchMedianNs([&]() {
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = 2; ctx.r5.u64 = kTexNewAddr;
+    if (!cosmic_destruct::FastSetTextureWrapper(ctx, base_o)) std::abort();
+  }, kIters, kRounds);
+  report("set_texture_nonnull", o_tex, c_tex);
+
+  double o_tex0 = BenchMedianNs([&]() {
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = 2; ctx.r5.u64 = 0;
+    sub_821A81D8(ctx, base_o);
+  }, kIters, kRounds);
+  double c_tex0 = BenchMedianNs([&]() {
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = 2; ctx.r5.u64 = 0;
+    if (!cosmic_destruct::FastSetTextureWrapper(ctx, base_o)) std::abort();
+  }, kIters, kRounds);
+  report("set_texture_null", o_tex0, c_tex0);
+
+  // 2. EmitDirtyFloatConstants (sub_8248D360)
+  WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferEnd, kRingAddr + kRingSize - 16u);
+  double o_emit1 = BenchMedianNs([&]() {
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, kRingAddr + 64u);
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = (1ULL << 63); ctx.r5.u64 = 0x4000u; ctx.r6.u64 = kSrcAddr;
+    sub_8248D360(ctx, base_o);
+  }, kIters, kRounds);
+  double c_emit1 = BenchMedianNs([&]() {
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, kRingAddr + 64u);
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = (1ULL << 63); ctx.r5.u64 = 0x4000u; ctx.r6.u64 = kSrcAddr;
+    if (!cosmic_destruct::FastEmitDirtyFloatConstants(ctx, base_o)) std::abort();
+  }, kIters, kRounds);
+  report("emit_dirty_1run_16w", o_emit1, c_emit1);
+
+  const uint64_t m4 = 0x8001001000010000ULL;
+  double o_emit4 = BenchMedianNs([&]() {
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, kRingAddr + 64u);
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = m4; ctx.r5.u64 = 0x4000u; ctx.r6.u64 = kSrcAddr;
+    sub_8248D360(ctx, base_o);
+  }, kIters, kRounds);
+  double c_emit4 = BenchMedianNs([&]() {
+    WriteBe32(base_o, kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kCommandBufferWrite, kRingAddr + 64u);
+    ctx.r3.u64 = kDeviceAddr; ctx.r4.u64 = m4; ctx.r5.u64 = 0x4000u; ctx.r6.u64 = kSrcAddr;
+    if (!cosmic_destruct::FastEmitDirtyFloatConstants(ctx, base_o)) std::abort();
+  }, kIters, kRounds);
+  report("emit_dirty_4runs_64w", o_emit4, c_emit4);
+
+  // 3. Memcpy (sub_8245DC90)
+  for (uint32_t len : {32u, 128u, 512u}) {
+    char label[32];
+    std::snprintf(label, sizeof(label), "memcpy_%ub", len);
+    double om = BenchMedianNs([&]() {
+      ctx.r3.u64 = kDstAddr; ctx.r4.u64 = kSrcAddr; ctx.r5.u64 = len;
+      sub_8245DC90(ctx, base_o);
+    }, kIters, kRounds);
+    double cm = BenchMedianNs([&]() {
+      ctx.r3.u64 = kDstAddr; ctx.r4.u64 = kSrcAddr; ctx.r5.u64 = len;
+      if (!cosmic_destruct::FastMemcpy(ctx, base_o)) std::abort();
+    }, kIters, kRounds);
+    report(label, om, cm);
+  }
+}
+"""
+
+with tempfile.TemporaryDirectory() as temp:
+    test = Path(temp) / "test.cpp"
+    test.write_text(code)
+    binary = test.with_suffix("")
+    flags[flags.index("-o") + 1] = str(binary)
+    flags[flags.index(str(source))] = str(test)
+    subprocess.run([*flags, "-I", str(source.parent), "-I", str(generated)], cwd=build, check=True)
+    subprocess.run([str(binary)], check=True)

@@ -1,0 +1,422 @@
+#!/usr/bin/env -S uv run --no-project python
+"""Offline parity + microbenchmark harness for sub_82166B08 vs PackAndUploadShaderConstants."""
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+build = root / (sys.argv[1] if len(sys.argv) > 1 else "out/build/mac-arm64-lto")
+generated = root / "generated/default"
+source = root / "src/native_x_renderer_ben10.cpp"
+entry = next(e for e in json.loads((build / "compile_commands.json").read_text())
+             if e["file"] == str(source))
+flags = [a for a in shlex.split(entry["command"])
+         if a != "-c" and not a.startswith(("-fprofile", "-flto"))]
+
+wanted = {"__savegprlr_27", "__restgprlr_27", "sub_82437540", "sub_8247AF40", "sub_8247B018", "sub_82166B08"}
+functions = {}
+pattern = re.compile(
+    r"^DEFINE_REX_FUNC\((" + "|".join(re.escape(w) for w in wanted) + r")\)\s*\{.*?^\}",
+    re.M | re.S,
+)
+for path in generated.glob("cosmic_destruct_recomp.*.cpp"):
+    for match in pattern.finditer(path.read_text()):
+        functions[match[1]] = match[0]
+    if len(functions) == len(wanted):
+        break
+
+missing = wanted - functions.keys()
+if missing:
+    raise SystemExit(f"Missing generated functions: {sorted(missing)}")
+
+head_82166B08 = functions["sub_82166B08"]
+head_82166B08 = head_82166B08.replace("DEFINE_REX_FUNC(sub_82166B08)", "DEFINE_REX_FUNC(head_sub_82166B08)")
+head_82166B08 = head_82166B08.replace("sub_8247AF40(", "head_sub_8247AF40(")
+head_82166B08 = head_82166B08.replace("sub_8247B018(", "head_sub_8247B018(")
+
+code = r"""#include "cosmic_destruct_pch.h"
+#include "shader_upload.h"
+#include "shader_packer.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <sys/mman.h>
+#include <vector>
+
+DECLARE_REX_FUNC(__savegprlr_27);
+DECLARE_REX_FUNC(__restgprlr_27);
+DECLARE_REX_FUNC(sub_82437540);
+DECLARE_REX_FUNC(sub_8247AF40);
+DECLARE_REX_FUNC(sub_8247B018);
+DECLARE_REX_FUNC(sub_82166B08);
+DECLARE_REX_FUNC(head_sub_8247AF40);
+DECLARE_REX_FUNC(head_sub_8247B018);
+DECLARE_REX_FUNC(head_sub_82166B08);
+"""
+
+for name in ("__savegprlr_27", "__restgprlr_27", "sub_82437540", "sub_8247AF40", "sub_8247B018", "sub_82166B08"):
+    code += functions[name] + "\n"
+
+code += r"""
+DEFINE_REX_FUNC(head_sub_8247AF40) {
+  if (cosmic_destruct::UploadConstants<false>(ctx, base)) return;
+  sub_8247AF40(ctx, base);
+}
+
+DEFINE_REX_FUNC(head_sub_8247B018) {
+  if (cosmic_destruct::UploadConstants<true>(ctx, base)) return;
+  sub_8247B018(ctx, base);
+}
+"""
+code += head_82166B08 + "\n"
+
+code += r"""
+namespace {
+constexpr uint32_t kTableBase = 0x826C5C88u;
+constexpr uint32_t kDefaultScalar = 0x82000A5Cu;
+constexpr uint32_t kDevicePtrAddr = 0x827657ACu;
+constexpr uint32_t kDeviceAddr = 0x40010000u;
+constexpr uint32_t kStackTop = 0x70010000u;
+constexpr uint32_t kSrcBase = 0x84000000u;
+constexpr uint32_t kDeviceSize = 16384u;
+constexpr size_t kGuestMapSize = 0x100004000ULL;
+
+inline void WriteBe32(uint8_t* base, uint32_t addr, uint32_t val) {
+  uint32_t be = __builtin_bswap32(val);
+  std::memcpy(rex::memory::GuestPtr<uint8_t*>(base, addr), &be, 4);
+}
+
+inline void WriteTableEntry(uint8_t* base, uint32_t id, uint32_t stage, uint32_t reg,
+                            int32_t off, int32_t cnt, uint32_t ptr) {
+  const uint32_t e = kTableBase + id * 20u;
+  WriteBe32(base, e + 0, stage);
+  WriteBe32(base, e + 4, reg);
+  WriteBe32(base, e + 8, static_cast<uint32_t>(off));
+  WriteBe32(base, e + 12, static_cast<uint32_t>(cnt));
+  WriteBe32(base, e + 16, ptr);
+}
+
+bool NonVolatileEqual(const PPCContext& a, const PPCContext& b) {
+  if (a.r1.u64 != b.r1.u64 || a.r2.u64 != b.r2.u64 || a.r13.u64 != b.r13.u64 || a.lr != b.lr) return false;
+  if (a.fpscr.csr != b.fpscr.csr) return false;
+  if (a.cr2.eq != b.cr2.eq || a.cr2.lt != b.cr2.lt || a.cr2.gt != b.cr2.gt || a.cr2.so != b.cr2.so) return false;
+  if (a.cr3.eq != b.cr3.eq || a.cr3.lt != b.cr3.lt || a.cr3.gt != b.cr3.gt || a.cr3.so != b.cr3.so) return false;
+  if (a.cr4.eq != b.cr4.eq || a.cr4.lt != b.cr4.lt || a.cr4.gt != b.cr4.gt || a.cr4.so != b.cr4.so) return false;
+  const PPCRegister* ra = &a.r14;
+  const PPCRegister* rb = &b.r14;
+  for (int i = 0; i < 18; ++i) if (ra[i].u64 != rb[i].u64) return false;
+  const PPCRegister* fa = &a.f14;
+  const PPCRegister* fb = &b.f14;
+  for (int i = 0; i < 18; ++i) if (fa[i].u64 != fb[i].u64) return false;
+  const PPCVRegister* va = &a.v64;
+  const PPCVRegister* vb = &b.v64;
+  for (int i = 0; i < 64; ++i) if (std::memcmp(&va[i], &vb[i], 16) != 0) return false;
+  return true;
+}
+
+uint8_t* MapGuest() {
+  void* p = mmap(nullptr, kGuestMapSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) {
+    perror("mmap");
+    std::abort();
+  }
+  return static_cast<uint8_t*>(p);
+}
+
+void SeedBaseRegions(uint8_t* base, uint32_t default_scalar_be) {
+  WriteBe32(base, kDevicePtrAddr, kDeviceAddr);
+  std::memcpy(rex::memory::GuestPtr<uint8_t*>(base, kDefaultScalar), &default_scalar_be, 4);
+}
+
+void InitContext(PPCContext& ctx, std::mt19937& rng, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7) {
+  std::memset(&ctx, 0, sizeof(ctx));
+  ctx.r1.u64 = kStackTop;
+  ctx.r4.u64 = r4;
+  ctx.r5.u64 = r5;
+  ctx.r6.u64 = r6;
+  ctx.r7.u64 = r7;
+  ctx.lr = 0x8216733Cu;
+  ctx.r14.u64 = rng();
+  ctx.r27.u64 = rng();
+  ctx.r28.u64 = rng();
+  ctx.r29.u64 = rng();
+  ctx.r30.u64 = rng();
+  ctx.r31.u64 = rng();
+  if (rng() & 1) ctx.fpscr.EnableFlushMode();
+  else ctx.fpscr.DisableFlushMode();
+}
+
+bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, int trial) {
+  // Randomize source buffer (including NaNs, -0.0, subnormals) and device shadow.
+  uint8_t* src_o = rex::memory::GuestPtr<uint8_t*>(base_orig, kSrcBase);
+  uint8_t* src_c = rex::memory::GuestPtr<uint8_t*>(base_cand, kSrcBase);
+  uint8_t* dev_o = rex::memory::GuestPtr<uint8_t*>(base_orig, kDeviceAddr);
+  uint8_t* dev_c = rex::memory::GuestPtr<uint8_t*>(base_cand, kDeviceAddr);
+  for (uint32_t i = 0; i < 4096; ++i) src_o[i] = static_cast<uint8_t>(rng());
+  // Inject edge floats at start of src_o: -0.0f, +0.0f, qNaN, sNaN, subnormal, +Inf, -Inf
+  const uint32_t special_be[] = {
+      __builtin_bswap32(0x80000000u), __builtin_bswap32(0x00000000u),
+      __builtin_bswap32(0x7FC01234u), __builtin_bswap32(0x7F801234u),
+      __builtin_bswap32(0x00000001u), __builtin_bswap32(0x7F800000u),
+      __builtin_bswap32(0xFF800000u), __builtin_bswap32(0x3F800000u),
+  };
+  if (trial % 7 == 0) {
+    std::memcpy(src_o, special_be, sizeof(special_be));
+  }
+  for (uint32_t i = 0; i < kDeviceSize; ++i) dev_o[i] = static_cast<uint8_t>(rng());
+  std::memcpy(src_c, src_o, 4096);
+  std::memcpy(dev_c, dev_o, kDeviceSize);
+
+  const uint32_t stages[] = {0u, 3u, 6u, 1u, 2u, 7u};
+  const uint32_t stage = (trial % 13 == 0) ? stages[rng() % 6] : stages[rng() % 3];
+  const int kind = trial % 5;
+
+  uint32_t r4 = 0, r5 = 0xFFFFFFFFu, r6 = 0xFFFFFFFFu, r7 = 0xFFFFFFFFu;
+  uint32_t default_scalar = __builtin_bswap32((trial % 11 == 0) ? 0x7F801234u : 0x3F800000u);
+  SeedBaseRegions(base_orig, default_scalar);
+  SeedBaseRegions(base_cand, default_scalar);
+
+  if (kind == 0 || kind == 1) {
+    // Direct 1-vec4 (count=4) or 4-vec4 (count=16), aligned or unaligned, normal/overlap/null.
+    const uint32_t cnt = (kind == 0) ? 4u : 16u;
+    const uint32_t max_reg = (cnt == 4) ? 255u : 252u;
+    uint32_t reg = (trial % 17 == 0) ? 0u : (trial % 19 == 0) ? max_reg : (rng() % (max_reg + 1));
+    uint32_t ptr = kSrcBase + (rng() % 1024);
+    if (trial % 23 == 0) ptr = 0u;  // null source pointer
+    if (trial % 29 == 0) {
+      // Overlapping device shadow (including partial overlap & exact alias).
+      using D = cosmic_destruct::Ben10DeviceOffsets;
+      const uint32_t bank = (rng() & 1) ? D::kVsFloatConstants : D::kPsFloatConstants;
+      const int32_t delta = static_cast<int32_t>(rng() % 7) - 3;
+      ptr = kDeviceAddr + bank + 16u * reg + static_cast<uint32_t>(delta * 16);
+    }
+    if (trial % 31 == 0) {
+      // Unchanged payload with clear dirty bits.
+      using D = cosmic_destruct::Ben10DeviceOffsets;
+      const uint32_t bank = (stage == 3) ? D::kPsFloatConstants : D::kVsFloatConstants;
+      std::memcpy(dev_o + bank + 16u * reg, src_o + (ptr >= kSrcBase ? ptr - kSrcBase : 0), cnt * 4u);
+      std::memcpy(dev_c + bank + 16u * reg, dev_o + bank + 16u * reg, cnt * 4u);
+      std::memset(dev_o + D::kVsConstantsDirty, 0, 16);
+      std::memset(dev_c + D::kVsConstantsDirty, 0, 16);
+    }
+    WriteTableEntry(base_orig, r4, stage, reg, 0, static_cast<int32_t>(cnt), ptr);
+    WriteTableEntry(base_cand, r4, stage, reg, 0, static_cast<int32_t>(cnt), ptr);
+  } else {
+    // Scalar packing (1..4 variable IDs, varied offsets & counts).
+    const uint32_t reg = (trial % 17 == 0) ? 0u : (trial % 19 == 0) ? 255u : (rng() % 256u);
+    const uint32_t nvars = 1u + (rng() % 4u);
+    uint32_t ids[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    for (uint32_t i = 0; i < nvars; ++i) ids[i] = i;
+    r4 = ids[0]; r5 = ids[1]; r6 = ids[2]; r7 = ids[3];
+    for (uint32_t i = 0; i < nvars; ++i) {
+      int32_t off = static_cast<int32_t>(rng() % 4u);
+      int32_t n = static_cast<int32_t>(rng() % static_cast<uint32_t>(5 - off));
+      if (trial % 41 == 0 && i == 0) n = 0;
+      uint32_t ptr = (n > 0) ? (kSrcBase + (rng() % 1024)) : 0u;
+      // Ensure id0 doesn't take count==4 path if n==4.
+      if (i == 0 && n == 4) n = 3;
+      WriteTableEntry(base_orig, ids[i], stage, reg, off, n, ptr);
+      WriteTableEntry(base_cand, ids[i], stage, reg, off, n, ptr);
+    }
+  }
+
+  PPCContext ctx_orig{}, ctx_cand{}, ctx_cand_snap{};
+  InitContext(ctx_orig, rng, r4, r5, r6, r7);
+  std::memcpy(&ctx_cand, &ctx_orig, sizeof(ctx_orig));
+  std::memcpy(&ctx_cand_snap, &ctx_orig, sizeof(ctx_orig));
+
+  sub_82166B08(ctx_orig, base_orig);
+  const bool handled = cosmic_destruct::PackAndUploadShaderConstants(ctx_cand, base_cand);
+  if (!handled) {
+    // Verify fallback left candidate memory and context completely untouched, then run original.
+    if (std::memcmp(dev_o, dev_c, kDeviceSize) != 0 && std::memcmp(&ctx_cand, &ctx_cand_snap, sizeof(ctx_cand)) != 0) {
+      std::fprintf(stderr, "Fallback mutated state on trial %d\n", trial);
+      return false;
+    }
+    if (std::memcmp(&ctx_cand, &ctx_cand_snap, sizeof(ctx_cand)) != 0) {
+      std::fprintf(stderr, "Fallback mutated context on trial %d\n", trial);
+      return false;
+    }
+    sub_82166B08(ctx_cand, base_cand);
+  }
+
+  if (std::memcmp(dev_o, dev_c, kDeviceSize) != 0) {
+    std::fprintf(stderr, "Device memory mismatch on trial %d (kind=%d stage=%u)\n", trial, kind, stage);
+    return false;
+  }
+  if (!NonVolatileEqual(ctx_orig, ctx_cand)) {
+    std::fprintf(stderr, "Non-volatile register mismatch on trial %d (kind=%d stage=%u)\n", trial, kind, stage);
+    return false;
+  }
+  return true;
+}
+
+bool RunFallbackSuite(uint8_t* base_cand, std::mt19937& rng) {
+  auto check_fallback = [&](const char* label, uint32_t r4, uint32_t r5, uint32_t dev_val,
+                            uint32_t stage, uint32_t reg, int32_t off, int32_t cnt, uint32_t ptr,
+                            uint32_t s_off, int32_t s_cnt, uint32_t s_ptr) {
+    WriteBe32(base_cand, kDevicePtrAddr, dev_val);
+    if (r4 < 0x100000u) WriteTableEntry(base_cand, r4, stage, reg, off, cnt, ptr);
+    if (r5 != 0xFFFFFFFFu && r5 < 0x100000u) WriteTableEntry(base_cand, r5, stage, reg, s_off, s_cnt, s_ptr);
+    uint8_t dev_snap[kDeviceSize];
+    uint8_t* dev_p = rex::memory::GuestPtr<uint8_t*>(base_cand, kDeviceAddr);
+    std::memcpy(dev_snap, dev_p, kDeviceSize);
+    PPCContext ctx{}, ctx_snap{};
+    InitContext(ctx, rng, r4, r5, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    std::memcpy(&ctx_snap, &ctx, sizeof(ctx));
+    if (cosmic_destruct::PackAndUploadShaderConstants(ctx, base_cand)) {
+      std::fprintf(stderr, "Fallback case '%s' was unexpectedly handled\n", label);
+      return false;
+    }
+    if (std::memcmp(dev_snap, dev_p, kDeviceSize) != 0 || std::memcmp(&ctx_snap, &ctx, sizeof(ctx)) != 0) {
+      std::fprintf(stderr, "Fallback case '%s' mutated memory or context\n", label);
+      return false;
+    }
+    return true;
+  };
+
+  if (!check_fallback("bad_id0", 0x100000u, 0xFFFFFFFFu, kDeviceAddr, 0, 0, 0, 4, kSrcBase, 0, 0, 0)) return false;
+  if (!check_fallback("reg_oob_1", 0, 0xFFFFFFFFu, kDeviceAddr, 0, 256, 0, 4, kSrcBase, 0, 0, 0)) return false;
+  if (!check_fallback("reg_oob_4", 0, 0xFFFFFFFFu, kDeviceAddr, 0, 253, 0, 16, kSrcBase, 0, 0, 0)) return false;
+  if (!check_fallback("unaligned_dev", 0, 0xFFFFFFFFu, kDeviceAddr + 4, 0, 0, 0, 4, kSrcBase, 0, 0, 0)) return false;
+  if (!check_fallback("null_dev", 0, 0xFFFFFFFFu, 0u, 0, 0, 0, 4, kSrcBase, 0, 0, 0)) return false;
+  if (!check_fallback("alias_cross_e0", 0, 0xFFFFFFFFu, kDeviceAddr, 0, 0, 0, 16, 0xDFFFFFE0u, 0, 0, 0)) return false;
+  if (!check_fallback("scalar_oob", 0, 1, kDeviceAddr, 0, 0, 0, 2, kSrcBase, 3, 2, kSrcBase)) return false;
+  if (!check_fallback("scalar_null_ptr", 0, 1, kDeviceAddr, 0, 0, 0, 2, kSrcBase, 0, 2, 0u)) return false;
+  if (!check_fallback("stage6_vs_overlap", 0, 0xFFFFFFFFu, kDeviceAddr, 6, 4, 0, 16,
+                      kDeviceAddr + cosmic_destruct::Ben10DeviceOffsets::kVsFloatConstants + 64, 0, 0, 0)) return false;
+  return true;
+}
+
+template <class Fn>
+void BenchScenario(const char* name, Fn fn, int iters, int rounds, double& median_ns, double& p95_ns) {
+  std::vector<double> samples;
+  samples.reserve(rounds);
+  fn();  // warmup
+  for (int r = 0; r < rounds; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+      asm volatile("" : : : "memory");
+      fn();
+      asm volatile("" : : : "memory");
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    samples.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count() / iters);
+  }
+  std::sort(samples.begin(), samples.end());
+  median_ns = samples[samples.size() / 2];
+  p95_ns = samples[(samples.size() * 95) / 100];
+}
+}  // namespace
+
+int main() {
+  uint8_t* base_orig = MapGuest();
+  uint8_t* base_cand = MapGuest();
+  std::mt19937 rng(42);
+
+  for (int t = 0; t < 20000; ++t) {
+    if (!RunParityTrial(base_orig, base_cand, rng, t)) return 1;
+  }
+  if (!RunFallbackSuite(base_cand, rng)) return 2;
+  std::printf("Parity: PASSED 20,000 randomized/edge trials + 9 fallback untouched checks.\n");
+
+  // Microbenchmark setup
+  SeedBaseRegions(base_orig, __builtin_bswap32(0x3F800000u));
+  uint8_t* src = rex::memory::GuestPtr<uint8_t*>(base_orig, kSrcBase);
+  for (uint32_t i = 0; i < 4096; ++i) src[i] = static_cast<uint8_t>(i);
+  // 0: 1-vec4 aligned VS
+  WriteTableEntry(base_orig, 0, 0, 4, 0, 4, kSrcBase);
+  // 1: 1-vec4 unaligned VS (+4 bytes)
+  WriteTableEntry(base_orig, 1, 0, 8, 0, 4, kSrcBase + 4);
+  // 2: 4-vec4 aligned VS (matrix)
+  WriteTableEntry(base_orig, 2, 0, 12, 0, 16, kSrcBase + 64);
+  // 3,4: 2-var scalar pack (like sub_821673D8)
+  WriteTableEntry(base_orig, 3, 3, 20, 0, 1, kSrcBase + 128);
+  WriteTableEntry(base_orig, 4, 3, 20, 1, 1, kSrcBase + 144);
+  // 5: stage 6 dual VS+PS 1-vec4
+  WriteTableEntry(base_orig, 5, 6, 16, 0, 4, kSrcBase + 192);
+
+  struct Case {
+    const char* label;
+    uint32_t r4, r5, r6, r7;
+  } cases[] = {
+      {"vec4_aligned_vs", 0, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
+      {"vec4_unaligned_vs", 1, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
+      {"mat4_aligned_vs", 2, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
+      {"scalar_pack_2var", 3, 4, 0xFFFFFFFFu, 0xFFFFFFFFu},
+      {"stage6_dual_vs_ps", 5, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
+  };
+
+  constexpr int kIters = 400000;
+  constexpr int kRounds = 11;
+  std::printf("\n%-20s | %10s | %10s | %10s | %8s | %8s\n",
+              "Scenario", "orig_ppc", "curr_head", "candidate", "vs_head", "vs_orig");
+  std::printf("---------------------+------------+------------+------------+----------+---------\n");
+
+  for (const auto& c : cases) {
+    PPCContext ctx{};
+    InitContext(ctx, rng, c.r4, c.r5, c.r6, c.r7);
+    double m_orig = 0, p_orig = 0, m_head = 0, p_head = 0, m_cand = 0, p_cand = 0;
+    BenchScenario(c.label, [&]() {
+      ctx.r4.u64 = c.r4; ctx.r5.u64 = c.r5; ctx.r6.u64 = c.r6; ctx.r7.u64 = c.r7;
+      sub_82166B08(ctx, base_orig);
+    }, kIters, kRounds, m_orig, p_orig);
+    BenchScenario(c.label, [&]() {
+      ctx.r4.u64 = c.r4; ctx.r5.u64 = c.r5; ctx.r6.u64 = c.r6; ctx.r7.u64 = c.r7;
+      head_sub_82166B08(ctx, base_orig);
+    }, kIters, kRounds, m_head, p_head);
+    BenchScenario(c.label, [&]() {
+      ctx.r4.u64 = c.r4; ctx.r5.u64 = c.r5; ctx.r6.u64 = c.r6; ctx.r7.u64 = c.r7;
+      bool ok = cosmic_destruct::PackAndUploadShaderConstants(ctx, base_orig);
+      if (!ok) std::abort();
+    }, kIters, kRounds, m_cand, p_cand);
+    std::printf("%-20s | %7.2f ns | %7.2f ns | %7.2f ns | %6.2fx  | %6.2fx\n",
+                c.label, m_orig, m_head, m_cand, m_head / m_cand, m_orig / m_cand);
+  }
+
+  // Mixed workload (40% vec4_aligned, 15% vec4_unaligned, 20% mat4, 15% scalar_pack_2var, 10% stage6)
+  const uint32_t mix_idx[] = {0,0,0,0, 1,1, 2,2, 3,3, 5};
+  PPCContext ctx{};
+  InitContext(ctx, rng, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+  double m_orig = 0, p_orig = 0, m_head = 0, p_head = 0, m_cand = 0, p_cand = 0;
+  int step = 0;
+  BenchScenario("mixed", [&]() {
+    uint32_t id = mix_idx[step++ % 11];
+    ctx.r4.u64 = id; ctx.r5.u64 = (id == 3) ? 4u : 0xFFFFFFFFu;
+    ctx.r6.u64 = 0xFFFFFFFFu; ctx.r7.u64 = 0xFFFFFFFFu;
+    sub_82166B08(ctx, base_orig);
+  }, kIters, kRounds, m_orig, p_orig);
+  step = 0;
+  BenchScenario("mixed", [&]() {
+    uint32_t id = mix_idx[step++ % 11];
+    ctx.r4.u64 = id; ctx.r5.u64 = (id == 3) ? 4u : 0xFFFFFFFFu;
+    ctx.r6.u64 = 0xFFFFFFFFu; ctx.r7.u64 = 0xFFFFFFFFu;
+    head_sub_82166B08(ctx, base_orig);
+  }, kIters, kRounds, m_head, p_head);
+  step = 0;
+  BenchScenario("mixed", [&]() {
+    uint32_t id = mix_idx[step++ % 11];
+    ctx.r4.u64 = id; ctx.r5.u64 = (id == 3) ? 4u : 0xFFFFFFFFu;
+    ctx.r6.u64 = 0xFFFFFFFFu; ctx.r7.u64 = 0xFFFFFFFFu;
+    bool ok = cosmic_destruct::PackAndUploadShaderConstants(ctx, base_orig);
+    if (!ok) std::abort();
+  }, kIters, kRounds, m_cand, p_cand);
+  std::printf("%-20s | %7.2f ns | %7.2f ns | %7.2f ns | %6.2fx  | %6.2fx\n",
+              "mixed_synthetic", m_orig, m_head, m_cand, m_head / m_cand, m_orig / m_cand);
+}
+"""
+
+with tempfile.TemporaryDirectory() as temp:
+    test = Path(temp) / "test.cpp"
+    test.write_text(code)
+    binary = test.with_suffix("")
+    flags[flags.index("-o") + 1] = str(binary)
+    flags[flags.index(str(source))] = str(test)
+    subprocess.run([*flags, "-I", str(source.parent), "-I", str(generated)], cwd=build, check=True)
+    subprocess.run([str(binary)], check=True)

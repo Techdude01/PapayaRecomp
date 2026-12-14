@@ -86,6 +86,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Perf] Use smaller constant ring buffer size");
   REX_SETTING(bool, native_retirement, false,
               "[Perf] Retire guest GPU fences natively on the Metal executor");
+  REX_SETTING(bool, elide_resolve_clear_materialization, true,
+              "[Perf] Skip redundant EDRAM-alias and overwritten full-depth clear materializations before Resolve");
   REX_SETTING(rex::u32, retirement_delay_us, 0,
               "[Diagnostic] Delay guest fence publication after Metal completion, in microseconds");
 

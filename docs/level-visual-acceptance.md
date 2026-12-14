@@ -46,3 +46,6 @@ Measured in-game on Apple M3 Pro (`t=[60,92)s` steady gameplay window vs full re
 When accepting a performance or visual change:
 1. Run matched A/B comparisons (`tools/metal-ab` or `tools/compare-ab-frames`) and gross visual sanity checks (`tools/crop-inspect`).
 2. Append the commit/date, trace, settings, matched `interval_ms` / `displayed_fps` delta, and capture summary here.
+
+- **2026-12-13 (`elide_resolve_clear_materialization=true`, `metal-native-1440p-standalone` @ 4K `scale=3`, `out/run-inputs/amazon/input.trace`):** Accepted across two alternating pairs (`ee6715`/`ec754d` and `66c900`/`57f03c`): `-0.073 ms` (`+0.8` heavy FPS) and `-0.464 ms` (`+4.2` heavy FPS), mean `-0.269 ms` (`+2.5` heavy FPS), `-1.106 ms` GPU envelope; GPU census (`404a41` vs `9e5e4d`) confirmed `materialized_clears` `6 -> 0` and encoders `22 -> 16` on frame `4500`. Visual sanity verified via `out/ab-compare/resolve-clear-elision/` frame `4500` captures.
+

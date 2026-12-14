@@ -2009,12 +2009,39 @@ fragment half4 light_fragment(float4 position [[position]],
       case Command::Type::kResolve: {
         auto resolve_tex = Existing(c.surfaces[0]);
         if (resolve_tex && !deferred_clears.MaterializeTarget(resolve_tex, ClearMaterializeReason::kResolve, error)) return false;
-        const uint32_t pitch_tiles = ((uint32_t(c.surfaces[0].pitch()) << (c.surfaces[0].msaa() >= 2)) + 79) / 80;
-        const uint32_t height_tiles = ((uint32_t(c.surfaces[0].height) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
-        if (!deferred_clears.MaterializeEdramRange(c.surfaces[0].edram_base(), pitch_tiles * height_tiles, ClearMaterializeReason::kResolve, error)) return false;
+        const bool elide_resolve_clears =
+            fast_path && !retain_all &&
+            GetNativeMetalSettings().elide_resolve_clear_materialization.Get();
+        if (!elide_resolve_clears) {
+          const uint32_t pitch_tiles = ((uint32_t(c.surfaces[0].pitch()) << (c.surfaces[0].msaa() >= 2)) + 79) / 80;
+          const uint32_t height_tiles = ((uint32_t(c.surfaces[0].height) << (c.surfaces[0].msaa() >= 1)) + 15) / 16;
+          if (!deferred_clears.MaterializeEdramRange(c.surfaces[0].edram_base(), pitch_tiles * height_tiles, ClearMaterializeReason::kResolve, error)) return false;
+        }
         if (!c.surfaces[0].depth && (c.r[1] & 0x200)) {
           if (auto depth_tex = Existing(c.surfaces[4])) {
-            if (!deferred_clears.MaterializeTarget(depth_tex, ClearMaterializeReason::kResolve, error)) return false;
+            bool discard_full_depth = false;
+            if (elide_resolve_clears && defer_full_clears) {
+              const GuestSurface full = TiledSurface(c.surfaces[0]);
+              const uint32_t depth_scale = SurfaceScale(TiledSurface(c.surfaces[4]));
+              int32_t rx = 0, ry = 0, rw = int32_t(full.width), rh = int32_t(full.height);
+              if (c.has_source_rect) {
+                rx = c.source_rect[0];
+                ry = c.source_rect[1];
+                rw = c.source_rect[2] - rx;
+                rh = c.source_rect[3] - ry;
+              }
+              if (rx == 0 && ry == 0 && rw > 0 && rh > 0) {
+                const Rect depth_rect = HostRect({0u, 0u, uint32_t(rw), uint32_t(rh)}, depth_scale);
+                discard_full_depth =
+                    (depth_rect.width == depth_tex.width && depth_rect.height == depth_tex.height);
+              }
+            }
+            if (discard_full_depth) {
+              deferred_clears.DiscardPendingClearPtr((__bridge void*)depth_tex,
+                                                     ClearAspectMask::kDepthStencil);
+            } else {
+              if (!deferred_clears.MaterializeTarget(depth_tex, ClearMaterializeReason::kResolve, error)) return false;
+            }
           }
         }
         if (census && census->IsEnabled()) {
