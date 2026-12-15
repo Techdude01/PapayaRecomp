@@ -1007,6 +1007,11 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_SUBMIT_RING_KICK)) {
 }
 
 #if defined(PAPAYA_ADDR_FENCE_POLL)
+namespace {
+thread_local uint32_t g_fence_wait_dev = 0;
+thread_local uint32_t g_fence_wait_target = 0;
+}  // namespace
+
 // Park only at the verified back edge of the fence loop, after the guest
 // has had the opportunity to kick a segment. Other users of the timeout
 // helper must run normally. r31 and r30 hold the device and target here.
@@ -1014,8 +1019,8 @@ REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_FENCE_POLL));
 REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_FENCE_POLL)) {
   if (ctx.lr == PAPAYA_FENCE_POLL_RETURN && ::native_x_renderer::detail::g_hooks_active &&
       cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
-    const uint32_t dev = ctx.r31.u32;
-    const uint32_t target = ctx.r30.u32;
+    const uint32_t dev = g_fence_wait_dev ? g_fence_wait_dev : ctx.r31.u32;
+    const uint32_t target = g_fence_wait_target ? g_fence_wait_target : ctx.r30.u32;
     const uint32_t wb = ReadGuestU32(base, dev + Ben10DeviceOffsets::kWriteBackBlock);
     if (wb && !(wb & 3u) && target) {
       const uint32_t next = ReadGuestU32(base, dev + Ben10DeviceOffsets::kFenceCounter);
@@ -1041,6 +1046,12 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_FENCE_POLL)) {
 REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT));
 REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)) {
   bool block_until_idle = false;
+#if defined(PAPAYA_ADDR_FENCE_POLL)
+  const uint32_t prev_fence_dev = g_fence_wait_dev;
+  const uint32_t prev_fence_target = g_fence_wait_target;
+  g_fence_wait_dev = ctx.r3.u32;
+  g_fence_wait_target = ctx.r4.u32;
+#endif
   if (cosmic::metal::GetNativeMetalSettings().standalone.Get() &&
       ::native_x_renderer::detail::g_hooks_active) {
     const uint32_t dev = ctx.r3.u32;
@@ -1061,6 +1072,10 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)) {
     }
   }
   PAPAYA_IMP_SUB(PAPAYA_ADDR_GPU_FENCE_WAIT)(ctx, base);
+#if defined(PAPAYA_ADDR_FENCE_POLL)
+  g_fence_wait_dev = prev_fence_dev;
+  g_fence_wait_target = prev_fence_target;
+#endif
   if (block_until_idle) {
     native_x_renderer::renderer::WaitGpuIdle();
   }
