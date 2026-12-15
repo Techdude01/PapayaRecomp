@@ -40,6 +40,13 @@ rexglue_project(cosmic_destruct
     OUTPUT_DIR generated/default
     MANIFEST "${CMAKE_CURRENT_LIST_DIR}/codegen/cosmic_destruct_manifest.toml")
 
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_custom_command(TARGET cosmic_destruct_codegen POST_BUILD
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_LIST_DIR}/tools/postprocess_recomp_vmx.py"
+            "${CMAKE_CURRENT_LIST_DIR}/generated/default"
+    COMMENT "Keeping non-volatile VMX registers in ctx for WMV9/XMV compatibility"
+)
+
 
 # Sources
 set(COSMICDESTRUCT_SOURCES
