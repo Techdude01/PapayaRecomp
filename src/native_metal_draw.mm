@@ -2572,13 +2572,24 @@ bool ExecuteDrawImpl(void* dp,void* qp,void* tp,const uint8_t* memory,const x::R
      uint64_t addr = uint64_t(f.address) << 2;
      uint64_t sz = uint64_t(f.size) << 2;
      if (addr + sz > (512ull << 20)) return false;
-     const uint8_t* base_ptr = memory + addr;
-     size_t stride = 24;
+     const size_t stride = 24;
      if (sz >= (vidx + 1) * stride) {
-       const uint8_t* vp = base_ptr + vidx * stride;
-       uint32_t raw_x = reinterpret_cast<const uint32_t*>(vp)[0];
-       uint32_t raw_y = reinterpret_cast<const uint32_t*>(vp)[1];
-       uint32_t raw_z = reinterpret_cast<const uint32_t*>(vp)[2];
+       const uint64_t v_addr = addr + uint64_t(vidx) * stride;
+       uint8_t vbytes[12];
+       std::memcpy(vbytes, memory + v_addr, sizeof(vbytes));
+       for (const auto& copy : copies) {
+         const uint64_t start = copy.address & 0x1fffffffu;
+         const uint64_t end = start + copy.size;
+         const uint64_t lo = std::max(start, v_addr);
+         const uint64_t hi = std::min(end, v_addr + sizeof(vbytes));
+         if (lo < hi) {
+           std::memcpy(vbytes + (lo - v_addr), copy.data + (lo - start), hi - lo);
+         }
+       }
+       uint32_t raw_x, raw_y, raw_z;
+       std::memcpy(&raw_x, vbytes + 0, 4);
+       std::memcpy(&raw_y, vbytes + 4, 4);
+       std::memcpy(&raw_z, vbytes + 8, 4);
        if (f.endian == x::Endian::k8in32) {
          raw_x = __builtin_bswap32(raw_x);
          raw_y = __builtin_bswap32(raw_y);

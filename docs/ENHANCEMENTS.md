@@ -96,3 +96,11 @@ python3 tools/save-timetravel.py play <index-or-label> -- \
 # Rewind live save to a snapshot (auto-backs up live save first)
 python3 tools/save-timetravel.py restore <index-or-label>
 ```
+
+---
+
+## 5. Experimental Performance Settings
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `--cosmic.direct_d3d9` | `false` | **Experimental** opt-in Direct D3D9 bypass for *Cosmic Destruction* standalone Native Metal (`--cosmic.direct_d3d9=true`). Bypasses XDK PM4 command buffer emission and `NativeXRenderer` packet scanning for hot setters and draws (mutually exclusive with `--cosmic.d3d9_oracle`). See [D3D9-ORACLE.md](D3D9-ORACLE.md) for status and benchmark notes. |

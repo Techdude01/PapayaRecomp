@@ -1,0 +1,915 @@
+diff --git a/include/native_x_renderer/hooks.h b/include/native_x_renderer/hooks.h
+index a248444..d1b3f02 100644
+--- a/include/native_x_renderer/hooks.h
++++ b/include/native_x_renderer/hooks.h
+@@ -26,11 +26,17 @@ extern bool g_hooks_active;
+ extern bool g_track_shadow_setters;
+ // True once StateTracker has captured its initial shadow snapshot.
+ extern bool g_tracker_initialized;
++// Incremented whenever StateTracker::Reset() invalidates learned state.
++extern uint32_t g_tracker_epoch;
+ 
+ void Enter(Call call, PPCContext& ctx, uint8_t* base);
+ void Leave(Call call, PPCContext& ctx, uint8_t* base);
+ // Rare slow-path for a shadow setter that actually wrote packets to the command buffer ([begin, end)).
+ void TrackSetterPackets(Call call, uint32_t device, uint32_t begin, uint32_t end, const uint8_t* base);
++// Direct D3D9 draw & float flush fast-paths bypassing XDK PM4 construction and ScanPackets.
++bool TryDirectDraw(const DirectDrawInput& input, const uint8_t* base);
++bool FlushDirectFloatConstants(uint32_t device, uint64_t vs_dirty, uint64_t ps_dirty, const uint8_t* base);
++bool CaptureLastShaderFlush(LearnedShaderFlush& out);
+ 
+ }  // namespace native_x_renderer::detail
+ 
+diff --git a/include/native_x_renderer/native_x_renderer.h b/include/native_x_renderer/native_x_renderer.h
+index 7192114..c53a3c3 100644
+--- a/include/native_x_renderer/native_x_renderer.h
++++ b/include/native_x_renderer/native_x_renderer.h
+@@ -14,6 +14,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <filesystem>
++#include <utility>
++#include <vector>
+ 
+ namespace rex {
+ class SettingsRegistry;
+@@ -237,4 +239,48 @@ void BeginView(const float* scene_view_projection);
+ // color and depth, and the game's post-processing then reads the antialiased image.
+ void EndViewGeometry();
+ 
++namespace detail {
++
++struct DirectDrawInput {
++  Call call{};
++  uint32_t device = 0;
++  uint64_t vs_dirty = 0;
++  uint64_t ps_dirty = 0;
++  uint64_t group0_dirty = 0;
++  uint64_t group1_dirty = 0;
++  uint64_t group2_dirty = 0;
++  uint32_t draw_initiator = 0;
++  uint32_t indx_offset = 0;
++  uint32_t dma_base = 0;
++  uint32_t dma_size = 0;
++  bool indexed = false;
++  bool has_inline = false;
++  bool sync_shadow = false;
++  bool has_vertex_shader = false;
++  bool has_pixel_shader = false;
++  std::array<uint32_t, 6> inline_fetch{};
++  uint32_t inline_phys_addr = 0;
++  const uint8_t* inline_src = nullptr;
++  uint32_t inline_bytes = 0;
++  bool has_shader_override = false;
++  const void* vs_program = nullptr;
++  const void* ps_program = nullptr;
++  uint32_t sq_2180 = 0;
++  uint32_t sq_2181 = 0;
++  uint32_t sq_2182 = 0;
++  const std::pair<uint32_t, uint32_t>* shader_loads = nullptr;
++  uint32_t shader_load_count = 0;
++};
++
++struct LearnedShaderFlush {
++  const void* vs_program = nullptr;
++  const void* ps_program = nullptr;
++  uint32_t sq_2180 = 0;
++  uint32_t sq_2181 = 0;
++  uint32_t sq_2182 = 0;
++  std::vector<std::pair<uint32_t, uint32_t>> loads;
++};
++
++}  // namespace detail
++
+ }  // namespace native_x_renderer
+diff --git a/src/commands.cpp b/src/commands.cpp
+index 611b33f..c6ec2b0 100644
+--- a/src/commands.cpp
++++ b/src/commands.cpp
+@@ -8,6 +8,7 @@
+ #include <rex/platform/thread.h>
+ 
+ #include <chrono>
++#include <cstdlib>
+ 
+ #if defined(_M_X64) || defined(__x86_64__)
+ #include <immintrin.h>
+@@ -185,14 +186,35 @@ CommandQueue::Waits CommandQueue::Take(std::atomic<uint64_t>& waits, std::atomic
+ 
+ void CommandQueue::Run() {
+   rex::platform::SetCurrentThreadName("NativeXRenderer");
++  if (const char* path = std::getenv("COSMIC_QUEUE_CSV"); path && *path) {
++    auto* report = std::fopen(path, "wx");
++    if (!report) {
++      REXLOG_ERROR("Cannot create queue measurement {}", path);
++      std::abort();
++    }
++    std::fputs("frame,ms,commands,empty,spin,sleep,full,gate,compact,audited,words\n", report);
++    RunLoop<true>(report);
++    std::fclose(report);
++  } else {
++    RunLoop<false>(nullptr);
++  }
++}
++
++template<bool Measure>
++void CommandQueue::RunLoop(std::FILE* report) {
+   uint64_t consumed = consumed_.load(std::memory_order_relaxed);
++  uint64_t frame = 0, commands = 0, empty = 0, compact = 0, audited = 0, words = 0;
++  Clock::duration spin{}, sleep{};
++  Clock::time_point start{};
++  if constexpr (Measure) start = Clock::now();
+   while (!stop_.load(std::memory_order_acquire)) {
+     if (!IsPublished(consumed)) {
+       attribution::Scope cpu(attribution::Cpu::ConsumerIdle);
+       // Empty: spin briefly (~120 us) before sleeping on the CV. On Apple Silicon, `yield` is a ~1-cycle NOP
+       // so a bare 1024-iteration loop finishes in <1 us and puts the consumer to sleep between consecutive
+       // draws (~5 us apart), forcing the producer into 1,500+ mutex/cv_signal syscalls per frame.
+-      const auto spin_deadline = Clock::now() + std::chrono::microseconds(120);
++      const auto begin = Clock::now();
++      const auto spin_deadline = begin + std::chrono::microseconds(120);
+       while (produced_.load(std::memory_order_acquire) == consumed && !stop_.load(std::memory_order_acquire)) {
+         for (uint32_t i = 0; i < 1024 && produced_.load(std::memory_order_acquire) == consumed; ++i) {
+           Pause(arm64_spin_hint_);
+@@ -203,6 +225,12 @@ void CommandQueue::Run() {
+           break;
+         }
+       }
++      Clock::time_point spun{};
++      if constexpr (Measure) {
++        ++empty;
++        spun = Clock::now();
++        spin += spun - begin;
++      }
+       if (produced_.load(std::memory_order_acquire) == consumed) {
+         std::unique_lock lock(mutex_);
+         consumer_sleeping_.store(true, std::memory_order_seq_cst);
+@@ -217,6 +245,7 @@ void CommandQueue::Run() {
+         }
+         consumer_sleeping_.store(false, std::memory_order_relaxed);
+         lock.unlock();
++        if constexpr (Measure) sleep += Clock::now() - spun;
+         if (poll_ && (timed_out || wake_requested_.load(std::memory_order_acquire))) {
+           wake_requested_.store(false, std::memory_order_relaxed);
+           poll_();
+@@ -226,7 +255,27 @@ void CommandQueue::Run() {
+       continue;
+     }
+     running_index_ = consumed;
+-    execute_(slots_[consumed % kSlots]);
++    auto& command = slots_[consumed % kSlots];
++    if constexpr (Measure) {
++      ++commands;
++      compact += command.register_mode == RegisterMode::Compact;
++      audited += command.register_mode == RegisterMode::Audit;
++      words += command.registers.size();
++      if (command.type == Command::Type::kPresent) {
++        const auto now = Clock::now();
++        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
++        std::fprintf(report, "%llu,%.6f,%llu,%llu,%.6f,%.6f,%llu,%llu,%llu,%llu,%llu\n",
++                     (unsigned long long)++frame, ms(now - start), (unsigned long long)commands,
++                     (unsigned long long)empty, ms(spin), ms(sleep),
++                     (unsigned long long)TakeProducerWaits().count, (unsigned long long)TakeGateWaits().count,
++                     (unsigned long long)compact, (unsigned long long)audited, (unsigned long long)words);
++        std::fflush(report);
++        start = now;
++        commands = empty = compact = audited = words = 0;
++        spin = sleep = Clock::duration::zero();
++      }
++    }
++    execute_(command);
+     ++consumed;
+     consumed_.store(consumed, std::memory_order_seq_cst);
+     if (consumed >= wake_at_.load(std::memory_order_seq_cst)) {
+diff --git a/src/commands.h b/src/commands.h
+index 9eafcec..5005873 100644
+--- a/src/commands.h
++++ b/src/commands.h
+@@ -21,6 +21,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdio>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -87,6 +88,7 @@ struct Command {
+   Call call{};
+   // Applied to the renderer's register file before the command runs: the tracker's record (RegisterRecord, D73).
+   std::vector<uint32_t> registers;
++  RegisterMode register_mode = RegisterMode::Immediate;
+   // The call's arguments (r3..r10, f1).
+   std::array<uint32_t, 8> r{};
+   double f1 = 0;
+@@ -146,6 +148,7 @@ struct Command {
+   void Reset() {
+     type = Type::kNone;
+     registers.clear();
++    register_mode = RegisterMode::Immediate;
+     programs[0] = programs[1] = nullptr;
+     copy_count = 0;
+     data.clear();
+@@ -206,6 +209,7 @@ class CommandQueue {
+ 
+  private:
+   void Run();
++  template<bool Measure> void RunLoop(std::FILE* report);
+   // Renderer thread only. One acquire covers the whole published prefix. Refresh
+   // at its edge so Peek can see more work even while a command is running.
+   bool IsPublished(uint64_t index) const {
+diff --git a/src/native_x_renderer.cpp b/src/native_x_renderer.cpp
+index 28517fd..c7f070e 100644
+--- a/src/native_x_renderer.cpp
++++ b/src/native_x_renderer.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdlib>
+ #include <memory>
+ #include <string_view>
+ #include <thread>
+@@ -165,6 +166,13 @@ void Initialize(const Profile& profile, rex::gpu::IGraphicsSystem* graphics, rex
+     g_tracker->set_skip_empty_calls(!g_observer);
+     g_tracker->set_apply_locally(g_observer);
+     g_tracker->set_keep_record(g_renderer);
++    if (g_renderer && !g_observer && !g_trace && renderer::CanCompactRegisters()) {
++      const char* mode = std::getenv("COSMIC_REGISTER_CAPTURE");
++      if (mode && (std::string_view(mode) == "compact" || std::string_view(mode) == "audit")) {
++        g_tracker->SetCompactRegisters(std::string_view(mode) == "audit");
++        REXLOG_INFO("[REGISTER_CAPTURE] mode={}", mode);
++      }
++    }
+   }
+   detail::g_hooks_active = g_trace || g_observer || g_renderer;
+   detail::g_track_shadow_setters = g_trace || g_observer;
+@@ -192,12 +200,35 @@ namespace detail {
+ bool g_hooks_active = false;
+ bool g_track_shadow_setters = false;
+ bool g_tracker_initialized = false;
++uint32_t g_tracker_epoch = 0;
+ 
+ void TrackSetterPackets(Call call, uint32_t device, uint32_t begin, uint32_t end, const uint8_t* base) {
+   if (!g_tracker || !g_tracker_initialized) return;
+   g_tracker->TrackPacketRange(call, device, begin, end, base);
+ }
+ 
++bool TryDirectDraw(const DirectDrawInput& input, const uint8_t* base) {
++  if (!g_renderer || !g_tracker || !g_tracker_initialized || g_observer || g_trace) return false;
++  if (g_tracker->TakeCommittedInlineDraw(base)) {
++    // Should not happen in Ben 10 (inline_draw_end == kUnknown); kept defensive.
++    return false;
++  }
++  if (!g_tracker->RecordDirectDraw(input, base)) return false;
++  renderer::CaptureDirectDraw(input, *g_tracker, base);
++  return true;
++}
++
++bool FlushDirectFloatConstants(uint32_t device, uint64_t vs_dirty, uint64_t ps_dirty, const uint8_t* base) {
++  if (!g_renderer || !g_tracker || !g_tracker_initialized || g_observer || g_trace) return false;
++  g_tracker->SendDirectFloatConstants(device, vs_dirty, ps_dirty, base);
++  return true;
++}
++
++bool CaptureLastShaderFlush(LearnedShaderFlush& out) {
++  if (!g_renderer || !g_tracker || !g_tracker_initialized || g_observer || g_trace) return false;
++  return g_tracker->CaptureLastShaderFlush(out);
++}
++
+ void Enter(Call call, PPCContext& ctx, uint8_t* base) {
+   FreezeStage(call, "hook-enter");
+   ThreadState& ts = t_state;
+diff --git a/src/register_record.h b/src/register_record.h
+index 63aaea1..43c0647 100644
+--- a/src/register_record.h
++++ b/src/register_record.h
+@@ -1,7 +1,11 @@
+ // NativeXRenderer - register changes shared by the observer and the renderer (D73).
+ #pragma once
+ 
++#include <algorithm>
+ #include <bit>
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++#endif
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -75,18 +79,144 @@ class RegisterRecord {
+   size_t tail_ = SIZE_MAX;
+ };
+ 
++template<class Record>
++inline void FilterShadow(Record& record, uint32_t* image, uint32_t first_register,
++                         const uint32_t* src, uint32_t count) {
++  // Blocks of up to 16 dwords, compared with SIMD/64-bit loads.
++  auto same = [&](uint32_t i, uint32_t n) -> bool {
++    const uint32_t* a = src + i;
++    const uint32_t* b = image + i;
++#if defined(__aarch64__) || defined(_M_ARM64)
++    if (n == 16) {
++      uint32x4_t d0 = veorq_u32(vld1q_u32(a), vld1q_u32(b));
++      uint32x4_t d1 = veorq_u32(vld1q_u32(a + 4), vld1q_u32(b + 4));
++      uint32x4_t d2 = veorq_u32(vld1q_u32(a + 8), vld1q_u32(b + 8));
++      uint32x4_t d3 = veorq_u32(vld1q_u32(a + 12), vld1q_u32(b + 12));
++      uint32x4_t diff = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
++      return vmaxvq_u32(diff) == 0;
++    }
++    uint32_t k = 0;
++    uint32x4_t vdiff = vdupq_n_u32(0);
++    for (; k + 4 <= n; k += 4) {
++      vdiff = vorrq_u32(vdiff, veorq_u32(vld1q_u32(a + k), vld1q_u32(b + k)));
++    }
++    uint32_t difference = vmaxvq_u32(vdiff);
++    for (; k < n; ++k) difference |= a[k] ^ b[k];
++    return difference == 0;
++#else
++    uint32_t difference = 0;
++    for (uint32_t k = 0; k < n; ++k) difference |= a[k] ^ b[k];
++    return difference == 0;
++#endif
++  };
++  for (uint32_t i = 0; i < count;) {
++    uint32_t n = std::min(16u, count - i);
++    if (same(i, n)) {
++      i += n;
++      continue;
++    }
++    uint32_t start = i;
++    for (i += n; i < count; i += n) {
++      n = std::min(16u, count - i);
++      if (same(i, n)) break;
++    }
++    std::memcpy(image + start, src + start, 4 * size_t(i - start));
++    record.Shadow(first_register + start, src + start, i - start);
++    // The inner scan already compared the unchanged block ending this run.
++    if (i < count) i += n;
++  }
++}
++
++// Only changed runs enter the FIFO. Bit 31 distinguishes compact commands
++// from legacy captures. Bits 16..30 hold a shadow count (zero for a single
++// host-order packet value). The low 16 bits are the first register.
++class CompactRegisters {
++ public:
++  static constexpr uint32_t kTag = 0x80000000u;
++  explicit CompactRegisters(size_t count) : image_(count) { data_.reserve(512); }
++
++  void Reset() {
++    std::fill(image_.begin(), image_.end(), 0u);
++    data_.clear();
++  }
++
++  void Capture(uint32_t first, const uint32_t* words, uint32_t count) {
++    if (!count) return;
++    auto* image = image_.data() + first;
++    // Most fixed render state and bool/loop windows survive multiple draws.
++    // Avoid splitting these small, unchanged windows into blocks.
++    if (count > 16 && count <= 40 && !std::memcmp(image, words, size_t(count) * 4)) return;
++    FilterShadow(*this, image, first, words, count);
++  }
++
++  void Shadow(uint32_t first, const uint32_t* words, uint32_t count) {
++    data_.push_back(kTag | (count << 16) | first);
++    data_.insert(data_.end(), words, words + count);
++  }
++
++  void Value(uint32_t reg, uint32_t value) {
++    const auto be = std::byteswap(value);
++    if (image_[reg] == be) return;
++    image_[reg] = be;
++    data_.push_back(kTag | reg);
++    data_.push_back(value);
++  }
++
++  void Take(std::vector<uint32_t>& into) {
++    data_.swap(into);
++    data_.clear();
++    if (data_.capacity() < into.size()) data_.reserve(into.size() + 128);
++  }
++
++  // Audit only. Reproduce the legacy run merging so even transient writes
++  // and overlapping ranges must match, not just the final register image.
++  static bool Matches(const std::vector<uint32_t>& packed, const std::vector<uint32_t>& expected) {
++    RegisterRecord legacy;
++    for (size_t i = 0; i < packed.size();) {
++      const auto h = packed[i++];
++      const auto count = (h >> 16) & 0x7fff;
++      if (!(h & kTag) || std::max(1u, count) > packed.size() - i) return false;
++      if (count) legacy.Shadow(h & 0xffff, packed.data() + i, count);
++      else legacy.Value(h & 0xffff, packed[i]);
++      i += std::max(1u, count);
++    }
++    std::vector<uint32_t> expanded;
++    legacy.Take(expanded);
++    return expanded == expected;
++  }
++
++ private:
++  std::vector<uint32_t> image_, data_;
++};
++
+ inline void ApplyRecord(const uint32_t* record, size_t size, uint32_t* registers) {
+   while (size >= 2) {
+-    const uint32_t count = record[0] & 0xFFFFFF;
+-    if (count > size - 2) return;
+-    uint32_t* dst = registers + record[1];
+-    if ((record[0] >> 24) == RegisterRecord::kShadow) {
+-      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[2 + i]);
++    const uint32_t h = *record++;
++    --size;
++    if (h & CompactRegisters::kTag) {
++      const uint32_t count = (h >> 16) & 0x7fff;
++      uint32_t* dst = registers + (h & 0xffff);
++      if (!count) {
++        *dst = *record++;
++        --size;
++        continue;
++      }
++      if (count > size) return;
++      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
++      record += count;
++      size -= count;
++      continue;
++    }
++    const uint32_t count = h & 0xFFFFFF;
++    if (count > size - 1) return;
++    uint32_t* dst = registers + *record++;
++    if ((h >> 24) == RegisterRecord::kShadow) {
++      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
+     } else {
+-      std::memcpy(dst, record + 2, size_t(count) * sizeof(uint32_t));
++      std::memcpy(dst, record, size_t(count) * sizeof(uint32_t));
+     }
+-    record += 2 + count;
+-    size -= 2 + count;
++    record += count;
++    size -= 1 + count;
+   }
+ }
+ 
+diff --git a/src/renderer.cpp b/src/renderer.cpp
+index 7999486..5236ee4 100644
+--- a/src/renderer.cpp
++++ b/src/renderer.cpp
+@@ -429,6 +429,7 @@ struct Arguments {
+   uint32_t outer_lr = 0;  // its caller's (D65), for a Resolve when the profile checks it
+ };
+ Arguments g_call;
++CaptureObserver g_capture_observer = nullptr;
+ uint32_t g_front_buffer = 0;  // the texture object Present was given this frame
+ 
+ // Per frame, for the log.
+@@ -2451,13 +2452,35 @@ void CaptureDraw(const TrackedCall& tracked, StateTracker& tracker, const uint8_
+   Capture capture(Command::Type::kDraw);
+   Command& c = capture.command;
+   c.call = tracked.call;
+-  tracker.TakeRecord(c.registers);
++  c.register_mode = tracker.TakeRecord(c.registers);
++  if (GetProducerCapture().enabled) [[unlikely]] {
++    GetProducerCapture().OnTake(false);
++  }
+   for (uint32_t i = 0; i < 5; ++i) c.surfaces[i] = ReadBoundSurface(base, tracked.device, i);
+   c.programs[0] = tracker.vertex_program_ptr();
+   c.programs[1] = tracker.pixel_program_ptr();
+   if ((Info(tracked.call).flags & kInlineEnd) || tracked.call == Call::kDrawVerticesUP) {
+     CaptureInlineData(tracker, base, c);
+   }
++  if (g_capture_observer) g_capture_observer(c, base, g_call.r.data(), &tracked);
++}
++
++void CaptureDirectDrawImpl(const detail::DirectDrawInput& in, StateTracker& tracker, const uint8_t* base) {
++  Capture capture(Command::Type::kDraw);
++  Command& c = capture.command;
++  c.call = in.call;
++  c.register_mode = tracker.TakeRecord(c.registers);
++  if (GetProducerCapture().enabled) [[unlikely]] {
++    GetProducerCapture().OnTake(false);
++  }
++  for (uint32_t i = 0; i < 5; ++i) c.surfaces[i] = ReadBoundSurface(base, in.device, i);
++  c.programs[0] = tracker.vertex_program_ptr();
++  c.programs[1] = tracker.pixel_program_ptr();
++  if (in.has_inline && in.inline_src && in.inline_bytes) {
++    c.copies[0] = {in.inline_phys_addr, 0, in.inline_bytes};
++    c.copy_count = 1;
++    c.data.assign(in.inline_src, in.inline_src + in.inline_bytes);
++  }
+ }
+ 
+ void CaptureResolve(const uint8_t* base, const Arguments& a, const PacketScan& scan) {
+@@ -2557,7 +2580,12 @@ void CapturePresent(StateTracker& tracker, const uint8_t* base) {
+     c.swap_tag = std::max(issued, g_last_swap_tag + 1);
+     g_last_swap_tag = c.swap_tag;
+   }
+-  tracker.TakeRecord(c.registers);
++  c.register_mode = tracker.TakeRecord(c.registers);
++  if (auto& cap = GetProducerCapture(); cap.enabled) [[unlikely]] {
++    if (cap.recording) cap.OnTake(true);
++    cap.OnPresentBoundary(tracker.shadow_image(), rex::xenos::RegisterFile::kRegisterCount);
++  }
++  if (g_capture_observer) g_capture_observer(c, base, g_call.r.data(), nullptr);
+   if (g_front_buffer) {
+     c.has_texture = true;
+     uint32_t fetch = g_front_buffer + g_profile->objects.texture_fetch;
+@@ -2572,6 +2600,15 @@ ExternalExecutor g_external;
+ bool g_external_started = false;
+ }
+ 
++static bool can_compact_registers = false;
++bool CanCompactRegisters() { return can_compact_registers; }
++
++void CaptureDirectDraw(const detail::DirectDrawInput& in, StateTracker& tracker, const uint8_t* base) {
++  CaptureDirectDrawImpl(in, tracker, base);
++}
++
++void SetCaptureObserver(CaptureObserver observer) { g_capture_observer = observer; }
++
+ bool InstallExternalExecutor(ExternalExecutor executor) {
+   if (g_external_started || g_device || !executor.execute) return false;
+   g_external = executor;
+@@ -2601,6 +2638,7 @@ bool Initialize(const Profile& profile, rex::gpu::IGraphicsSystem* graphics, rex
+             if (g_external.on_idle) g_external.on_idle(g_external.user);
+           }
+         : nullptr;
++    can_compact_registers = standalone_metal && threaded;
+     g_queue.Start(threaded, &Execute, poller);
+     if (threaded) std::atexit([] { g_queue.Stop(); });
+     if (!standalone_metal) {
+diff --git a/src/renderer.h b/src/renderer.h
+index 85bab56..5a401bc 100644
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -15,12 +15,20 @@ namespace rex::ui {
+ class IUISystem;
+ }  // namespace rex::ui
+ namespace native_x_renderer {
++struct Command;
+ class StateTracker;
+ struct TrackedCall;
+ }  // namespace native_x_renderer
+ 
+ namespace native_x_renderer::renderer {
+ 
++// Init-only. Called on the producer before publishing each draw and present.
++using CaptureObserver = void (*)(const Command&, const uint8_t* base, const uint32_t* args,
++                                 const TrackedCall* tracked);
++void SetCaptureObserver(CaptureObserver observer);
++
++bool CanCompactRegisters();
++
+ // Reads the native_x_renderer cvar. On: creates the host device on the game's window (detaching the SDK's
+ // presenter from it) and turns the SDK's host rendering off. Returns true if the renderer is on, so the
+ // hooks must report the calls.
+@@ -39,6 +47,7 @@ void EndViewGeometry();
+ // OnLeave: an outermost device call finished, and the tracker holds the state after it.
+ void OnEnter(Call call, PPCContext& ctx, uint8_t* base, bool nested);
+ void OnLeave(const TrackedCall& tracked, StateTracker& tracker, PPCContext& ctx, uint8_t* base);
++void CaptureDirectDraw(const detail::DirectDrawInput& in, StateTracker& tracker, const uint8_t* base);
+ void OnFrameEnd(uint32_t frame);
+ 
+ struct SubmitRetirementInfo {
+diff --git a/src/state.cpp b/src/state.cpp
+index d5a7fcb..6a95670 100644
+--- a/src/state.cpp
++++ b/src/state.cpp
+@@ -46,6 +46,7 @@ constexpr uint32_t kPixelConstantsDword = 4 * 256;
+ constexpr uint32_t kPacketRegisters[] = {0x2180, 0x2181, 0x2182, 0x2102};
+ 
+ // Registers a draw packet carries in its payload.
++constexpr uint32_t kVgtIndxOffset = 0x2102;
+ constexpr uint32_t kVgtDmaBase = 0x21FA;
+ constexpr uint32_t kVgtDmaSize = 0x21FB;
+ constexpr uint32_t kVgtDrawInitiator = 0x21FC;
+@@ -193,18 +194,26 @@ StateTracker::~StateTracker() = default;
+ 
+ const uint32_t* StateTracker::values() const { return registers_->values; }
+ 
++void StateTracker::SetCompactRegisters(bool audit) {
++  static_assert(rex::xenos::RegisterFile::kRegisterCount <= 0x7fff);
++  compact_ = std::make_unique<CompactRegisters>(rex::xenos::RegisterFile::kRegisterCount);
++  audit_ = audit;
++}
++
+ void StateTracker::Reset() {
+   std::fill(std::begin(registers_->values), std::end(registers_->values), 0u);
+   // Both files start zeroed: the tracker's and the renderer's, which the records build (D73).
+   std::fill_n(image_.get(), rex::xenos::RegisterFile::kRegisterCount, 0u);
+   initialized_ = false;
+   detail::g_tracker_initialized = false;
++  ++detail::g_tracker_epoch;
+   scan_dirty_ = false;
+   stack_depth_ = 0;
+   fetch_overridden_ = {};
+   programs_ = {};
+   recent_addr_programs_ = {};
+   record_.Clear();
++  if (compact_) compact_->Reset();
+   inline_begin_ = {};
+ }
+ 
+@@ -214,6 +223,10 @@ void StateTracker::ScanPackets(const uint8_t* base, uint32_t begin, uint32_t end
+   diag::Scan& scan_diag = diag::scan();
+   const bool diag_on = scan_diag.enabled.load(std::memory_order_relaxed);
+   const uint8_t* window_mem = GuestPointer(base, begin);
++  if (depth == 0 && end > begin && GetProducerCapture().recording) [[unlikely]] {
++    GetProducerCapture().OnPacketWindow(begin, window_mem, end - begin, skip_constants, direct_writes,
++                                        skip_constants);
++  }
+   auto read32 = [window_mem, begin](uint32_t addr) -> uint32_t {
+     uint32_t v;
+     std::memcpy(&v, window_mem + (addr - begin), sizeof(v));
+@@ -628,52 +641,16 @@ bool StateTracker::LastWrite(uint32_t reg, uint32_t& value) const {
+   return false;
+ }
+ 
+-void StateTracker::Send(uint32_t first_register, const uint8_t* source, uint32_t count) {
+-  const uint32_t* src = reinterpret_cast<const uint32_t*>(source);
+-  uint32_t* image = image_.get() + first_register;
+-  // Blocks of up to 16 dwords, compared with SIMD/64-bit loads.
+-  auto same = [&](uint32_t i, uint32_t n) -> bool {
+-    const uint32_t* a = src + i;
+-    const uint32_t* b = image + i;
+-#if defined(__aarch64__) || defined(_M_ARM64)
+-    if (n == 16) {
+-      uint32x4_t d0 = veorq_u32(vld1q_u32(a), vld1q_u32(b));
+-      uint32x4_t d1 = veorq_u32(vld1q_u32(a + 4), vld1q_u32(b + 4));
+-      uint32x4_t d2 = veorq_u32(vld1q_u32(a + 8), vld1q_u32(b + 8));
+-      uint32x4_t d3 = veorq_u32(vld1q_u32(a + 12), vld1q_u32(b + 12));
+-      uint32x4_t diff = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
+-      return vmaxvq_u32(diff) == 0;
+-    }
+-    uint32_t k = 0;
+-    uint32x4_t vdiff = vdupq_n_u32(0);
+-    for (; k + 4 <= n; k += 4) {
+-      vdiff = vorrq_u32(vdiff, veorq_u32(vld1q_u32(a + k), vld1q_u32(b + k)));
+-    }
+-    uint32_t difference = vmaxvq_u32(vdiff);
+-    for (; k < n; ++k) difference |= a[k] ^ b[k];
+-    return difference == 0;
+-#else
+-    uint32_t difference = 0;
+-    for (uint32_t k = 0; k < n; ++k) difference |= a[k] ^ b[k];
+-    return difference == 0;
+-#endif
+-  };
+-  for (uint32_t i = 0; i < count;) {
+-    uint32_t n = std::min(16u, count - i);
+-    if (same(i, n)) {
+-      i += n;
+-      continue;
+-    }
+-    uint32_t start = i;
+-    for (i += n; i < count; i += n) {
+-      n = std::min(16u, count - i);
+-      if (same(i, n)) break;
+-    }
+-    std::memcpy(image + start, src + start, 4 * size_t(i - start));
+-    record_.Shadow(first_register + start, src + start, i - start);
+-    // The inner scan already compared the unchanged block ending this run.
+-    if (i < count) i += n;
++void StateTracker::Send(uint32_t first, const uint8_t* source, uint32_t count) {
++  const auto* words = reinterpret_cast<const uint32_t*>(source);
++  if (GetProducerCapture().recording) [[unlikely]] {
++    GetProducerCapture().OnShadow(first, words, count);
+   }
++  if (compact_) {
++    compact_->Capture(first, words, count);
++    if (!audit_) return;
++  }
++  FilterShadow(record_, image_.get() + first, first, words, count);
+ }
+ 
+ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t* base) {
+@@ -705,16 +682,7 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
+   if (draw) {
+     // The flush uploads the dirty float constant groups (4 vec4 each) from the shadow, before the program
+     // flush loads the literals. Group g is bit 63 - g; consecutive groups go together.
+-    auto send_groups = [&](uint64_t dirty, uint32_t first_register, uint32_t offset) {
+-      for (uint64_t groups = BitReverse(dirty); groups;) {
+-        uint32_t g = uint32_t(std::countr_zero(groups));
+-        uint32_t n = uint32_t(std::countr_one(groups >> g));
+-        Send(first_register + 16 * g, device + offset + 64 * g, 16 * n);
+-        groups = n + g >= 64 ? 0 : groups & (~uint64_t(0) << (g + n));
+-      }
+-    };
+-    send_groups(p.vs_dirty, kFloatConstants, d.vs_float_constants);
+-    send_groups(p.ps_dirty, kFloatConstants + kPixelConstantsDword, d.ps_float_constants);
++    SendDirectFloatConstants(p.device, p.vs_dirty, p.ps_dirty, base);
+     // A fetch slot flushed from the shadow loses what packets wrote there before.
+     if (fetch_dirty_slots && (fetch_overridden_[0] | fetch_overridden_[1] | fetch_overridden_[2])) {
+       for (uint32_t m = fetch_dirty_slots; m;) {
+@@ -818,4 +786,120 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
+   if (!keep_record_) record_.Clear();
+ }
+ 
++void StateTracker::SendDirectFloatConstants(uint32_t device_addr, uint64_t vs_dirty, uint64_t ps_dirty,
++                                            const uint8_t* base) {
++  if (!initialized_ || !device_addr || (!vs_dirty && !ps_dirty)) return;
++  const DeviceLayout& d = profile_.device;
++  const uint8_t* device = GuestPointer(base, device_addr);
++  auto send_groups = [&](uint64_t dirty, uint32_t first_register, uint32_t offset) {
++    for (uint64_t groups = BitReverse(dirty); groups;) {
++      uint32_t g = uint32_t(std::countr_zero(groups));
++      uint32_t n = uint32_t(std::countr_one(groups >> g));
++      Send(first_register + 16 * g, device + offset + 64 * g, 16 * n);
++      groups = n + g >= 64 ? 0 : groups & (~uint64_t(0) << (g + n));
++    }
++  };
++  send_groups(vs_dirty, kFloatConstants, d.vs_float_constants);
++  send_groups(ps_dirty, kFloatConstants + kPixelConstantsDword, d.ps_float_constants);
++}
++
++bool StateTracker::CaptureLastShaderFlush(detail::LearnedShaderFlush& out) const {
++  if (!initialized_ || !scan_.complete || scan_.unreadable || scan_.budget_exhausted) return false;
++  out.vs_program = programs_[0];
++  out.ps_program = programs_[1];
++  out.sq_2180 = std::byteswap(image_[0x2180]);
++  out.sq_2181 = std::byteswap(image_[0x2181]);
++  out.sq_2182 = std::byteswap(image_[0x2182]);
++  out.loads = scan_.loads;
++  return true;
++}
++
++bool StateTracker::RecordDirectDraw(const detail::DirectDrawInput& in, const uint8_t* base) {
++  if (!initialized_ || !in.device) return false;
++  if (in.has_shader_override) {
++    if ((in.has_vertex_shader && !in.vs_program) || (in.has_pixel_shader && !in.ps_program)) return false;
++  } else {
++    if ((in.has_vertex_shader && !programs_[0]) || (in.has_pixel_shader && !programs_[1])) return false;
++  }
++
++  const DeviceLayout& d = profile_.device;
++  const uint8_t* device = GuestPointer(base, in.device);
++  last_device_ = in.device;
++
++  SendDirectFloatConstants(in.device, in.vs_dirty, in.ps_dirty, base);
++
++  if (in.has_shader_override) {
++    programs_[0] = static_cast<const Program*>(in.vs_program);
++    programs_[1] = static_cast<const Program*>(in.ps_program);
++    SendValue(0x2180u, in.sq_2180);
++    SendValue(0x2181u, in.sq_2181);
++    SendValue(0x2182u, in.sq_2182);
++    for (uint32_t i = 0; i < in.shader_load_count; ++i) {
++      const uint32_t reg = in.shader_loads[i].first;
++      if (reg < rex::xenos::RegisterFile::kRegisterCount) {
++        SendValue(reg, in.shader_loads[i].second);
++      }
++    }
++  }
++
++  // In Ben 10 (sub_82480F40 / sub_8248D208), low 32 bits of dev+24 carry fetch slot dirty bits
++  // (bit 31 = slot 0, bit 0 = slot 31). High 32 bits carry 0x2280 scalar group dirty bits.
++  const uint32_t fetch_dirty_slots = uint32_t(in.group1_dirty);
++  if (fetch_dirty_slots) {
++    if (fetch_overridden_[0] | fetch_overridden_[1] | fetch_overridden_[2]) {
++      for (uint32_t m = fetch_dirty_slots; m;) {
++        uint32_t slot = uint32_t(std::countl_zero(m));
++        m &= ~(0x80000000u >> slot);
++        for (uint32_t i = 0; i < 6; ++i) SetOverridden(6 * slot + i, false);
++      }
++    }
++    for (uint32_t m = fetch_dirty_slots; m;) {
++      uint32_t slot = uint32_t(std::countl_zero(m));
++      m &= ~(0x80000000u >> slot);
++      Send(kFetchConstants + 6 * slot, device + d.fetch_constants + 24 * slot, 6);
++    }
++  }
++
++  if (in.has_inline) {
++    for (uint32_t i = 0; i < 6; ++i) {
++      uint32_t dw = 31 * 6 + i;
++      fetch_override_[dw] = in.inline_fetch[i];
++      SetOverridden(dw, true);
++      SendValue(kFetchConstants + dw, in.inline_fetch[i]);
++    }
++  }
++
++  if (fetch_overridden_[0] | fetch_overridden_[1] | fetch_overridden_[2]) {
++    for (uint32_t word = 0; word < 3; ++word) {
++      uint64_t bits = fetch_overridden_[word];
++      if (in.has_inline && word == 2) bits &= ~0xFC00000000000000ULL;
++      for (; bits; bits &= bits - 1) {
++        uint32_t i = 64 * word + uint32_t(std::countr_zero(bits));
++        SendValue(kFetchConstants + i, fetch_override_[i]);
++      }
++    }
++  }
++
++  const bool need_scalar_shadow = in.sync_shadow || in.group0_dirty != 0 ||
++                                  (in.group1_dirty >> 32) != 0 ||
++                                  (in.group2_dirty & ~(1ULL << 56)) != 0;
++  if (need_scalar_shadow) {
++    for (const ShadowRun& run : shadow_runs_) Send(run.first_register, device + run.offset, run.count);
++  }
++  if (in.sync_shadow || (in.group2_dirty & (1ULL << 56)) != 0) {
++    Send(kBoolLoopConstants, device + d.bool_loop_constants, kBoolLoopDwords);
++  }
++
++  SendValue(kVgtIndxOffset, in.indx_offset);
++  if (in.indexed) {
++    SendValue(kVgtDmaBase, in.dma_base);
++    SendValue(kVgtDmaSize, in.dma_size);
++  }
++  SendValue(kVgtDrawInitiator, in.draw_initiator);
++
++  if (apply_locally_) record_.ApplyPending(registers_->values);
++  if (!keep_record_) record_.Clear();
++  return true;
++}
++
+ }  // namespace native_x_renderer
+diff --git a/src/state.h b/src/state.h
+index b8424a5..c1daeee 100644
+--- a/src/state.h
++++ b/src/state.h
+@@ -29,12 +29,14 @@
+ 
+ #include <native_x_renderer/native_x_renderer.h>
+ 
++#include "producer_capture.h"
+ #include "register_record.h"
+ 
+ #include <array>
+ #include <atomic>
+ #include <bit>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <unordered_map>
+ #include <utility>
+@@ -124,6 +126,8 @@ struct TrackedCall {
+   const PacketScan* scan = nullptr;
+ };
+ 
++enum class RegisterMode { Immediate, Compact, Audit };
++
+ class StateTracker {
+  public:
+   explicit StateTracker(const Profile& profile);
+@@ -144,6 +148,10 @@ class StateTracker {
+   const TrackedCall* Leave(Call call, const uint8_t* base, bool nested);
+   // Rare slow-path for a shadow setter that actually wrote packets [begin, end) into the command buffer.
+   void TrackPacketRange(Call call, uint32_t device, uint32_t begin, uint32_t end, const uint8_t* base);
++  // Direct D3D9 fast paths bypassing PM4 command buffer construction and ScanPackets.
++  void SendDirectFloatConstants(uint32_t device, uint64_t vs_dirty, uint64_t ps_dirty, const uint8_t* base);
++  bool RecordDirectDraw(const detail::DirectDrawInput& in, const uint8_t* base);
++  bool CaptureLastShaderFlush(detail::LearnedShaderFlush& out) const;
+ 
+   // With the profile's inline_draw_end (D77): the inline draw that the last BeginVertices tracked (as a draw, its
+   // Leave returned nullptr), as an EndVertices, if the game has committed it since (the write pointer is at the
+@@ -155,17 +163,26 @@ class StateTracker {
+   // set_apply_locally on.
+   const rex::xenos::RegisterFile& registers() const { return *registers_; }
+   const uint32_t* values() const;
++  const uint32_t* shadow_image() const { return image_.get(); }
+   // Applies every record to the tracker's own register file too, for a consumer that reads registers() (the
+   // observer). Off, that file is not kept (D73).
+   void set_apply_locally(bool on) { apply_locally_ = on; }
+   // Keeps the record for TakeRecord (the renderer). Off, each call's record is dropped once applied locally.
+   void set_keep_record(bool on) { keep_record_ = on; }
+ 
+-  // The registers the tracked calls changed since the last TakeRecord (D73), swapped into `into`; the tracker
+-  // gathers the next ones into the vector it gets back (cleared). Applied in order to a register file that
+-  // started zeroed, the records leave it equal to the tracker's.
+-  void TakeRecord(std::vector<uint32_t>& into) {
+-    record_.Take(into);
++  void SetCompactRegisters(bool audit);
++
++  RegisterMode TakeRecord(std::vector<uint32_t>& into) {
++    if (!compact_) {
++      record_.Take(into);
++      return RegisterMode::Immediate;
++    }
++    compact_->Take(into);
++    if (!audit_) return RegisterMode::Compact;
++    std::vector<uint32_t> expected;
++    record_.Take(expected);
++    if (!CompactRegisters::Matches(into, expected)) std::abort();
++    return RegisterMode::Audit;
+   }
+   // The last value the finished call's packets wrote into `reg`; false if they wrote none.
+   bool LastWrite(uint32_t reg, uint32_t& value) const;
+@@ -209,6 +226,13 @@ class StateTracker {
+   void Send(uint32_t first_register, const uint8_t* source, uint32_t count);
+   // Into record_: a value written by a packet, if it differs from image_.
+   inline void SendValue(uint32_t reg, uint32_t value) {
++    if (GetProducerCapture().recording) [[unlikely]] {
++      GetProducerCapture().OnValue(reg, value);
++    }
++    if (compact_) {
++      compact_->Value(reg, value);
++      if (!audit_) return;
++    }
+     uint32_t big_endian = std::byteswap(value);
+     if (image_[reg] == big_endian) return;
+     image_[reg] = big_endian;
+@@ -241,6 +265,8 @@ class StateTracker {
+   // The register file the records have built so far, big-endian: compared with the shadow as it is (D73).
+   std::unique_ptr<uint32_t[]> image_;
+   RegisterRecord record_;
++  std::unique_ptr<CompactRegisters> compact_;
++  bool audit_ = false;
+   bool apply_locally_ = false;
+   bool keep_record_ = true;
+   std::array<const Program*, 2> programs_{};

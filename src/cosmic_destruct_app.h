@@ -87,6 +87,10 @@ class CosmicSettings final : public rex::SettingOwner {
   REX_SETTING(std::string, backend, "vulkan",
               "[App] Native renderer backend: metal or vulkan",
               rex::Allowed("vulkan", "metal"));
+  REX_SETTING(bool, d3d9_oracle, false,
+              "[Diagnostic] Compare Cosmic Destruction direct draw predictions with captured XDK state");
+  REX_SETTING(bool, direct_d3d9, false,
+              "[App] Direct D3D9 draw and setter bypass for Cosmic Destruction standalone Native Metal");
   REX_SETTING(bool, metal_guest, false,
               "[App] Native guest Metal executor; fails on unsupported contracts");
   REX_SETTING(bool, save_auto_history, true,
@@ -178,6 +182,9 @@ class CosmicDestructApp : public rex::app::TitleApp {
     StopStandaloneMetalVsync();
     if (game_.hooks.print_high_fps_fixes_summary) {
       game_.hooks.print_high_fps_fixes_summary();
+    }
+    if (cosmic_settings_.direct_d3d9.Get() && game_.hooks.print_nativex_hook_telemetry) {
+      game_.hooks.print_nativex_hook_telemetry();
     }
     FinishShaderWarmup();
     metal_memory_watch_.Reset();
@@ -1307,6 +1314,26 @@ class CosmicDestructApp : public rex::app::TitleApp {
       } else {
         REXLOG_INFO("[{}] Opt-in NativeXRenderer backend requested, initializing...", game_.id);
         const auto* profile = game_.hooks.get_nativex_profile();
+        if (cosmic_settings_.d3d9_oracle.Get() && cosmic_settings_.direct_d3d9.Get()) {
+          REXLOG_ERROR("cosmic.d3d9_oracle and cosmic.direct_d3d9 cannot both be enabled");
+          std::abort();
+        }
+        if (cosmic_settings_.d3d9_oracle.Get()) {
+          if (!metal_guest_selected_ || !cosmic::metal::GetNativeMetalSettings().standalone.Get() ||
+              !game_.hooks.start_d3d9_oracle) {
+            REXLOG_ERROR("D3D9 oracle requires Cosmic Destruction standalone Native Metal");
+            std::abort();
+          }
+          game_.hooks.start_d3d9_oracle(GuestEvidenceDir());
+        }
+        if (cosmic_settings_.direct_d3d9.Get()) {
+          if (!metal_guest_selected_ || !cosmic::metal::GetNativeMetalSettings().standalone.Get() ||
+              !game_.hooks.set_direct_d3d9) {
+            REXLOG_ERROR("Direct D3D9 requires Cosmic Destruction standalone Native Metal");
+            std::abort();
+          }
+          game_.hooks.set_direct_d3d9(true);
+        }
         native_x_renderer::Initialize(*profile, &GetGraphics(), &GetUI(), REX_PATHS().cache_root.Get());
         if (native_x_renderer::Renders()) {
           REXLOG_INFO(

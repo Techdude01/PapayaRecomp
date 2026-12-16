@@ -189,6 +189,7 @@ void PAPAYA_NXR_PRINT_TELEM_FN() {
   REXLOG_INFO("  Swap/Flush            (0x82486A88): {}", g_telemetry.swap.load());
   REXLOG_INFO("  Present               (0x8248B2F0): {}", g_telemetry.present.load());
   REXLOG_INFO("=========================================");
+  PAPAYA_PRINT_DIRECT_STATS();
 }
 
 }  // namespace PAPAYA_NXR_NAMESPACE
@@ -201,6 +202,21 @@ using cosmic_destruct::ReadGuestU32;
 #define PAPAYA_CONCAT(a, b) PAPAYA_CONCAT_IMPL(a, b)
 #define PAPAYA_SUB(addr) PAPAYA_CONCAT(sub_, addr)
 #define PAPAYA_IMP_SUB(addr) PAPAYA_CONCAT(__imp__sub_, addr)
+
+#ifndef PAPAYA_OBSERVE_ENTRY
+#define PAPAYA_OBSERVE_ENTRY(call_id) ((void)0)
+#define PAPAYA_TEXTURE_CHECK(call_id) ((void)0)
+#endif
+#ifndef PAPAYA_TRY_DIRECT_DRAW
+#define PAPAYA_TRY_DIRECT_DRAW(call_id) false
+#define PAPAYA_TRY_DIRECT_SETTER(call_id) false
+#define PAPAYA_TRY_DIRECT_CONST(pixel, ctx, base) cosmic_destruct::UploadConstants<(pixel)>((ctx), (base))
+#define PAPAYA_NOTE_TILING_BEGIN() ((void)0)
+#define PAPAYA_NOTE_TILING_END() ((void)0)
+#define PAPAYA_NOTE_SHADOW_MUTATION() ((void)0)
+#define PAPAYA_PRINT_DIRECT_STATS() ((void)0)
+#define PAPAYA_FINISH_DIRECT_FALLBACK(call_id, saved_dev) ((void)0)
+#endif
 
 #define BEN10_TELEM_HOOK(address, name, telemetry_counter, on_enter_action)        \
   REX_EXTERN(PAPAYA_IMP_SUB(address));                                             \
@@ -217,6 +233,7 @@ using cosmic_destruct::ReadGuestU32;
 #define BEN10_NXR_HOOK(address, call_id, telemetry_counter, on_enter_action)       \
   REX_EXTERN(PAPAYA_IMP_SUB(address));                                             \
   REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                    \
+    PAPAYA_OBSERVE_ENTRY(call_id);                                                  \
     const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;           \
     const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);       \
     if (!nxr_active && !telem_active) [[likely]] {                                 \
@@ -227,13 +244,29 @@ using cosmic_destruct::ReadGuestU32;
       uint64_t count = telemetry_counter.fetch_add(1, std::memory_order_relaxed);  \
       on_enter_action;                                                             \
     }                                                                              \
+    uint32_t direct_saved_dev = 0;                                                  \
     if (nxr_active) {                                                              \
+      if constexpr (::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawIndexedVertices || \
+                    ::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawVertices || \
+                    ::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawVerticesUP) { \
+        direct_saved_dev = ctx.r3.u32;                                             \
+        if (g_nxr_hook_depth == 0 && PAPAYA_TRY_DIRECT_DRAW(call_id)) return;       \
+      } else if constexpr (::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kBeginTiling) { \
+        PAPAYA_NOTE_TILING_BEGIN();                                                 \
+      } else {                                                                      \
+        PAPAYA_NOTE_SHADOW_MUTATION();                                              \
+      }                                                                             \
       ++g_nxr_hook_depth;                                                          \
       ::native_x_renderer::detail::Enter(::native_x_renderer::Call::k##call_id, ctx, base); \
     }                                                                              \
     PAPAYA_IMP_SUB(address)(ctx, base);                                               \
     if (nxr_active) {                                                              \
       ::native_x_renderer::detail::Leave(::native_x_renderer::Call::k##call_id, ctx, base); \
+      if constexpr (::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawIndexedVertices || \
+                    ::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawVertices || \
+                    ::native_x_renderer::Call::k##call_id == ::native_x_renderer::Call::kDrawVerticesUP) { \
+        if (g_nxr_hook_depth == 1) PAPAYA_FINISH_DIRECT_FALLBACK(call_id, direct_saved_dev); \
+      }                                                                             \
       --g_nxr_hook_depth;                                                          \
     }                                                                              \
   }
@@ -244,7 +277,7 @@ template <::native_x_renderer::Call call>
 #if defined(PAPAYA_FAST_CONSTANT_UPLOAD)
   using Call = ::native_x_renderer::Call;
   static_assert(call == Call::kSetVertexShaderConstantF || call == Call::kSetPixelShaderConstantF);
-  return cosmic_destruct::UploadConstants<call == Call::kSetPixelShaderConstantF>(ctx, base);
+  return PAPAYA_TRY_DIRECT_CONST(call == Call::kSetPixelShaderConstantF, ctx, base);
 #else
   return false;
 #endif
@@ -271,6 +304,7 @@ template <::native_x_renderer::Call call>
     }                                                                                    \
   }                                                                                       \
   REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                     \
+    PAPAYA_OBSERVE_ENTRY(call_id);                                                  \
     const bool full_track = ::native_x_renderer::detail::g_track_shadow_setters;          \
     const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);             \
     if (!full_track && !telem_active) [[likely]] {                                        \
@@ -286,6 +320,8 @@ template <::native_x_renderer::Call call>
 #define BEN10_NXR_SETTER_HOOK(address, call_id, telemetry_counter, on_enter_action)      \
   REX_EXTERN(PAPAYA_IMP_SUB(address));                                                   \
   REX_HOOK_RAW(PAPAYA_SUB(address)) {                                                    \
+    PAPAYA_TEXTURE_CHECK(call_id);                                                  \
+    PAPAYA_OBSERVE_ENTRY(call_id);                                                  \
     const bool nxr_active = ::native_x_renderer::detail::g_hooks_active;                 \
     const bool telem_active = g_hooks_active.load(std::memory_order_relaxed);            \
     if (!nxr_active && !telem_active) [[likely]] {                                       \
@@ -294,6 +330,7 @@ template <::native_x_renderer::Call call>
     }                                                                                    \
     if (nxr_active && !::native_x_renderer::detail::g_track_shadow_setters &&            \
         !telem_active && ::native_x_renderer::detail::g_tracker_initialized) [[likely]] { \
+      if (g_nxr_hook_depth == 0 && PAPAYA_TRY_DIRECT_SETTER(call_id)) return;            \
       const uint32_t dev = ctx.r3.u32;                                                   \
       const uint32_t wp_before =                                                         \
           ReadGuestU32(base, dev + Ben10DeviceOffsets::kCommandBufferWrite);             \
@@ -350,6 +387,7 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_END_TILING)) {
     saved.r6.u32 = 0;
     ::native_x_renderer::detail::Enter(::native_x_renderer::Call::kEndTiling, saved, base);
     ::native_x_renderer::detail::Leave(::native_x_renderer::Call::kEndTiling, saved, base);
+    PAPAYA_NOTE_TILING_END();
   }
 }
 // Draw calls invoke this on crossing device+56; it flushes the old segment
@@ -612,6 +650,7 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_PRESENT)) {
   if (nxr_active) {
     ::native_x_renderer::detail::Leave(::native_x_renderer::Call::kPresent, ctx, base);
     --g_nxr_hook_depth;
+    PAPAYA_NOTE_SHADOW_MUTATION();
   }
 }
 

@@ -36,6 +36,8 @@ constexpr papaya::GameDescriptor kCosmicDestructGame{
             .set_nativex_hooks_active = &cosmic_destruct::SetBen10HooksActive,
             .are_nativex_hooks_active = &cosmic_destruct::AreBen10HooksActive,
             .print_nativex_hook_telemetry = &cosmic_destruct::PrintBen10HookTelemetry,
+            .start_d3d9_oracle = &cosmic_destruct::StartD3D9Oracle,
+            .set_direct_d3d9 = &cosmic_destruct::SetDirectD3D9,
         },
 };
 

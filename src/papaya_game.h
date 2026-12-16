@@ -8,6 +8,7 @@
 
 #include <native_x_renderer/native_x_renderer.h>
 
+#include <filesystem>
 #include <string_view>
 
 namespace papaya {
@@ -21,6 +22,8 @@ struct GameHooks {
   void (*set_nativex_hooks_active)(bool active) = nullptr;
   bool (*are_nativex_hooks_active)() = nullptr;
   void (*print_nativex_hook_telemetry)() = nullptr;
+  void (*start_d3d9_oracle)(const std::filesystem::path&) = nullptr;
+  void (*set_direct_d3d9)(bool enabled) = nullptr;
 };
 
 struct GameDescriptor {

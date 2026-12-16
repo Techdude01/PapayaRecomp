@@ -86,7 +86,7 @@ if(APPLE)
     include(cmake/metal-live.cmake)
     target_sources(cosmic_metal_shader PRIVATE src/native_metal_depth_resolve.mm)
     set_source_files_properties(src/native_metal_depth_resolve.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_PRECOMPILE_HEADERS ON)
-    add_library(cosmic_native_metal STATIC src/native_metal_backend.mm src/native_metal_guest.mm src/native_metal_oracle.mm src/native_metal_color_ops.mm src/native_metal_present.cpp src/native_metal_classifier.mm src/macos_keyboard_ui.mm)
+    add_library(cosmic_native_metal STATIC src/d3d9_direct.cpp src/d3d9_oracle.cpp src/native_metal_backend.mm src/native_metal_guest.mm src/native_metal_oracle.mm src/native_metal_color_ops.mm src/native_metal_present.cpp src/native_metal_classifier.mm src/macos_keyboard_ui.mm)
     target_include_directories(cosmic_native_metal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(cosmic_native_metal PRIVATE -fobjc-arc)
     target_include_directories(cosmic_native_metal PRIVATE

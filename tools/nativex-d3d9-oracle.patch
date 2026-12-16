@@ -1,0 +1,55 @@
+--- a/src/renderer.h
++++ b/src/renderer.h
+@@ -15,11 +15,17 @@
+ class IUISystem;
+ }  // namespace rex::ui
+ namespace native_x_renderer {
++struct Command;
+ class StateTracker;
+ struct TrackedCall;
+ }  // namespace native_x_renderer
+ 
+ namespace native_x_renderer::renderer {
++
++// Init-only. Called on the producer before publishing each draw and present.
++using CaptureObserver = void (*)(const Command&, const uint8_t* base, const uint32_t* args,
++                                 const TrackedCall* tracked);
++void SetCaptureObserver(CaptureObserver observer);
+ 
+ bool CanCompactRegisters();
+ 
+--- a/src/renderer.cpp
++++ b/src/renderer.cpp
+@@ -429,6 +429,7 @@
+   uint32_t outer_lr = 0;  // its caller's (D65), for a Resolve when the profile checks it
+ };
+ Arguments g_call;
++CaptureObserver g_capture_observer = nullptr;
+ uint32_t g_front_buffer = 0;  // the texture object Present was given this frame
+ 
+ // Per frame, for the log.
+@@ -2461,6 +2462,7 @@
+   if ((Info(tracked.call).flags & kInlineEnd) || tracked.call == Call::kDrawVerticesUP) {
+     CaptureInlineData(tracker, base, c);
+   }
++  if (g_capture_observer) g_capture_observer(c, base, g_call.r.data(), &tracked);
+ }
+ 
+ void CaptureResolve(const uint8_t* base, const Arguments& a, const PacketScan& scan) {
+@@ -2565,6 +2567,7 @@
+     if (cap.recording) cap.OnTake(true);
+     cap.OnPresentBoundary(tracker.shadow_image(), rex::xenos::RegisterFile::kRegisterCount);
+   }
++  if (g_capture_observer) g_capture_observer(c, base, g_call.r.data(), nullptr);
+   if (g_front_buffer) {
+     c.has_texture = true;
+     uint32_t fetch = g_front_buffer + g_profile->objects.texture_fetch;
+@@ -2581,6 +2584,8 @@
+ 
+ static bool can_compact_registers = false;
+ bool CanCompactRegisters() { return can_compact_registers; }
++
++void SetCaptureObserver(CaptureObserver observer) { g_capture_observer = observer; }
+ 
+ bool InstallExternalExecutor(ExternalExecutor executor) {
+   if (g_external_started || g_device || !executor.execute) return false;

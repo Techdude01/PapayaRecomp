@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <native_x_renderer/native_x_renderer.h>
 #include <rex/memory/mapped_ptr.h>
 
@@ -58,5 +59,7 @@ inline uint32_t ReadGuestU32(uint8_t* base, uint32_t guest_addr) {
 void SetBen10HooksActive(bool active);
 bool AreBen10HooksActive();
 void PrintBen10HookTelemetry();
+void StartD3D9Oracle(const std::filesystem::path& directory);
+void SetDirectD3D9(bool enabled);
 
 }  // namespace cosmic_destruct

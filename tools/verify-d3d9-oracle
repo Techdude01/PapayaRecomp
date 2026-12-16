@@ -1,0 +1,91 @@
+#!/usr/bin/env -S uv run --no-project python
+"""Fail closed on incomplete draw coverage, unsupported cases or unequal state."""
+import argparse
+import hashlib
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(f"FAIL {message}")
+
+
+def verify(run):
+    summary = json.loads((run / "summary.json").read_text())
+    meta = json.loads((run / "manifest.json").read_text())
+    result = summary["result"]
+    require(summary["valid_capture"] and summary["authentic_guest"] and summary["no_xenos_verified"]
+            and result["success"] and not result["first_unsupported"], "invalid gameplay capture")
+    require(hashlib.sha256((run / "input.trace").read_bytes()).hexdigest() == meta["trace_sha256"],
+            "trace digest mismatch")
+    require(meta["settings"]["cvars"].get("cosmic.d3d9_oracle") is True, "oracle flag missing")
+    require(meta["trace_sha256"] == "e42058f28b540fb9c64db1e66f31463519dcb25dfc3446cc408b491bcd0f5aa4",
+            "expected the Amazon + AmpFibian route")
+    d = run / "diagnostics"
+    require((d / "replay-complete.marker").exists(), "incomplete replay")
+    fields = "scalar vs ps bool_loop fetch draw index stream texture shader surface inline coverage".split()
+    totals, errors, draws = Counter(), Counter(), []
+    first = {}
+    with (d / "d3d9-oracle.jsonl").open() as records:
+        for line in records:
+            r = json.loads(line)
+            if "mismatch" in r:
+                first.setdefault(r["mismatch"], r)
+                continue
+            n = r["draws"]
+            require(r["frame"] == len(draws), "duplicate or missing oracle frame")
+            require(0 <= r["indexed"] + r["up"] <= n, "invalid draw categories")
+            draws.append(n)
+            for f in fields:
+                count, bad = r[f]
+                require(0 <= bad <= count, f"invalid {f} count")
+                totals[f] += count
+                errors[f] += bad
+            for f, expected in dict(vs=1024*n, ps=1024*n, bool_loop=40*n, fetch=192*n,
+                                    scalar=148*n, draw=n, index=2*r["indexed"], inline=4*r["up"],
+                                    surface=5*n, coverage=2*n).items():
+                require(r[f][0] >= expected, f"missing {f} coverage on frame {r['frame']}")
+            for k in ("indexed", "up", "bad_draws"):
+                totals[k] += r[k]
+    frames = 0
+    with (d / "frame-timing.jsonl").open() as timings:
+        for line in timings:
+            r = json.loads(line)
+            require(r["frame"] == frames and r["complete_present"] and not r["error"]
+                    and frames < len(draws) and draws[frames] == r["calls"]["draw"],
+                    f"missing or unaligned draw on frame {frames}")
+            frames += 1
+    # The producer can publish beyond the final timing checkpoint. Check the
+    # entire producer tail for errors, but align only completed frames.
+    require(frames == result["present_commands_completed"], "guest present count mismatch")
+    # The executor increments draws per command, including a partially consumed
+    # frame at shutdown. Only a present publishes its frame-timing record.
+    completed = sum(draws[:frames])
+    partial = result["draws"] - completed
+    require(0 <= partial <= (draws[frames] if frames < len(draws) else 0),
+            "guest draw total outside the completed prefix and next producer frame")
+    require(frames and all(totals[k] for k in fields), "empty category or missing state")
+    require(any(1450 <= n <= 1550 for n in draws[:frames]) and any(n >= 1700 for n in draws[:frames]),
+            "missing heavy scenes")
+    print(f"{frames} completed frames, {len(draws)-frames} additional producer frames, {completed} completed draws, {partial} in progress")
+    print(f"{totals['indexed']} indexed, {totals['up']} inline, {totals['bad_draws']} mismatched (including tail)")
+    for f in fields:
+        print(f"{f:10} {errors[f]} errors / {totals[f]} checks")
+        if f in first:
+            x = first[f]
+            print(f"  first frame {x['frame']} draw {x['draw']} field {x['field']:#x} "
+                  f"predicted {x['expected']:#x} actual {x['actual']:#x}")
+    require(not first and not totals["bad_draws"] and not sum(errors.values()), "parity mismatch")
+    print("PASS draw-state parity")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    try:
+        verify(parser.parse_args().run)
+    except (OSError, ValueError, KeyError) as exc:
+        sys.exit(f"FAIL incomplete evidence: {exc}")
