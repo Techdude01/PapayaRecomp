@@ -15,9 +15,15 @@ class VertexWriteWatch {
   void Invalidate(uint32_t address, uint32_t bytes) {
     if (!bytes || address >= kLimit) return;
     if (pages_.empty()) pages_.resize(kLimit / kPage);
+    if (invalidations_.empty()) invalidations_.resize(kLimit / kPage);
     const auto end = std::min(uint64_t(address) + bytes, uint64_t{kLimit});
-    std::fill(pages_.begin() + address / kPage,
-              pages_.begin() + (end + kPage - 1) / kPage, ++epoch_);
+    const uint64_t next_epoch = ++epoch_;
+    const uint32_t first_page = address / kPage;
+    const uint32_t end_page = static_cast<uint32_t>((end + kPage - 1) / kPage);
+    for (uint32_t page = first_page; page < end_page; ++page) {
+      pages_[page] = next_epoch;
+      if (invalidations_[page] < 255) ++invalidations_[page];
+    }
   }
 
   bool Clean(uint32_t address, uint32_t bytes, uint64_t since) const {
@@ -30,11 +36,24 @@ class VertexWriteWatch {
     return true;
   }
 
+  bool IsDynamic(uint32_t address, uint32_t bytes) const {
+    if (invalidations_.empty() || !bytes) return false;
+    const uint64_t end = uint64_t(address) + bytes;
+    if (end > kLimit) return true;
+    for (uint32_t page = address / kPage; page <= (end - 1) / kPage; ++page) {
+      if (invalidations_[page] >= 2) return true;
+    }
+    return false;
+  }
+
+  void ResetDynamicCounts() { invalidations_.clear(); }
+
  private:
   static constexpr uint32_t kLimit = 512u << 20;
   static constexpr uint32_t kPage = 4096;
   uint64_t epoch_ = 1;
   std::vector<uint64_t> pages_;
+  std::vector<uint8_t> invalidations_;
 };
 
 }  // namespace cosmic::metal

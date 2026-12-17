@@ -45,6 +45,153 @@ namespace reg = rex::xenos::reg;
 namespace xenos = rex::xenos;
 using native_x_renderer::Command;
 using native_x_renderer::GuestSurface;
+
+namespace {
+
+enum ScalarDirtyBit : uint8_t {
+  kDirtyVp = 1u << 0,
+  kDirtyPso = 1u << 1,
+  kDirtyDss = 1u << 2,
+  kDirtyRaster = 1u << 3,
+  kDirtySys = 1u << 4,
+};
+
+consteval std::array<uint8_t, 0x400> BuildScalarDirtyMask() {
+  std::array<uint8_t, 0x400> m{};
+  auto mark = [&](rex::xenos::Register reg, uint8_t bits) {
+    const uint32_t idx = std::to_underlying(reg) - 0x2000u;
+    if (idx < m.size()) m[idx] |= bits;
+  };
+  using R = rex::xenos::Register;
+  mark(R::PA_CL_VPORT_XSCALE, kDirtyVp);
+  mark(R::PA_CL_VPORT_XOFFSET, kDirtyVp);
+  mark(R::PA_CL_VPORT_YSCALE, kDirtyVp);
+  mark(R::PA_CL_VPORT_YOFFSET, kDirtyVp);
+  mark(R::PA_CL_VPORT_ZSCALE, kDirtyVp);
+  mark(R::PA_CL_VPORT_ZOFFSET, kDirtyVp);
+  mark(R::PA_CL_VTE_CNTL, kDirtyVp | kDirtySys);
+  mark(R::PA_SC_WINDOW_OFFSET, kDirtyVp);
+  mark(R::PA_SC_WINDOW_SCISSOR_TL, kDirtyVp);
+  mark(R::PA_SC_WINDOW_SCISSOR_BR, kDirtyVp);
+  mark(R::PA_SC_SCREEN_SCISSOR_TL, kDirtyVp);
+  mark(R::PA_SC_SCREEN_SCISSOR_BR, kDirtyVp);
+  mark(R::PA_CL_CLIP_CNTL, kDirtyVp | kDirtySys);
+  mark(R::PA_SU_VTX_CNTL, kDirtyVp);
+  mark(R::RB_DEPTH_INFO, kDirtyVp | kDirtySys);
+  mark(R::PA_SU_SC_MODE_CNTL, kDirtyVp | kDirtyRaster | kDirtySys);
+  mark(R::RB_SURFACE_INFO, kDirtyVp | kDirtyPso | kDirtySys);
+  mark(R::RB_MODECONTROL, kDirtyVp | kDirtyPso | kDirtyDss);
+  mark(R::RB_DEPTHCONTROL, kDirtyVp | kDirtyDss);
+  mark(R::RB_COLOR_MASK, kDirtyPso);
+  mark(R::RB_BLENDCONTROL0, kDirtyPso);
+  mark(R::RB_COLORCONTROL, kDirtyPso | kDirtySys);
+  mark(R::RB_ALPHA_REF, kDirtySys);
+  mark(R::VGT_INDX_OFFSET, kDirtySys);
+  mark(R::VGT_MIN_VTX_INDX, kDirtySys);
+  mark(R::VGT_MAX_VTX_INDX, kDirtySys);
+  mark(R::PA_SU_POINT_MINMAX, kDirtySys);
+  mark(R::PA_SU_POINT_SIZE, kDirtySys);
+  mark(R::RB_COLOR_INFO, kDirtySys);
+  mark(R::RB_COLOR1_INFO, kDirtySys);
+  mark(R::RB_COLOR2_INFO, kDirtySys);
+  mark(R::RB_COLOR3_INFO, kDirtySys);
+  const uint32_t ucp_base = std::to_underlying(R::PA_CL_UCP_0_X) - 0x2000u;
+  for (uint32_t i = 0; i < 24; ++i) {
+    if (ucp_base + i < m.size()) m[ucp_base + i] |= kDirtySys;
+  }
+  mark(R::RB_STENCILREFMASK, kDirtyDss);
+  mark(R::RB_STENCILREFMASK_BF, kDirtyDss);
+  mark(R::RB_BLEND_RED, kDirtyRaster);
+  mark(R::RB_BLEND_GREEN, kDirtyRaster);
+  mark(R::RB_BLEND_BLUE, kDirtyRaster);
+  mark(R::RB_BLEND_ALPHA, kDirtyRaster);
+  mark(R::PA_SU_POLY_OFFSET_FRONT_SCALE, kDirtyRaster);
+  mark(R::PA_SU_POLY_OFFSET_FRONT_OFFSET, kDirtyRaster);
+  return m;
+}
+
+inline void MarkRegisterRangeDirty(uint32_t first, uint32_t count,
+                                   SubmissionBatch::RegisterDirtyState& dirty,
+                                   SubmissionBatch::EncoderState& es) {
+  static constexpr auto kScalarDirtyMask = BuildScalarDirtyMask();
+  if (!count) return;
+  const uint32_t end = first + count;
+  if (first < 0x4400u && end > 0x4000u) {
+    const uint32_t lo = std::max(first, 0x4000u) - 0x4000u;
+    const uint32_t hi = std::min(end, 0x4400u) - 0x4000u;
+    const uint32_t b0 = lo >> 4;
+    const uint32_t b1 = (hi - 1u) >> 4;
+    es.vs_dirty_blocks |= ((~uint64_t{0} >> (63u - (b1 - b0))) << b0);
+  }
+  if (first < 0x4800u && end > 0x4400u) {
+    const uint32_t lo = std::max(first, 0x4400u) - 0x4400u;
+    const uint32_t hi = std::min(end, 0x4800u) - 0x4400u;
+    const uint32_t b0 = lo >> 4;
+    const uint32_t b1 = (hi - 1u) >> 4;
+    es.ps_dirty_blocks |= ((~uint64_t{0} >> (63u - (b1 - b0))) << b0);
+  }
+  if (first < 0x48C0u && end > 0x4800u) {
+    const uint32_t s0 = (std::max(first, 0x4800u) - 0x4800u) / 6u;
+    const uint32_t s1 = (std::min(end, 0x48C0u) - 0x4800u - 1u) / 6u;
+    for (uint32_t s = s0; s <= s1; ++s) ++dirty.fetch_slot_gen[s];
+    ++dirty.fetch_all_gen;
+  }
+  if (first < 0x4928u && end > 0x4900u) {
+    ++dirty.bool_loop_gen;
+  }
+  if (first < 0x2400u && end > 0x2000u) {
+    const uint32_t lo = std::max(first, 0x2000u) - 0x2000u;
+    const uint32_t hi = std::min(end, 0x2400u) - 0x2000u;
+    uint8_t bits = 0;
+    for (uint32_t idx = lo; idx < hi; ++idx) bits |= kScalarDirtyMask[idx];
+    if (bits & kDirtyVp) ++dirty.vp_scissor_gen;
+    if (bits & kDirtyPso) ++dirty.pso_gen;
+    if (bits & kDirtyDss) ++dirty.dss_gen;
+    if (bits & kDirtyRaster) ++dirty.raster_gen;
+    if (bits & kDirtySys) ++dirty.sys_gen;
+  }
+}
+
+inline void ApplyRecordTracked(const uint32_t* record, size_t size, uint32_t* registers,
+                               SubmissionBatch::RegisterDirtyState& dirty,
+                               SubmissionBatch::EncoderState& es) {
+  while (size >= 2) {
+    const uint32_t h = *record++;
+    --size;
+    if (h & native_x_renderer::CompactRegisters::kTag) {
+      const uint32_t count = (h >> 16) & 0x7FFFu;
+      const uint32_t first = h & 0xFFFFu;
+      uint32_t* dst = registers + first;
+      if (!count) {
+        *dst = *record++;
+        --size;
+        MarkRegisterRangeDirty(first, 1u, dirty, es);
+        continue;
+      }
+      if (count > size) return;
+      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
+      MarkRegisterRangeDirty(first, count, dirty, es);
+      record += count;
+      size -= count;
+      continue;
+    }
+    const uint32_t count = h & 0xFFFFFFu;
+    if (count > size - 1) return;
+    const uint32_t first = *record++;
+    uint32_t* dst = registers + first;
+    if ((h >> 24) == native_x_renderer::RegisterRecord::kShadow) {
+      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
+    } else {
+      std::memcpy(dst, record, size_t(count) * sizeof(uint32_t));
+    }
+    MarkRegisterRangeDirty(first, count, dirty, es);
+    record += count;
+    size -= 1 + count;
+  }
+  dirty.active = true;
+}
+
+}  // namespace
 struct GuestExecutor::Impl {
   CpuWriteWatch cpu_write_watch;
   std::atomic<bool> cpu_dirty_pending{false};
@@ -662,6 +809,16 @@ fragment half4 light_fragment(float4 position [[position]],
     const bool vertex_watch_was_enabled = submission.frame_settings.VertexWriteWatchEnabled();
     submission.frame_settings.vertex_write_watch_shadow = settings.vertex_write_watch_shadow.Get();
     submission.frame_settings.vertex_write_watch_fast_path = settings.vertex_write_watch_fast_path.Get();
+    const bool next_direct_state_cache = settings.direct_state_cache.Get();
+    if (next_direct_state_cache != submission.frame_settings.direct_state_cache) {
+      submission.frame_settings.direct_state_cache = next_direct_state_cache;
+      submission.reg_dirty.active = false;
+      submission.encoder_state.Reset();
+      if (!next_direct_state_cache &&
+          (submission.static_vb_offset > 0 || submission.static_index_offset > 0)) {
+        submission.static_vb_needs_reset = true;
+      }
+    }
     if (vertex_watch_was_enabled != submission.frame_settings.VertexWriteWatchEnabled()) {
       ++submission.vertex_upload_gen;
     }
@@ -879,6 +1036,8 @@ fragment half4 light_fragment(float4 position [[position]],
       if (!oracle.CaptureDrawInputEvidence(directory, sequence, c, registers, error)) return false;
     }
     ScopedTiledDrawWindow tiled_window(registers,tiled,width,height);
+    submission.reg_dirty.tiled_state_key =
+        tiled ? (1ULL | (uint64_t(width) << 1) | (uint64_t(height) << 17)) : 0ULL;
     for(uint32_t i=0;i<c.copy_count;++i)
       if(i>=c.copies.size()||uint64_t(c.copies[i].offset)+c.copies[i].size>c.data.size()){error="draw input copy bounds invalid";return false;}
     if(geometry_capture){
@@ -886,7 +1045,8 @@ fragment half4 light_fragment(float4 position [[position]],
     }
     if(!c.surfaces[0] && c.surfaces[4]){
       for(uint32_t i=1;i<4;++i)if(c.surfaces[i]){error="stencil-only draw has unsupported color attachments";return false;}
-      const auto s=EffectiveSurface(c.surfaces[4]);auto target=Existing(s);
+      const auto s=EffectiveSurface(c.surfaces[4]);
+      __unsafe_unretained id<MTLTexture> target=Existing(s);
       if(!target){target=Target(s,error);if(!target)return false;}
       const uint32_t eff_scale = SurfaceScale(TiledSurface(s));
       std::array<InlineCopy, 8> inline_copies{};
@@ -894,12 +1054,12 @@ fragment half4 light_fragment(float4 position [[position]],
       std::span<const InlineCopy> copies;
       if (c.copy_count <= inline_copies.size()) {
         for (uint32_t i = 0; i < c.copy_count; ++i)
-          inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size};
+          inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size, c.copies[i].synthetic};
         copies = std::span<const InlineCopy>(inline_copies.data(), c.copy_count);
       } else {
         overflow_copies.reserve(c.copy_count);
         for (uint32_t i = 0; i < c.copy_count; ++i)
-          overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size});
+          overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size, c.copies[i].synthetic});
         copies = overflow_copies;
       }
       DrawResult result;auto dir=fast_path&&!retain_all?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
@@ -933,7 +1093,7 @@ fragment half4 light_fragment(float4 position [[position]],
     const GuestSurface s0 = EffectiveSurface(c.surfaces[0]);
     const uint32_t draw_scale = SurfaceScale(TiledSurface(s0));
     const RenderScale draw_rs{draw_scale};
-    auto target=Existing(s0);
+    __unsafe_unretained id<MTLTexture> target=Existing(s0);
     bool undefined = !target;
     if(!target){
       target=Target(s0,error);if(!target)return false;
@@ -960,7 +1120,7 @@ fragment half4 light_fragment(float4 position [[position]],
     }
     // Depth surfaces are created on first use; they ride along with the draw
     // as an extra attachment. Only slot 4 (depth) is permitted alongside slot 0.
-    id<MTLTexture> depth_tex=nil;
+    __unsafe_unretained id<MTLTexture> depth_tex=nil;
     if(c.surfaces[4]){
       const GuestSurface s4 = EffectiveSurface(c.surfaces[4]);
       depth_tex=Existing(s4);
@@ -986,13 +1146,13 @@ fragment half4 light_fragment(float4 position [[position]],
     std::span<const InlineCopy> copies;
     if (c.copy_count <= inline_copies.size()) {
       for (uint32_t i = 0; i < c.copy_count; ++i) {
-        inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size};
+        inline_copies[i] = {c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size, c.copies[i].synthetic};
       }
       copies = std::span<const InlineCopy>(inline_copies.data(), c.copy_count);
     } else {
       overflow_copies.reserve(c.copy_count);
       for (uint32_t i = 0; i < c.copy_count; ++i) {
-        overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size});
+        overflow_copies.push_back({c.copies[i].address, c.data.data() + c.copies[i].offset, c.copies[i].size, c.copies[i].synthetic});
       }
       copies = overflow_copies;
     }
@@ -1000,8 +1160,8 @@ fragment half4 light_fragment(float4 position [[position]],
     auto dir=fast_path&&!retain_all&&!capture?std::filesystem::path{}:directory/("draw-"+std::to_string(sequence));
     if(!fast_path||retain_all||capture)std::filesystem::create_directories(dir);
     const bool need_measure = check_undefined_sentinel || !fast_path || retain_all || query_active;
-    id<MTLTexture> exec_target = target;
-    id<MTLTexture> exec_depth = depth_tex;
+    __unsafe_unretained id<MTLTexture> exec_target = target;
+    __unsafe_unretained id<MTLTexture> exec_depth = depth_tex;
     uint32_t exec_scale = draw_scale;
     const uint64_t ps_hash = c.programs[1]->hash;
     bool is_deferred_point_light = false;
@@ -1100,7 +1260,7 @@ fragment half4 light_fragment(float4 position [[position]],
     if(tiled){s.width=std::max(s.width,width);s.height=std::max(s.height,height);}
     return s;
   }
-  id<MTLTexture> Existing(GuestSurface s) {
+  __unsafe_unretained id<MTLTexture> Existing(GuestSurface s) {
     if (!s) return nil;
     auto& cache = s.depth ? last_depth_target_ : last_color_target_;
     if (cache.texture && cache.surface_info == s.surface_info && cache.info == s.info &&
@@ -1197,6 +1357,9 @@ fragment half4 light_fragment(float4 position [[position]],
     const uint32_t* offset_ptr = offsets.data();
     const size_t num_words = offsets.size();
     if(uint64_t(base) + max_offset + 4 > 0x20000000ull) { error="color destination exceeds guest memory"; return false; }
+    if (uint64_t(max_offset) + 4 > uint64_t(pitch) * dh * 4) {
+      submission.InvalidateVertexWatch(base, uint32_t(max_offset + 4u));
+    }
     offset_timing.Stop();
 
     timing::Scope encode_timing(timing::ResolveCpuValidationEncoding);
@@ -1539,6 +1702,9 @@ fragment half4 light_fragment(float4 position [[position]],
       error = "depth destination exceeds guest memory";
       return false;
     }
+    if (uint64_t(max_offset) + 4 > uint64_t(pitch) * dest_height * 4) {
+      submission.InvalidateVertexWatch(base, uint32_t(max_offset + 4u));
+    }
     offset_timing.Stop();
 
     if(fast_path && !retain_all){
@@ -1821,12 +1987,27 @@ fragment half4 light_fragment(float4 position [[position]],
       const bool async_boundary = fast_path && !retain_all;
       if(!async_boundary && !submission.Flush(error))return false;
     }
-    native_x_renderer::ApplyRecord(c.registers.data(),c.registers.size(),registers.values);
-    if (fast_path && !retain_all) {
-      const uint32_t max_msaa = EffectiveMaxMsaaEnum();
-      uint32_t surf_info = registers[xenos::Register::RB_SURFACE_INFO];
-      if (((surf_info >> 16) & 3u) > max_msaa) {
-        registers[xenos::Register::RB_SURFACE_INFO] = (surf_info & ~(3u << 16)) | (max_msaa << 16);
+    if (submission.frame_settings.direct_state_cache) {
+      ApplyRecordTracked(c.registers.data(),c.registers.size(),registers.values,submission.reg_dirty,submission.encoder_state);
+      if (fast_path && !retain_all) {
+        const uint32_t max_msaa = EffectiveMaxMsaaEnum();
+        uint32_t surf_info = registers[xenos::Register::RB_SURFACE_INFO];
+        if (((surf_info >> 16) & 3u) > max_msaa) {
+          registers[xenos::Register::RB_SURFACE_INFO] = (surf_info & ~(3u << 16)) | (max_msaa << 16);
+          ++submission.reg_dirty.vp_scissor_gen;
+          ++submission.reg_dirty.pso_gen;
+          ++submission.reg_dirty.sys_gen;
+        }
+      }
+    } else {
+      native_x_renderer::ApplyRecord(c.registers.data(),c.registers.size(),registers.values);
+      submission.reg_dirty.active = false;
+      if (fast_path && !retain_all) {
+        const uint32_t max_msaa = EffectiveMaxMsaaEnum();
+        uint32_t surf_info = registers[xenos::Register::RB_SURFACE_INFO];
+        if (((surf_info >> 16) & 3u) > max_msaa) {
+          registers[xenos::Register::RB_SURFACE_INFO] = (surf_info & ~(3u << 16)) | (max_msaa << 16);
+        }
       }
     }
     switch(c.type) {
@@ -2186,6 +2367,10 @@ fragment half4 light_fragment(float4 position [[position]],
         submission.had_planar_video_draw = false;
         bool displayed=false;
         if(!presenter(f,rgba,front_tex,dir,displayed,error))return false;
+        if (submission.static_vb_needs_reset || submission.static_index_needs_reset) {
+          if (!submission.Drain(error)) return false;
+          submission.ResetStaticSlabs();
+        }
         ++present_commands;if(displayed)++presents;
         mid_frame_kicked = false;
         RefreshFrameSettings();

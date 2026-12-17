@@ -118,6 +118,7 @@ struct SubmissionBatch {
     std::array<uint32_t, 6> raw{};
     uint64_t generation = 0;
     uint64_t epoch = 0;
+    uint32_t fetch_gen = 0;
     id<MTLTexture> base = nil;
     id<MTLTexture> view = nil;
     bool hd_replaced = false;
@@ -128,11 +129,35 @@ struct SubmissionBatch {
     bool downsample_gbuffer_linear = false;
   };
   std::array<TextureFetchCacheEntry, 32> texture_fetch_cache{};
+  struct RegisterDirtyState {
+    bool active = false;
+    std::array<uint32_t, 32> fetch_slot_gen{};
+    uint32_t fetch_all_gen = 1;
+    uint32_t bool_loop_gen = 1;
+    uint32_t vp_scissor_gen = 1;
+    uint32_t pso_gen = 1;
+    uint32_t dss_gen = 1;
+    uint32_t raster_gen = 1;
+    uint32_t sys_gen = 1;
+    uint64_t tiled_state_key = 0;
+    RegisterDirtyState() { fetch_slot_gen.fill(1u); }
+  };
+  RegisterDirtyState reg_dirty;
+  struct SamplerFetchCacheEntry {
+    uint32_t fetch_gen = 0;
+    uint32_t sb_key = 0;
+    uint32_t forced_aniso = 0;
+    void* device = nullptr;
+    __unsafe_unretained id<MTLSamplerState> sampler = nil;
+    float lod_bias = 0.0f;
+  };
+  std::array<SamplerFetchCacheEntry, 32> sampler_fetch_cache{};
   uint64_t texture_fetch_generation = 1;
   uint64_t texture_cache_session = next_texture_cache_session.fetch_add(1, std::memory_order_relaxed);
   const std::function<void(uint32_t, uint32_t)>* texture_write_watch = nullptr;
   std::function<bool(uint32_t, uint32_t)> texture_write_coverage;
   id<MTLBuffer> shared_guest_memory = nil;
+  uint8_t* shared_guest_memory_contents = nullptr;
   struct GuestRangeBufferEntry {
     void* device = nullptr;
     const uint8_t* memory = nullptr;
@@ -146,13 +171,19 @@ struct SubmissionBatch {
   ~SubmissionBatch() {
     guest_range_buffers = {};
     shared_guest_memory = nil;
+    shared_guest_memory_contents = nullptr;
+    static_vb_slab = nil;
+    static_vb_contents = nullptr;
+    static_index_slab = nil;
+    static_index_contents = nullptr;
   }
 
   id<MTLBuffer> GuestMemoryBuffer(id<MTLDevice> device, const uint8_t* memory) {
     if (!memory) return nil;
-    if (!shared_guest_memory || shared_guest_memory.device != device || shared_guest_memory.contents != memory) {
+    if (!shared_guest_memory || shared_guest_memory.device != device || shared_guest_memory_contents != memory) {
       shared_guest_memory = [device newBufferWithBytesNoCopy:const_cast<uint8_t*>(memory)
                            length:512u<<20 options:MTLResourceStorageModeShared deallocator:nil];
+      shared_guest_memory_contents = shared_guest_memory ? static_cast<uint8_t*>(shared_guest_memory.contents) : nullptr;
     }
     return shared_guest_memory;
   }
@@ -289,6 +320,7 @@ struct SubmissionBatch {
     bool trust_dxt_write_watch = true;
     bool vertex_write_watch_shadow = false;
     bool vertex_write_watch_fast_path = false;
+    bool direct_state_cache = false;
 
     bool VertexWriteWatchEnabled() const {
       return vertex_write_watch_shadow || vertex_write_watch_fast_path;
@@ -344,6 +376,28 @@ struct SubmissionBatch {
     bool has_ps_fetches = false;
     std::array<uint8_t, 160> bound_vs_bl{}, bound_ps_bl{};
     bool has_vs_bl = false, has_ps_bl = false;
+    uint64_t vs_dirty_blocks = ~0ULL, ps_dirty_blocks = ~0ULL;
+    uint64_t bound_vfb_vh = 0, bound_vfb_vmod = 0, bound_pfb_ph = 0, bound_pfb_pmod = 0;
+    uint32_t bound_vs_bl_gen = 0, bound_ps_bl_gen = 0, bound_ps_fetches_gen = 0;
+    uint32_t vs_fetches_gen = 0, vs_fetches_slot_count = 0;
+    std::array<uint8_t, 4> vs_fetches_slots{};
+    std::array<size_t, 4> vs_fetches_offsets{};
+    uint64_t pso_vh = 0, pso_ph = 0, pso_vmod = 0, pso_pmod = 0;
+    uint32_t pso_state_gen = 0, pso_color_fmt = 0, pso_depth_fmt = 0, pso_sample_count = 0,
+             pso_render_scale = 0, pso_flags = 0;
+    uint32_t dss_state_gen = 0;
+    bool has_raster_state = false;
+    uint32_t raster_state_gen = 0, raster_render_scale = 0;
+    alignas(16) std::array<uint8_t, 336> cached_base_sys{};
+    bool has_base_sys = false;
+    uint32_t base_sys_gen = 0, base_sys_vp_gen = 0, base_sys_prim = 0, base_sys_scaled_mask = 0,
+             base_sys_render_scale = 0, base_sys_bound_w = 0, base_sys_bound_h = 0;
+    uint64_t base_sys_tiled_key = 0;
+    bool base_sys_pixel_writes_depth = false, base_sys_half_pixel_offset = false;
+    bool vs_sys_from_base = false;
+    uint32_t ps_sys_fetch_all_gen = 0, ps_sys_bilinear_mask = 0, ps_sys_forced_aniso = 0;
+    uint64_t ps_sys_ph = 0, ps_sys_pmod = 0;
+    bool ps_sys_base_matched = false;
 
     void Reset() {
       pipeline = nil;
@@ -361,11 +415,30 @@ struct SubmissionBatch {
       bound_ps_samplers.fill(nullptr);
       bound_vs_samplers.fill(nullptr);
       has_vs_sys = has_ps_sys = false;
+      has_base_sys = false;
+      base_sys_gen = base_sys_vp_gen = base_sys_prim = base_sys_scaled_mask = 0;
+      base_sys_render_scale = base_sys_bound_w = base_sys_bound_h = 0;
+      base_sys_tiled_key = 0;
+      base_sys_pixel_writes_depth = base_sys_half_pixel_offset = false;
+      vs_sys_from_base = false;
+      ps_sys_fetch_all_gen = ps_sys_bilinear_mask = ps_sys_forced_aniso = 0;
+      ps_sys_ph = ps_sys_pmod = 0;
+      ps_sys_base_matched = false;
       bound_vfb_size = 0;
       bound_pfb_size = 0;
       bound_vs_fetches_size = 0;
       has_ps_fetches = false;
       has_vs_bl = has_ps_bl = false;
+      vs_dirty_blocks = ~0ULL;
+      ps_dirty_blocks = ~0ULL;
+      bound_vfb_vh = bound_vfb_vmod = bound_pfb_ph = bound_pfb_pmod = 0;
+      bound_vs_bl_gen = bound_ps_bl_gen = bound_ps_fetches_gen = 0;
+      vs_fetches_gen = vs_fetches_slot_count = 0;
+      pso_vh = pso_ph = pso_vmod = pso_pmod = 0;
+      pso_state_gen = pso_color_fmt = pso_depth_fmt = pso_sample_count = pso_render_scale = pso_flags = 0;
+      dss_state_gen = 0;
+      has_raster_state = false;
+      raster_state_gen = raster_render_scale = 0;
       has_depth_bias = false;
       has_fill_mode = false;
       bound_root = nil;
@@ -443,11 +516,67 @@ struct SubmissionBatch {
   static constexpr size_t kMaxAsyncInFlight=2;
   static constexpr size_t kIndexRingBytes = 16u << 20;
   static constexpr size_t kConstantRingBytes = 32u << 20;
+  static constexpr size_t kStaticVbSlabBytes = 64u << 20;
+  static constexpr size_t kStaticIndexSlabBytes = 16u << 20;
   size_t constant_ring_bytes = kConstantRingBytes;
   std::array<id<MTLCommandBuffer>,kFrames> pending{};
   std::array<uint64_t,kFrames> pending_batch_ids{};
   std::array<id<MTLBuffer>,kFrames> vertices{};
+  std::array<uint8_t*,kFrames> vertices_contents{};
   size_t vertex_offset=0;
+  id<MTLBuffer> static_vb_slab = nil;
+  uint8_t* static_vb_contents = nullptr;
+  size_t static_vb_offset = 0;
+  uint64_t static_vb_gen = 1;
+  bool static_vb_needs_reset = false;
+  struct StaticVbEntry {
+    uint64_t key = 0;
+    size_t offset = 0;
+    uint64_t watch_epoch = 0;
+    uint64_t gen = 0;
+  };
+  std::array<StaticVbEntry, 4096> static_vb_entries{};
+  StaticVbEntry* FindStaticVb(uint64_t key) {
+    const size_t mask = static_vb_entries.size() - 1;
+    const uint64_t mixed = (key ^ (key >> 33)) * 0xff51afd7ed558ccdull;
+    size_t slot = (mixed ^ (mixed >> 33)) & mask;
+    for (size_t probe = 0; probe < 8; ++probe, slot = (slot + 1) & mask) {
+      auto& entry = static_vb_entries[slot];
+      if (entry.gen != static_vb_gen || entry.key == key) return &entry;
+    }
+    return nullptr;
+  }
+  id<MTLBuffer> static_index_slab = nil;
+  uint8_t* static_index_contents = nullptr;
+  size_t static_index_offset = 0;
+  uint64_t static_index_gen = 1;
+  bool static_index_needs_reset = false;
+  struct StaticIndexEntry {
+    uint64_t key = 0;
+    size_t offset = 0;
+    uint64_t watch_epoch = 0;
+    uint64_t gen = 0;
+  };
+  std::array<StaticIndexEntry, 4096> static_index_entries{};
+  StaticIndexEntry* FindStaticIndex(uint64_t key) {
+    const size_t mask = static_index_entries.size() - 1;
+    const uint64_t mixed = (key ^ (key >> 33)) * 0xff51afd7ed558ccdull;
+    size_t slot = (mixed ^ (mixed >> 33)) & mask;
+    for (size_t probe = 0; probe < 8; ++probe, slot = (slot + 1) & mask) {
+      auto& entry = static_index_entries[slot];
+      if (entry.gen != static_index_gen || entry.key == key) return &entry;
+    }
+    return nullptr;
+  }
+  void ResetStaticSlabs() {
+    static_vb_offset = 0;
+    ++static_vb_gen;
+    static_vb_needs_reset = false;
+    static_index_offset = 0;
+    ++static_index_gen;
+    static_index_needs_reset = false;
+    vertex_watch.ResetDynamicCounts();
+  }
   struct VertexUploadEntry {
     uint64_t key = 0;
     size_t offset = 0;
@@ -459,7 +588,7 @@ struct SubmissionBatch {
   VertexWriteWatch vertex_watch;
 
   void InvalidateVertexWatch(uint32_t address, uint32_t size) {
-    if (frame_settings.VertexWriteWatchEnabled()) vertex_watch.Invalidate(address, size);
+    vertex_watch.Invalidate(address, size);
   }
 
   VertexUploadEntry* FindVertexUpload(uint64_t key) {
@@ -474,6 +603,8 @@ struct SubmissionBatch {
     return nullptr;
   }
   std::array<id<MTLBuffer>,kFrames> indices{};
+  std::array<uint8_t*,kFrames> indices_contents{};
+  std::array<size_t,kFrames> indices_lengths{};
   size_t index_offset=0;
   std::array<id<MTLBuffer>,kFrames> constants{};
   size_t constant_offset=0;

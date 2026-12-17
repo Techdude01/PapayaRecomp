@@ -68,6 +68,8 @@ class NativeMetalSettings final : public rex::SettingOwner {
               "[Diagnostic] Compare vertex write-watch predictions against ring bytes");
   REX_SETTING(bool, vertex_write_watch_fast_path, false,
               "[Diagnostic] Reuse watched vertex uploads without comparing clean bytes");
+  REX_SETTING(bool, direct_state_cache, false,
+              "[Experimental] Cache static vertex/index buffers in write-watched slabs and skip unchanged draw state/constants via dirty-register tracking");
   REX_SETTING(bool, memory_optimizations, false,
               "[Perf] Test bounded resolve offset caching, indexed memory ownership, and lean depth uploads");
   REX_SETTING(bool, compact_resolves, true,

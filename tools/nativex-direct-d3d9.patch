@@ -182,7 +182,7 @@ index 611b33f..c6ec2b0 100644
      consumed_.store(consumed, std::memory_order_seq_cst);
      if (consumed >= wake_at_.load(std::memory_order_seq_cst)) {
 diff --git a/src/commands.h b/src/commands.h
-index 9eafcec..5005873 100644
+index 9eafcec..d919ad0 100644
 --- a/src/commands.h
 +++ b/src/commands.h
 @@ -21,6 +21,7 @@
@@ -201,7 +201,15 @@ index 9eafcec..5005873 100644
    // The call's arguments (r3..r10, f1).
    std::array<uint32_t, 8> r{};
    double f1 = 0;
-@@ -146,6 +148,7 @@ struct Command {
+@@ -101,6 +103,7 @@ struct Command {
+     uint32_t address = 0;  // GPU address
+     uint32_t offset = 0;   // in `data`
+     uint32_t size = 0;
++    bool synthetic = false;
+   };
+   std::array<Copy, 2> copies{};
+   uint32_t copy_count = 0;
+@@ -146,6 +149,7 @@ struct Command {
    void Reset() {
      type = Type::kNone;
      registers.clear();
@@ -209,7 +217,7 @@ index 9eafcec..5005873 100644
      programs[0] = programs[1] = nullptr;
      copy_count = 0;
      data.clear();
-@@ -206,6 +209,7 @@ class CommandQueue {
+@@ -206,6 +210,7 @@ class CommandQueue {
  
   private:
    void Run();
@@ -449,7 +457,7 @@ index 63aaea1..43c0647 100644
  }
  
 diff --git a/src/renderer.cpp b/src/renderer.cpp
-index 7999486..5236ee4 100644
+index 7999486..dd80eb1 100644
 --- a/src/renderer.cpp
 +++ b/src/renderer.cpp
 @@ -429,6 +429,7 @@ struct Arguments {
@@ -490,7 +498,7 @@ index 7999486..5236ee4 100644
 +  c.programs[0] = tracker.vertex_program_ptr();
 +  c.programs[1] = tracker.pixel_program_ptr();
 +  if (in.has_inline && in.inline_src && in.inline_bytes) {
-+    c.copies[0] = {in.inline_phys_addr, 0, in.inline_bytes};
++    c.copies[0] = {in.inline_phys_addr, 0, in.inline_bytes, true};
 +    c.copy_count = 1;
 +    c.data.assign(in.inline_src, in.inline_src + in.inline_bytes);
 +  }
@@ -569,7 +577,7 @@ index 85bab56..5a401bc 100644
  
  struct SubmitRetirementInfo {
 diff --git a/src/state.cpp b/src/state.cpp
-index d5a7fcb..6a95670 100644
+index d5a7fcb..2d6cda6 100644
 --- a/src/state.cpp
 +++ b/src/state.cpp
 @@ -46,6 +46,7 @@ constexpr uint32_t kPixelConstantsDword = 4 * 256;
@@ -698,7 +706,7 @@ index d5a7fcb..6a95670 100644
      // A fetch slot flushed from the shadow loses what packets wrote there before.
      if (fetch_dirty_slots && (fetch_overridden_[0] | fetch_overridden_[1] | fetch_overridden_[2])) {
        for (uint32_t m = fetch_dirty_slots; m;) {
-@@ -818,4 +786,120 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
+@@ -818,4 +786,138 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
    if (!keep_record_) record_.Clear();
  }
  
@@ -796,11 +804,29 @@ index d5a7fcb..6a95670 100644
 +    }
 +  }
 +
-+  const bool need_scalar_shadow = in.sync_shadow || in.group0_dirty != 0 ||
-+                                  (in.group1_dirty >> 32) != 0 ||
-+                                  (in.group2_dirty & ~(1ULL << 56)) != 0;
-+  if (need_scalar_shadow) {
++  if (in.sync_shadow) {
 +    for (const ShadowRun& run : shadow_runs_) Send(run.first_register, device + run.offset, run.count);
++  } else if (in.group0_dirty != 0 || (in.group1_dirty >> 32) != 0 ||
++             (in.group2_dirty & ~(1ULL << 56)) != 0 || in.has_shader_override) {
++    const bool d2000 = ((in.group0_dirty & 0xFFFFFC0000000000ULL) != 0) || in.has_shader_override;
++    const bool d2100 = (in.group0_dirty & 0x000003FFFFE00000ULL) != 0;
++    const bool d2180 = (in.group0_dirty & 0x1F000ULL) != 0;
++    const bool d2200 = ((in.group0_dirty & 0xFFFULL) != 0) || in.has_shader_override;
++    const bool d2280 = (in.group1_dirty & 0xFFFFFFFC00000000ULL) != 0;
++    const bool d2300 = (in.group2_dirty & 0x3FFFFFFFFFULL) != 0;
++    const bool d2380 = (in.group2_dirty & (0xFFULL << 38)) != 0;
++    for (const ShadowRun& run : shadow_runs_) {
++      bool send = true;
++      const uint32_t r = run.first_register;
++      if (r >= 0x2000u && r < 0x2100u) send = d2000;
++      else if (r >= 0x2100u && r < 0x2180u) send = d2100;
++      else if (r >= 0x2180u && r < 0x2200u) send = d2180;
++      else if (r >= 0x2200u && r < 0x2280u) send = d2200;
++      else if (r >= 0x2280u && r < 0x2300u) send = d2280;
++      else if (r >= 0x2300u && r < 0x2380u) send = d2300;
++      else if (r >= 0x2380u && r < 0x2400u) send = d2380;
++      if (send) Send(run.first_register, device + run.offset, run.count);
++    }
 +  }
 +  if (in.sync_shadow || (in.group2_dirty & (1ULL << 56)) != 0) {
 +    Send(kBoolLoopConstants, device + d.bool_loop_constants, kBoolLoopDwords);

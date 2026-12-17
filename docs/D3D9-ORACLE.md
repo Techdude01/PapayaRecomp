@@ -41,3 +41,18 @@ Verification on `amazon-ampfibian` (run `d8bdf4`, B-only standalone 1440p):
 - Offline unit tests (`tools/d3d9-direct-test.cpp`, `tools/d3d9-prediction-test.cpp`) pass with `-Wall -Wextra -Werror`.
 
 This option remains **experimental** pending cooldown-matched A/B FPS sign-off and visual acceptance review before promotion to default.
+
+## Phase 2: Direct Dirty-State & Static Geometry Cache (Experimental)
+
+`--native_metal.direct_state_cache=true` (default `false`) enables the opt-in **experimental** Phase 2 Metal executor fast path, designed to pair with `--cosmic.direct_d3d9=true` (`amazon-ampfibian` runs below were captured prior to gating behind this flag).
+
+When enabled, it adds:
+- `ApplyRecordTracked` dirty-register generation and float-constant block tracking (`reg_dirty`), fast-skipping unchanged PSO, DSS, viewport/scissor, raster, boolean/loop, fetch, sampler, and base/VS/PS `MSLSystemConstants` state.
+- Synthetic inline-copy tracking (`is_synthetic_inline`) for `DrawVerticesUP` so synthetic inline payloads do not trigger guest texture cache invalidation, plus selective scalar shadow flushing in `RecordDirectDraw`.
+- Write-watch-backed persistent Metal slabs for static vertex streams (64 MiB) and static DMA index buffers (16 MiB) with `VertexWriteWatch::IsDynamic()` filtering so per-frame dynamic buffers stay on the ring without `mprotect` churn.
+
+Verification on `amazon-ampfibian` (run `2ad753`, B-only standalone 1440p vs `f800e2` / `5f0fd7`):
+- Heavy AmpFibian (`draws_deferred >= 1650`, `n=1527`): `draw` inclusive CPU dropped `4.023 -> 3.131 ms` (`-0.892 ms`, `-22.2%`), `vertex_copy` `0.692 -> 0.181 ms` (`-73.8%`), `index_decode_conversion` `0.226 -> 0.093 ms` (`index_decoded_bytes` `-88.4%`), and `interval_ms` reached `6.646 ms / 150.47 FPS` (median `6.252 ms / 159.94 FPS`).
+- Exact `[100:1000]` draw parity (`calls.draw == total_draws == 5424`) and `0` errors.
+
+This option remains **experimental** pending cooldown-matched A/B validation and visual acceptance review.

@@ -14,16 +14,19 @@ struct ConstantLayout {
     uint16_t count;
   };
   std::vector<Run> runs;
+  uint64_t used_block_mask = 0;
   bool uses_bool_or_loop = false;
 
   template <typename Map>
   void Build(const Map& map) {
     runs.clear();
+    used_block_mask = 0;
     uses_bool_or_loop = map.loop_bitmap != 0;
     for (auto bits : map.bool_bitmap) uses_bool_or_loop |= bits != 0;
     unsigned first = 0;
     for (unsigned i = 0; i < 256; ++i) {
       if (!(map.float_bitmap[i / 64] & (uint64_t{1} << (i % 64)))) continue;
+      used_block_mask |= (uint64_t{1} << (i >> 2));
       if (runs.empty() || first + runs.back().count != i) {
         first = i;
         runs.push_back({static_cast<uint16_t>(i), 1});

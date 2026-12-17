@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -136,10 +137,16 @@ class MetalDeferredClearTracker {
 
   void DiscardPendingClearPtr(void* texture_ptr, ClearAspectMask aspects) noexcept;
 
+  static_assert(kMaxPendingClearTargets <= 64, "active_mask_ assumes <= 64 entries");
+
   bool HasPendingColorClearPtr(void* texture_ptr) const noexcept {
-    if (!enabled_ || !texture_ptr) return false;
-    for (const auto& entry : entries_) {
-      if (entry.active && entry.texture_ptr == texture_ptr && entry.color_pending) return true;
+    if (!enabled_ || !texture_ptr || !active_mask_) return false;
+    uint64_t mask = active_mask_;
+    while (mask) {
+      const size_t i = static_cast<size_t>(std::countr_zero(mask));
+      mask &= mask - 1;
+      const auto& entry = entries_[i];
+      if (entry.texture_ptr == texture_ptr && entry.color_pending) return true;
     }
     return false;
   }
@@ -191,6 +198,7 @@ class MetalDeferredClearTracker {
                                             bool& was_coalesced) noexcept;
 
   bool enabled_ = false;
+  uint64_t active_mask_ = 0;
   std::array<PendingClearEntry, kMaxPendingClearTargets> entries_{};
   MaterializeFn materialize_cb_;
 };

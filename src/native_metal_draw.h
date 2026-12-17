@@ -144,7 +144,7 @@ struct ResolvedTexture {
     }
   }
 };
-struct InlineCopy { uint32_t address=0; const uint8_t* data=nullptr; uint32_t size=0; };
+struct InlineCopy { uint32_t address=0; const uint8_t* data=nullptr; uint32_t size=0; bool is_synthetic_inline=false; };
 struct DrawResult {
   uint64_t vertex_hash=0,pixel_hash=0;
   uint32_t changed_pixels=0;

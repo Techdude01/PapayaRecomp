@@ -15,14 +15,22 @@ void MetalDeferredClearTracker::SetActiveTracker(MetalDeferredClearTracker* trac
 }
 
 void MetalDeferredClearTracker::Reset() noexcept {
-  for (auto& entry : entries_) {
-    entry = PendingClearEntry{};
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    entries_[i] = PendingClearEntry{};
   }
+  active_mask_ = 0;
 }
 
 bool MetalDeferredClearTracker::HasPendingClears() const noexcept {
-  for (const auto& entry : entries_) {
-    if (entry.active && (entry.color_pending || entry.depth_pending || entry.stencil_pending)) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    const auto& entry = entries_[i];
+    if (entry.color_pending || entry.depth_pending || entry.stencil_pending) {
       return true;
     }
   }
@@ -31,8 +39,12 @@ bool MetalDeferredClearTracker::HasPendingClears() const noexcept {
 
 size_t MetalDeferredClearTracker::PendingTargetCount() const noexcept {
   size_t count = 0;
-  for (const auto& entry : entries_) {
-    if (entry.active && (entry.color_pending || entry.depth_pending || entry.stencil_pending)) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    const auto& entry = entries_[i];
+    if (entry.color_pending || entry.depth_pending || entry.stencil_pending) {
       count++;
     }
   }
@@ -51,9 +63,12 @@ PendingClearEntry* MetalDeferredClearTracker::RecordColorSlot(
   was_coalesced = false;
   if (!enabled_ || !ptr) return nullptr;
 
-  PendingClearEntry* free_entry = nullptr;
-  for (auto& entry : entries_) {
-    if (entry.active && entry.texture_ptr == ptr && !entry.is_depth_stencil) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.texture_ptr == ptr && !entry.is_depth_stencil) {
       was_coalesced = true;
       entry.color_pending = true;
       entry.color_rgba = rgba;
@@ -61,15 +76,19 @@ PendingClearEntry* MetalDeferredClearTracker::RecordColorSlot(
       entry.edram_tile_count = edram_tile_count;
       return &entry;
     }
-    if (!entry.active && !free_entry) {
-      free_entry = &entry;
-    }
   }
 
-  if (!free_entry) {
+  const uint64_t free_bits = ~active_mask_;
+  if (!free_bits) {
     // Capacity pressure: caller must materialize
     return nullptr;
   }
+  const size_t free_idx = static_cast<size_t>(std::countr_zero(free_bits));
+  if (free_idx >= entries_.size()) {
+    return nullptr;
+  }
+  PendingClearEntry* free_entry = &entries_[free_idx];
+  active_mask_ |= (uint64_t{1} << free_idx);
 
   free_entry->active = true;
   free_entry->texture_ptr = ptr;
@@ -99,9 +118,12 @@ PendingClearEntry* MetalDeferredClearTracker::RecordDepthStencilSlot(
   was_coalesced = false;
   if (!enabled_ || !ptr || (!clear_depth && !clear_stencil)) return nullptr;
 
-  PendingClearEntry* free_entry = nullptr;
-  for (auto& entry : entries_) {
-    if (entry.active && entry.texture_ptr == ptr && entry.is_depth_stencil) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.texture_ptr == ptr && entry.is_depth_stencil) {
       was_coalesced = true;
       if (clear_depth) {
         entry.depth_pending = true;
@@ -115,14 +137,18 @@ PendingClearEntry* MetalDeferredClearTracker::RecordDepthStencilSlot(
       entry.edram_tile_count = edram_tile_count;
       return &entry;
     }
-    if (!entry.active && !free_entry) {
-      free_entry = &entry;
-    }
   }
 
-  if (!free_entry) {
+  const uint64_t free_bits = ~active_mask_;
+  if (!free_bits) {
     return nullptr;
   }
+  const size_t free_idx = static_cast<size_t>(std::countr_zero(free_bits));
+  if (free_idx >= entries_.size()) {
+    return nullptr;
+  }
+  PendingClearEntry* free_entry = &entries_[free_idx];
+  active_mask_ |= (uint64_t{1} << free_idx);
 
   free_entry->active = true;
   free_entry->texture_ptr = ptr;
@@ -173,11 +199,14 @@ bool MetalDeferredClearTracker::ConsumeForDrawPassPtr(
     void* depth_ptr,
     ConsumedLoadClear& color_consumed,
     ConsumedLoadClear& depth_stencil_consumed) {
-  if (!enabled_) return false;
+  if (!enabled_ || !active_mask_) return false;
 
   bool any_consumed = false;
-  for (auto& entry : entries_) {
-    if (!entry.active) continue;
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
 
     if (color_ptr && entry.texture_ptr == color_ptr && entry.color_pending) {
       color_consumed.use_clear_color = true;
@@ -203,6 +232,7 @@ bool MetalDeferredClearTracker::ConsumeForDrawPassPtr(
 
     if (!entry.color_pending && !entry.depth_pending && !entry.stencil_pending) {
       entry = PendingClearEntry{};
+      active_mask_ &= ~(uint64_t{1} << i);
     }
   }
 
@@ -212,9 +242,13 @@ bool MetalDeferredClearTracker::ConsumeForDrawPassPtr(
 bool MetalDeferredClearTracker::MaterializeTargetPtr(void* ptr,
                                                      ClearMaterializeReason reason,
                                                      std::string& error) {
-  if (!ptr) return true;
-  for (auto& entry : entries_) {
-    if (entry.active && entry.texture_ptr == ptr &&
+  if (!ptr || !active_mask_) return true;
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.texture_ptr == ptr &&
         (entry.color_pending || entry.depth_pending || entry.stencil_pending)) {
       if (materialize_cb_) {
         if (!materialize_cb_(entry, reason, error)) {
@@ -222,6 +256,7 @@ bool MetalDeferredClearTracker::MaterializeTargetPtr(void* ptr,
         }
       }
       entry = PendingClearEntry{};
+      active_mask_ &= ~(uint64_t{1} << i);
     }
   }
   return true;
@@ -231,9 +266,14 @@ bool MetalDeferredClearTracker::MaterializeEdramRange(uint32_t base_tile,
                                                       uint32_t tile_count,
                                                       ClearMaterializeReason reason,
                                                       std::string& error) {
+  if (!active_mask_) return true;
   uint32_t end_tile = base_tile + tile_count;
-  for (auto& entry : entries_) {
-    if (entry.active && (entry.color_pending || entry.depth_pending || entry.stencil_pending)) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.color_pending || entry.depth_pending || entry.stencil_pending) {
       uint32_t entry_end = entry.edram_base_tiles + entry.edram_tile_count;
       if (base_tile < entry_end && end_tile > entry.edram_base_tiles) {
         if (materialize_cb_) {
@@ -242,6 +282,7 @@ bool MetalDeferredClearTracker::MaterializeEdramRange(uint32_t base_tile,
           }
         }
         entry = PendingClearEntry{};
+        active_mask_ &= ~(uint64_t{1} << i);
       }
     }
   }
@@ -249,14 +290,19 @@ bool MetalDeferredClearTracker::MaterializeEdramRange(uint32_t base_tile,
 }
 
 void MetalDeferredClearTracker::DiscardPendingClearPtr(void* ptr, ClearAspectMask aspects) noexcept {
-  if (!enabled_ || !ptr || aspects == ClearAspectMask::kNone) return;
-  for (auto& entry : entries_) {
-    if (!entry.active || entry.texture_ptr != ptr) continue;
+  if (!enabled_ || !ptr || aspects == ClearAspectMask::kNone || !active_mask_) return;
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.texture_ptr != ptr) continue;
     if (HasAspect(aspects, ClearAspectMask::kColor)) entry.color_pending = false;
     if (HasAspect(aspects, ClearAspectMask::kDepth)) entry.depth_pending = false;
     if (HasAspect(aspects, ClearAspectMask::kStencil)) entry.stencil_pending = false;
     if (!entry.color_pending && !entry.depth_pending && !entry.stencil_pending) {
       entry = PendingClearEntry{};
+      active_mask_ &= ~(uint64_t{1} << i);
     }
   }
 }
@@ -317,14 +363,19 @@ bool MetalDeferredClearTracker::MaterializeTarget(id<MTLTexture> texture,
 #endif
 
 bool MetalDeferredClearTracker::MaterializeAll(ClearMaterializeReason reason, std::string& error) {
-  for (auto& entry : entries_) {
-    if (entry.active && (entry.color_pending || entry.depth_pending || entry.stencil_pending)) {
+  uint64_t mask = active_mask_;
+  while (mask) {
+    const size_t i = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1;
+    auto& entry = entries_[i];
+    if (entry.color_pending || entry.depth_pending || entry.stencil_pending) {
       if (materialize_cb_) {
         if (!materialize_cb_(entry, reason, error)) {
           return false;
         }
       }
       entry = PendingClearEntry{};
+      active_mask_ &= ~(uint64_t{1} << i);
     }
   }
   return true;
