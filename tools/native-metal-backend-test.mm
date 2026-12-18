@@ -1,4 +1,5 @@
 #include "native_metal_backend.h"
+#include "native_metal_settings.h"
 #include "native_metal_fence.h"
 #include "native_metal_submission.h"
 
@@ -11,12 +12,20 @@
 #include <rex/settings_registry.h>
 
 #include <array>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <mutex>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -148,7 +157,107 @@ struct Scratch {
   }
 };
 
-void Run(NSView* parent, NSView* sentinel) {
+struct BenchConfig {
+  bool enabled = false;
+  std::string screen = "max-hz";
+  uint32_t width = 2560;
+  uint32_t height = 1440;
+  std::vector<std::string> modes = {"vsync", "mailbox", "immediate"};
+  double gpu_ms = 4.5;
+  double target_ratio = 0.94;
+  double target_hz = 0.0;
+  double jitter_ms = 0.35;
+  double hitch_ms = 30.0;
+  int frames = 0;
+};
+
+BenchConfig ParseBenchArgs(int argc, char** argv) {
+  BenchConfig cfg;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--present-queue-bench") {
+      cfg.enabled = true;
+    } else if (arg.rfind("--screen=", 0) == 0) {
+      cfg.screen = arg.substr(9);
+    } else if (arg.rfind("--width=", 0) == 0) {
+      cfg.width = static_cast<uint32_t>(std::stoul(arg.substr(8)));
+    } else if (arg.rfind("--height=", 0) == 0) {
+      cfg.height = static_cast<uint32_t>(std::stoul(arg.substr(9)));
+    } else if (arg.rfind("--modes=", 0) == 0) {
+      cfg.modes.clear();
+      std::stringstream ss(arg.substr(8));
+      std::string item;
+      while (std::getline(ss, item, ',')) {
+        if (!item.empty()) cfg.modes.push_back(item);
+      }
+      Require(!cfg.modes.empty(), "--modes requires at least one mode");
+    } else if (arg.rfind("--gpu-ms=", 0) == 0) {
+      cfg.gpu_ms = std::stod(arg.substr(9));
+    } else if (arg.rfind("--target-ratio=", 0) == 0) {
+      cfg.target_ratio = std::stod(arg.substr(15));
+    } else if (arg.rfind("--target-hz=", 0) == 0) {
+      cfg.target_hz = std::stod(arg.substr(12));
+    } else if (arg.rfind("--jitter-ms=", 0) == 0) {
+      cfg.jitter_ms = std::stod(arg.substr(12));
+    } else if (arg.rfind("--hitch-ms=", 0) == 0) {
+      cfg.hitch_ms = std::stod(arg.substr(11));
+    } else if (arg.rfind("--frames=", 0) == 0) {
+      cfg.frames = std::stoi(arg.substr(9));
+    }
+  }
+  Require(cfg.width > 0 && cfg.height > 0, "benchmark dimensions must be positive");
+  Require(cfg.gpu_ms >= 0.0, "--gpu-ms must be non-negative");
+  Require(cfg.target_ratio > 0.0, "--target-ratio must be positive");
+  Require(cfg.target_hz >= 0.0, "--target-hz must be non-negative");
+  Require(cfg.jitter_ms >= 0.0, "--jitter-ms must be non-negative");
+  Require(cfg.hitch_ms >= 0.0, "--hitch-ms must be non-negative");
+  return cfg;
+}
+
+NSScreen* SelectScreen(const BenchConfig& bench) {
+  NSArray<NSScreen*>* screens = [NSScreen screens];
+  if (!screens || screens.count == 0) return [NSScreen mainScreen];
+  if (!bench.enabled || bench.screen == "main") {
+    return [NSScreen mainScreen] ? [NSScreen mainScreen] : screens.firstObject;
+  }
+  if (bench.screen == "max-hz") {
+    NSScreen* best = [NSScreen mainScreen] ? [NSScreen mainScreen] : screens.firstObject;
+    NSInteger best_hz = best ? best.maximumFramesPerSecond : 0;
+    for (NSScreen* s in screens) {
+      if (s.maximumFramesPerSecond > best_hz) {
+        best = s;
+        best_hz = s.maximumFramesPerSecond;
+      }
+    }
+    return best;
+  }
+  size_t pos = 0;
+  unsigned long idx = std::stoul(bench.screen, &pos);
+  Require(pos == bench.screen.size() && idx < screens.count,
+          "invalid --screen selection: " + bench.screen);
+  return screens[idx];
+}
+
+void PumpOnce(double runloop_slice_s) {
+  @autoreleasepool {
+    for (unsigned n = 0; n < 64; ++n) {
+      NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                         untilDate:[NSDate date]
+                                            inMode:NSDefaultRunLoopMode
+                                           dequeue:YES];
+      if (!event) break;
+      [NSApp sendEvent:event];
+    }
+    [NSApp updateWindows];
+    [CATransaction flush];
+    [[NSRunLoop currentRunLoop]
+        runMode:NSDefaultRunLoopMode
+        beforeDate:[NSDate dateWithTimeIntervalSinceNow:runloop_slice_s]];
+  }
+}
+
+void Run(NSView* parent, NSView* sentinel, const BenchConfig& bench,
+         long screen_hz, const std::string& screen_name) {
   Scratch scratch;
   Backend backend;
   std::string error;
@@ -411,6 +520,17 @@ void Run(NSView* parent, NSView* sentinel) {
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> front_tex = [dev newTextureWithDescriptor:td];
     Require(front_tex != nil, "failed to create uncapped front texture");
+    auto queue = (__bridge id<MTLCommandQueue>)uncapped.borrowed_queue();
+    auto clear = [queue commandBuffer];
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = front_tex;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, 0.8, 1);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[clear renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [clear commit];
+    [clear waitUntilCompleted];
+    Require(clear.status == MTLCommandBufferStatusCompleted, "front texture clear failed");
 
     std::array<uint32_t, 256> gamma{};
     for (uint32_t v = 0; v < 256; ++v) {
@@ -428,7 +548,7 @@ void Run(NSView* parent, NSView* sentinel) {
       if (res == SubmitResult::submitted) ++submitted;
       else if (res == SubmitResult::busy) ++busy;
       else Require(false, "uncapped PresentQuad errored: " + error);
-      (void)uncapped.Poll();
+      for (const auto& c : uncapped.Poll()) Require(c.error.empty(), c.error);
     }
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
@@ -439,6 +559,7 @@ void Run(NSView* parent, NSView* sentinel) {
     while (uncapped.statistics().presented == 0 && Clock::now() < deadline)
       Pump(std::chrono::milliseconds(10));
     const auto uncapped_stats = uncapped.statistics();
+    for (const auto& c : uncapped.Poll()) Require(c.error.empty(), c.error);
     Require(uncapped_stats.presented > 0,
             "uncapped PresentQuad never presented (submitted=" + std::to_string(uncapped_stats.submitted) +
             " completed=" + std::to_string(uncapped_stats.completed) +
@@ -460,6 +581,456 @@ void Run(NSView* parent, NSView* sentinel) {
             "uncapped snapshot queue blocked the producer");
     Require(uncapped.Shutdown(error), error);
     Require(uncapped.statistics().in_flight == 0, "async shutdown left live drawable slots");
+
+    // Exercise both policies with gpu.vsync enabled, including transitions
+    // across duration-paced frames. No AppKit pumping during the burst.
+    (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true");
+    // Hold the *next* guest command for one 180 Hz tick after the copy.
+    // The quad only needs the preceding copy, so it can finish during that
+    // hold if it really runs independently. Always release before asserting.
+    if (bench.enabled) {
+      const double eff_target_hz =
+          bench.target_hz > 0.0 ? bench.target_hz : double(screen_hz) * bench.target_ratio;
+      const int bench_frames =
+          bench.frames > 0 ? bench.frames : std::max(180, int(std::lround(double(screen_hz) * 1.5)));
+      std::cout << std::fixed << std::setprecision(2)
+                << "bench_env screen=\"" << screen_name << "\" screen_hz=" << screen_hz
+                << " res=" << bench.width << "x" << bench.height
+                << " target_hz=" << eff_target_hz
+                << " gpu_ms=" << bench.gpu_ms
+                << " jitter_ms=" << bench.jitter_ms
+                << " hitch_ms=" << bench.hitch_ms
+                << " frames=" << bench_frames << std::endl;
+
+      auto btd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                    width:bench.width
+                                                                   height:bench.height
+                                                                mipmapped:NO];
+      btd.storageMode = MTLStorageModePrivate;
+      btd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      id<MTLTexture> bench_front_tex = [dev newTextureWithDescriptor:btd];
+      Require(bench_front_tex != nil, "failed to allocate benchmark front texture");
+      {
+        auto bclear = [queue commandBuffer];
+        auto bpass = [MTLRenderPassDescriptor renderPassDescriptor];
+        bpass.colorAttachments[0].texture = bench_front_tex;
+        bpass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        bpass.colorAttachments[0].clearColor = MTLClearColorMake(0.15, 0.35, 0.75, 1.0);
+        bpass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[bclear renderCommandEncoderWithDescriptor:bpass] endEncoding];
+        [bclear commit];
+        [bclear waitUntilCompleted];
+        Require(bclear.status == MTLCommandBufferStatusCompleted, "benchmark texture clear failed");
+      }
+      const std::array<float, 4> bench_letterbox{
+          0.0f, 0.0f, static_cast<float>(bench.width), static_cast<float>(bench.height)};
+
+      id<MTLComputePipelineState> burn_pso = nil;
+      id<MTLBuffer> burn_buf = nil;
+      uint32_t burn_iters = 0;
+      constexpr uint32_t kBurnThreads = 1024;
+      if (bench.gpu_ms > 0.0) {
+        NSString* msl = @R"(
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void burn(device uint* dst [[buffer(0)]],
+                           constant uint& iters [[buffer(1)]],
+                           uint gid [[thread_position_in_grid]]) {
+            uint x = gid * 747796405u + 2891336453u;
+            for (uint i = 0; i < iters; ++i) {
+              x ^= x << 13;
+              x ^= x >> 17;
+              x ^= x << 5;
+            }
+            dst[gid] = x;
+          }
+        )";
+        NSError* ns_err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&ns_err];
+        Require(lib != nil, std::string("burn MSL compile failed: ") +
+                                (ns_err ? ns_err.localizedDescription.UTF8String : ""));
+        id<MTLFunction> fn = [lib newFunctionWithName:@"burn"];
+        Require(fn != nil, "missing burn compute function");
+        burn_pso = [dev newComputePipelineStateWithFunction:fn error:&ns_err];
+        Require(burn_pso != nil, std::string("burn PSO failed: ") +
+                                     (ns_err ? ns_err.localizedDescription.UTF8String : ""));
+        burn_buf = [dev newBufferWithLength:kBurnThreads * sizeof(uint32_t)
+                                    options:MTLResourceStorageModePrivate];
+        Require(burn_buf != nil, "burn buffer allocation failed");
+
+        auto run_burn_probe = [&](uint32_t iters) {
+          auto cb = [queue commandBuffer];
+          auto enc = [cb computeCommandEncoder];
+          [enc setComputePipelineState:burn_pso];
+          [enc setBuffer:burn_buf offset:0 atIndex:0];
+          [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+          const NSUInteger tg = std::min<NSUInteger>(kBurnThreads, burn_pso.maxTotalThreadsPerThreadgroup);
+          [enc dispatchThreads:MTLSizeMake(kBurnThreads, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+          [enc endEncoding];
+          const auto t_start = Clock::now();
+          [cb commit];
+          [cb waitUntilCompleted];
+          const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+          Require(cb.status == MTLCommandBufferStatusCompleted, "burn calibration failed");
+          if (cb.GPUEndTime > cb.GPUStartTime) {
+            return (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+          }
+          return wall_ms;
+        };
+        (void)run_burn_probe(20000);
+        uint32_t probe_iters = 100000;
+        double probe_ms = std::max(0.05, run_burn_probe(probe_iters));
+        burn_iters = static_cast<uint32_t>(std::clamp(
+            std::llround(double(probe_iters) * (bench.gpu_ms / probe_ms)), 1000LL, 50000000LL));
+        double check_ms = std::max(0.05, run_burn_probe(burn_iters));
+        burn_iters = static_cast<uint32_t>(std::clamp(
+            std::llround(double(burn_iters) * (bench.gpu_ms / check_ms)), 1000LL, 50000000LL));
+        double final_ms = run_burn_probe(burn_iters);
+        std::cout << "calibrated_gpu_ms=" << final_ms << " iters=" << burn_iters << std::endl;
+      }
+
+      // Phase 1: Verify presentation queue independence against a blocked guest queue.
+      const int64_t tick_us = std::max<int64_t>(1000, std::llround(1e6 / double(screen_hz)));
+      for (bool separate : {false, true}) {
+        @autoreleasepool {
+          auto& setting = cosmic::metal::GetNativeMetalSettings().separate_present_queue;
+          (void)setting.Set(separate);
+          (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "nxr.present_mode", "vsync");
+          (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true");
+          Backend probe;
+          Require(probe.Initialize(view, bench.width, bench.height, error), error);
+          Pump(std::chrono::milliseconds(50));
+          auto guest = (__bridge id<MTLCommandQueue>)probe.borrowed_queue();
+          id<MTLSharedEvent> gate = [guest.device newSharedEvent];
+          Require(gate != nil, "could not create guest workload gate");
+          auto submit = [&](uint64_t frame) {
+            Require(probe.PresentQuadAsync(bench.width, bench.height, 0, gamma, bench_letterbox,
+                                           (__bridge void*)bench_front_tex, frame, 0.0, error) ==
+                        SubmitResult::submitted,
+                    "probe submission failed: " + error);
+          };
+          submit(1);
+          Check(Wait(probe, 1)[0], 1, bench.width, bench.height);
+          Pump(std::chrono::milliseconds(25));
+          constexpr int trials = 16;
+          int early = 0;
+          std::vector<double> latency;
+          latency.reserve(trials);
+          for (int i = 1; i <= trials; ++i) {
+            auto next = [guest commandBuffer];
+            Require(next != nil, "guest workload command allocation failed");
+            [next encodeWaitForEvent:gate value:i];
+            const auto start = Clock::now();
+            submit(i + 1);
+            [next commit];
+            const auto release = Clock::now() + std::chrono::microseconds(tick_us);
+            auto completed = [&] { return probe.statistics().completed == uint64_t(i + 1); };
+            while (!completed() && Clock::now() < release)
+              std::this_thread::sleep_for(std::chrono::microseconds(50));
+            const bool independent = completed();
+            auto finish = Clock::now();
+            std::this_thread::sleep_until(release);
+            gate.signaledValue = i;
+            if (independent) {
+              ++early;
+            } else {
+              while (!completed() && Clock::now() < release + std::chrono::seconds(1))
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+              finish = Clock::now();
+            }
+            latency.push_back(std::chrono::duration<double, std::milli>(finish - start).count());
+            [next waitUntilCompleted];
+            Require(next.status == MTLCommandBufferStatusCompleted, "guest gate failed");
+            Check(Wait(probe, 1)[0], i + 1, bench.width, bench.height);
+            Pump(std::chrono::milliseconds(15));
+          }
+          Require(probe.Shutdown(error), error);
+          std::sort(latency.begin(), latency.end());
+          std::cout << "queue=" << (separate ? "dedicated" : "shared")
+                    << " completed_before_release=" << early << "/" << trials
+                    << " median_ms=" << (latency[trials / 2 - 1] + latency[trials / 2]) / 2.0
+                    << " p95_ms=" << latency[size_t(0.95 * double(trials - 1))] << std::endl;
+        }
+      }
+
+      // Phase 2: Pipelined background producer with calibrated GPU work & hitch recovery.
+      for (const auto& mode : bench.modes) {
+        Require(mode == "vsync" || mode == "mailbox" || mode == "immediate",
+                "unsupported present mode in --modes: " + mode);
+        for (bool separate : {false, true}) {
+          @autoreleasepool {
+            auto& setting = cosmic::metal::GetNativeMetalSettings().separate_present_queue;
+            (void)setting.Set(separate);
+            (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "nxr.present_mode", mode);
+            (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.vsync",
+                                         mode == "vsync" ? "true" : "false");
+            Backend probe;
+            Require(probe.Initialize(view, bench.width, bench.height, error), error);
+            Pump(std::chrono::milliseconds(50));
+            auto guest = (__bridge id<MTLCommandQueue>)probe.borrowed_queue();
+
+            auto drain_display = [&] {
+              const auto deadline = Clock::now() + std::chrono::seconds(2);
+              while (Clock::now() < deadline) {
+                const auto stats = probe.statistics();
+                if (stats.presentation_callbacks == stats.submitted) return;
+                Pump(std::chrono::milliseconds(2));
+              }
+              Require(false, "display callbacks did not drain");
+            };
+
+            // Warmup before capturing steady-state + hitch cadence.
+            for (int w = 1; w <= 3; ++w) {
+              Require(probe.PresentQuadAsync(bench.width, bench.height, 0, gamma, bench_letterbox,
+                                             (__bridge void*)bench_front_tex, uint64_t(w), 0.0, error) ==
+                          SubmitResult::submitted,
+                      "warmup submission failed: " + error);
+              Pump(std::chrono::milliseconds(10));
+            }
+            drain_display();
+            for (const auto& c : probe.Poll()) Require(c.error.empty(), c.error);
+
+            const auto before = probe.statistics();
+            std::mutex gpu_mtx;
+            std::condition_variable gpu_cv;
+            int gpu_in_flight = 0;
+            bool stop_gpu = false;
+            std::atomic<bool> producer_done{false};
+            std::string producer_error;
+            std::vector<double> calls;
+            calls.reserve(size_t(bench_frames));
+
+            std::thread producer([&]() {
+              @autoreleasepool {
+                std::mt19937 rng(0xC051C);
+                std::uniform_real_distribution<double> jitter_dist(-bench.jitter_ms, bench.jitter_ms);
+                auto next_tp = Clock::now();
+                const int hitch_frame = bench_frames / 3;
+                for (int i = 0; i < bench_frames; ++i) {
+                  double step_ms = 1000.0 / eff_target_hz +
+                                   (bench.jitter_ms > 0.0 ? jitter_dist(rng) : 0.0);
+                  if (bench.hitch_ms > 0.0 && i == hitch_frame) step_ms += bench.hitch_ms;
+                  next_tp += std::chrono::microseconds(std::max<int64_t>(100, std::llround(step_ms * 1000.0)));
+                  std::this_thread::sleep_until(next_tp);
+
+                  if (burn_pso != nil) {
+                    {
+                      std::unique_lock<std::mutex> lk(gpu_mtx);
+                      gpu_cv.wait(lk, [&] { return gpu_in_flight < 2 || stop_gpu; });
+                      if (stop_gpu) break;
+                      ++gpu_in_flight;
+                    }
+                    id<MTLCommandBuffer> gcmd = [guest commandBuffer];
+                    if (!gcmd) {
+                      {
+                        std::lock_guard<std::mutex> lk(gpu_mtx);
+                        --gpu_in_flight;
+                      }
+                      gpu_cv.notify_all();
+                      producer_error = "guest GPU command buffer allocation failed";
+                      break;
+                    }
+                    auto enc = [gcmd computeCommandEncoder];
+                    [enc setComputePipelineState:burn_pso];
+                    [enc setBuffer:burn_buf offset:0 atIndex:0];
+                    [enc setBytes:&burn_iters length:sizeof(burn_iters) atIndex:1];
+                    const NSUInteger tg = std::min<NSUInteger>(
+                        kBurnThreads, burn_pso.maxTotalThreadsPerThreadgroup);
+                    [enc dispatchThreads:MTLSizeMake(kBurnThreads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc endEncoding];
+                    [gcmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+                      {
+                        std::lock_guard<std::mutex> lk(gpu_mtx);
+                        if (gpu_in_flight > 0) --gpu_in_flight;
+                      }
+                      gpu_cv.notify_all();
+                    }];
+                    [gcmd commit];
+                  }
+
+                  std::string p_err;
+                  const auto t0 = Clock::now();
+                  const SubmitResult res = probe.PresentQuadAsync(
+                      bench.width, bench.height, 0, gamma, bench_letterbox,
+                      (__bridge void*)bench_front_tex, uint64_t(100 + i), 0.0, p_err);
+                  calls.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                  if (res == SubmitResult::error) {
+                    producer_error = p_err;
+                    break;
+                  }
+                }
+                producer_done.store(true, std::memory_order_release);
+              }
+            });
+            struct ProducerJoinGuard {
+              std::thread& t;
+              std::mutex& mtx;
+              std::condition_variable& cv;
+              bool& stop;
+              ~ProducerJoinGuard() {
+                {
+                  std::lock_guard<std::mutex> lk(mtx);
+                  stop = true;
+                }
+                cv.notify_all();
+                if (t.joinable()) t.join();
+              }
+            } producer_guard{producer, gpu_mtx, gpu_cv, stop_gpu};
+
+            std::vector<double> presented_times;
+            presented_times.reserve(size_t(bench_frames));
+            uint64_t last_presented_count = before.presented;
+            double last_presented_time = probe.displayMetrics(1.0, false).last_presented_time;
+            auto record_display_sample = [&]() {
+              const auto dm = probe.displayMetrics(1.0, false);
+              if (dm.presented > last_presented_count && dm.last_presented_time > last_presented_time) {
+                presented_times.push_back(dm.last_presented_time);
+                last_presented_count = dm.presented;
+                last_presented_time = dm.last_presented_time;
+              }
+            };
+
+            const auto bench_epoch = Clock::now();
+            while (!producer_done.load(std::memory_order_acquire)) {
+              for (const auto& c : probe.Poll()) Require(c.error.empty(), c.error);
+              record_display_sample();
+              PumpOnce(0.0005);
+            }
+            if (producer.joinable()) producer.join();
+            const double bench_seconds = std::chrono::duration<double>(Clock::now() - bench_epoch).count();
+
+            {
+              std::unique_lock<std::mutex> lk(gpu_mtx);
+              stop_gpu = true;
+              gpu_cv.notify_all();
+              gpu_cv.wait(lk, [&] { return gpu_in_flight == 0; });
+            }
+            const auto tail_end = Clock::now() + std::chrono::milliseconds(100);
+            while (Clock::now() < tail_end) {
+              for (const auto& c : probe.Poll()) Require(c.error.empty(), c.error);
+              record_display_sample();
+              PumpOnce(0.0005);
+            }
+            drain_display();
+            record_display_sample();
+            Require(producer_error.empty(), producer_error);
+            Require(probe.Shutdown(error), error);
+            const auto after = probe.statistics();
+            for (const auto& c : probe.Poll()) Require(c.error.empty(), c.error);
+
+            Require(after.submitted == after.completed && after.in_flight == 0 &&
+                        after.separate_queue_submits == (separate ? after.submitted : 0),
+                    "probe did not drain the selected queue");
+            const uint64_t sub_d = after.submitted - before.submitted;
+            const uint64_t repl_d = after.queued_replacements - before.queued_replacements;
+            const uint64_t skip_d = after.pacing_skips - before.pacing_skips;
+            const uint64_t busy_d = after.dropped_busy_slots - before.dropped_busy_slots;
+            const uint64_t nodraw_d = after.dropped_no_drawable - before.dropped_no_drawable;
+            const uint64_t coal_d = after.coalesced_presents - before.coalesced_presents;
+            const uint64_t zero_cb_d = coal_d > (repl_d + skip_d) ? (coal_d - repl_d - skip_d) : 0;
+            const uint64_t pres_d = after.presented - before.presented;
+            const uint64_t timeout_d = after.pacing_timeouts - before.pacing_timeouts;
+            Require(after.submitted == after.presentation_callbacks &&
+                        sub_d + repl_d + skip_d + busy_d + nodraw_d == calls.size(),
+                    "incomplete queue benchmark accounting");
+
+            std::vector<double> dt_ms;
+            int t1 = 0, t2 = 0, t3p = 0;
+            int cur_half_streak = 0, max_half_streak = 0;
+            for (size_t k = 1; k < presented_times.size(); ++k) {
+              const double d = (presented_times[k] - presented_times[k - 1]) * 1000.0;
+              if (d <= 0.0) continue;
+              dt_ms.push_back(d);
+              const int ticks = std::max(1, int(std::lround(d * double(screen_hz) / 1000.0)));
+              if (ticks == 1) {
+                ++t1;
+                cur_half_streak = 0;
+              } else {
+                if (ticks == 2) ++t2;
+                else ++t3p;
+                ++cur_half_streak;
+                max_half_streak = std::max(max_half_streak, cur_half_streak);
+              }
+            }
+            double disp_fps = 0.0;
+            if (presented_times.size() >= 2 && presented_times.back() > presented_times.front()) {
+              disp_fps = double(pres_d > 1 ? pres_d - 1 : presented_times.size() - 1) /
+                         (presented_times.back() - presented_times.front());
+            } else if (bench_seconds > 0.0) {
+              disp_fps = double(pres_d) / bench_seconds;
+            }
+            const double hz_pct = 100.0 * disp_fps / double(screen_hz);
+            double p50 = 0.0, p95 = 0.0, p99 = 0.0, dmax = 0.0;
+            if (!dt_ms.empty()) {
+              std::sort(dt_ms.begin(), dt_ms.end());
+              p50 = dt_ms[dt_ms.size() / 2];
+              p95 = dt_ms[size_t(0.95 * double(dt_ms.size() - 1))];
+              p99 = dt_ms[size_t(0.99 * double(dt_ms.size() - 1))];
+              dmax = dt_ms.back();
+            }
+            std::sort(calls.begin(), calls.end());
+            const double sub_p95 = calls.empty() ? 0.0 : calls[size_t(0.95 * double(calls.size() - 1))];
+            const double sub_max = calls.empty() ? 0.0 : calls.back();
+            const ptrdiff_t sub_ge_05 = calls.end() - std::lower_bound(calls.begin(), calls.end(), 0.5);
+
+            std::cout << "mode=" << mode
+                      << " queue=" << (separate ? "dedicated" : "shared")
+                      << " submitted=" << sub_d << "/" << calls.size()
+                      << " displayed=" << pres_d
+                      << " disp_fps=" << disp_fps << " (" << hz_pct << "%_hz)"
+                      << " disp_ms[p50/p95/p99/max]=" << p50 << "/" << p95 << "/" << p99 << "/" << dmax
+                      << " ticks[1/2/3+]=" << t1 << "/" << t2 << "/" << t3p
+                      << " max_half_streak=" << max_half_streak
+                      << " submit_ms[p95/max/ge0.5]=" << sub_p95 << "/" << sub_max << "/" << sub_ge_05
+                      << " drops[repl/skip/busy/nodraw/zerocb]=" << repl_d << "/" << skip_d << "/"
+                      << busy_d << "/" << nodraw_d << "/" << zero_cb_d
+                      << " timeouts=" << timeout_d << std::endl;
+          }
+        }
+      }
+      (void)cosmic::metal::GetNativeMetalSettings().separate_present_queue.Set(false);
+      (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "nxr.present_mode", "vsync");
+      (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "gpu.vsync", "true");
+    }
+    auto exercise_queue = [&](const char* mode, bool separate) {
+      auto& setting = cosmic::metal::GetNativeMetalSettings().separate_present_queue;
+      (void)setting.Set(separate);
+      Require(setting.Get() == separate, "failed to configure presentation queue");
+      (void)REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "nxr.present_mode", mode);
+      Backend paced;
+      Require(paced.Initialize(view, 67, 23, error), error);
+      Pump(std::chrono::milliseconds(50));
+      CAMetalLayer* paced_layer = (CAMetalLayer*)parent.subviews.lastObject.layer;
+      Require(paced_layer.displaySyncEnabled, "gameplay disabled display sync");
+      auto enqueue = [&](size_t id, double duration) {
+        Require(paced.PresentQuadAsync(67, 23, 0, gamma, letterbox,
+                    (__bridge void*)front_tex, id, duration, error) == SubmitResult::submitted,
+                "paced async submission failed: " + error);
+      };
+      for (size_t i = 1; i <= 5; ++i) enqueue(i, 1.0 / 60.0);
+      const auto start = Clock::now();
+      for (size_t i = 6; i <= 101; ++i) enqueue(i, 0.0);
+      Require(Clock::now() - start < std::chrono::milliseconds(250),
+              "full gameplay queue stalled the executor");
+      enqueue(102, 1.0 / 60.0);
+      Require(paced.Shutdown(error), error);
+      const auto stats = paced.statistics();
+      Require(stats.submitted >= 6 && stats.coalesced_presents > 0 && stats.in_flight == 0,
+              "expected movie submissions, gameplay coalescing and a drained queue");
+      Require(stats.separate_queue_submits == (separate ? stats.submitted : 0),
+              "async quad used the wrong command queue");
+      Require(stats.submitted == stats.completed &&
+                  stats.submitted + stats.queued_replacements + stats.pacing_skips +
+                      stats.dropped_busy_slots + stats.dropped_no_drawable == 102,
+              "async frame accounting lost a submission or replacement");
+    };
+    for (const char* mode : {"mailbox", "vsync"}) {
+      exercise_queue(mode, false);
+      exercise_queue(mode, true);
+    }
+    (void)cosmic::metal::GetNativeMetalSettings().separate_present_queue.Set(false);
   }
   intact();
 
@@ -517,7 +1088,7 @@ void Run(NSView* parent, NSView* sentinel) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   @autoreleasepool {
     if (![NSThread isMainThread]) {
       std::cerr << "native Metal lifecycle test must run on the main thread\n";
@@ -525,10 +1096,19 @@ int main() {
     }
     NSWindow* window = nil;
     try {
+      const BenchConfig bench = ParseBenchArgs(argc, argv);
       [NSApplication sharedApplication];
       [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
       [NSApp finishLaunching];
-      window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 320, 240)
+      NSScreen* target_screen = SelectScreen(bench);
+      NSRect win_rect = NSMakeRect(100, 100, 320, 240);
+      if (bench.enabled && target_screen) {
+        const NSRect vf = target_screen.visibleFrame;
+        win_rect = NSMakeRect(vf.origin.x + std::min<CGFloat>(80.0, std::max<CGFloat>(0.0, vf.size.width - 320.0)),
+                              vf.origin.y + std::min<CGFloat>(80.0, std::max<CGFloat>(0.0, vf.size.height - 240.0)),
+                              320, 240);
+      }
+      window = [[NSWindow alloc] initWithContentRect:win_rect
                                           styleMask:NSWindowStyleMaskTitled
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
@@ -549,7 +1129,14 @@ int main() {
       [window makeKeyAndOrderFront:nil];
       [NSApp activateIgnoringOtherApps:YES];
       Pump(std::chrono::milliseconds(100));
-      Run(parent, sentinel);
+      NSScreen* active_screen = window.screen ? window.screen : target_screen;
+      long screen_hz = active_screen ? static_cast<long>(active_screen.maximumFramesPerSecond) : 60;
+      if (screen_hz <= 0) screen_hz = 60;
+      std::string screen_name = "unknown";
+      if (active_screen && active_screen.localizedName.UTF8String) {
+        screen_name = active_screen.localizedName.UTF8String;
+      }
+      Run(parent, sentinel, bench, screen_hz, screen_name);
       // Also prove attachment/cleanup does not turn a layerless host into a
       // layer-backed one. No drawable is requested from this unattached host.
       NSView* layerless = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 80, 60)];

@@ -171,6 +171,13 @@ struct Backend::Impl {
 
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
+  // Each event has exactly one signaling queue. A newer copy must never
+  // satisfy a wait for an older presentation that is still reading a slot.
+  id<MTLCommandQueue> present_queue = nil;
+  id<MTLEvent> copy_ready = nil;
+  id<MTLEvent> read_done = nil;
+  uint64_t next_copy_value = 0;   // async_mutex
+  uint64_t last_read_value = 0;   // slot_mutex
   NSView* child = nil;
   CAMetalLayer* layer = nil;
   bool initialized = false;
@@ -184,6 +191,7 @@ struct Backend::Impl {
   std::array<bool, kSlotCount> slot_reserved{};
   struct AsyncCopySlot {
     id<MTLTexture> texture = nil;
+    uint64_t last_read = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     MTLPixelFormat format = MTLPixelFormatInvalid;
@@ -191,6 +199,7 @@ struct Backend::Impl {
   };
   struct AsyncPresentJob {
     size_t copy_slot = 0;
+    uint64_t copy_value = 0;
     uint32_t source_width = 0;
     uint32_t source_height = 0;
     uint32_t swizzle = 0;
@@ -204,10 +213,7 @@ struct Backend::Impl {
   size_t async_head = 0;
   size_t async_tail = 0;
   size_t async_count = 0;
-  size_t async_next_copy = 0;
   size_t async_active_slot = kSlotCount;
-  size_t async_pending_slot = kSlotCount;
-  AsyncPresentJob async_pending_job{};
   bool async_worker_running = false;
   bool async_worker_stop = false;
   bool async_job_active = false;
@@ -345,6 +351,7 @@ struct Backend::Impl {
           book->drawables_in_flight >= kSlotCount &&
           (now - book->last_drawable_submit) < std::chrono::milliseconds(20);
       if (drawables_full || book->pacing_in_flight >= kSlotCount) {
+        ++book->stats.pacing_skips;
         ++book->stats.coalesced_presents;
         return PacingStatus::busy;
       }
@@ -379,7 +386,7 @@ struct Backend::Impl {
     std::unique_lock<std::mutex> lock(async_mutex);
     if (!async_worker_running) return true;
     async_cv.wait(lock, [&] {
-      return async_count == 0 && async_pending_slot == kSlotCount && !async_job_active;
+      return async_count == 0 && !async_job_active;
     });
     if (async_last_error.empty()) return true;
     error = async_last_error;
@@ -397,9 +404,8 @@ struct Backend::Impl {
     }
     if (worker.joinable()) worker.join();
     std::lock_guard<std::mutex> lock(async_mutex);
-    async_head = async_tail = async_count = async_next_copy = 0;
+    async_head = async_tail = async_count = 0;
     async_active_slot = kSlotCount;
-    async_pending_slot = kSlotCount;
     async_worker_stop = false;
     async_job_active = false;
     for (auto& c : async_copies) {
@@ -452,6 +458,21 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
       error = "Native Metal could not allocate a command queue";
       return false;
     }
+    id<MTLCommandQueue> present_queue = nil;
+    id<MTLEvent> copy_ready = nil;
+    id<MTLEvent> read_done = nil;
+    if (GetNativeMetalSettings().separate_present_queue.Get()) {
+      present_queue = [device newCommandQueue];
+      copy_ready = [device newEvent];
+      read_done = [device newEvent];
+      if (!present_queue || !copy_ready || !read_done) {
+        error = "Native Metal could not allocate the presentation queue and events";
+        return false;
+      }
+      present_queue.label = @"Present.AsyncQuad";
+      copy_ready.label = @"Present.CopyReady";
+      read_done.label = @"Present.ReadDone";
+    }
     NSView* child = [[CosmicMetalChildView alloc] initWithFrame:parent.bounds];
     CAMetalLayer* layer = [CAMetalLayer layer];
     if (!child || !layer) {
@@ -473,6 +494,7 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     layer.displaySyncEnabled = immediate_present ? NO : YES;
     auto gpu_vsync = REX_SETTINGS().Find("gpu.vsync");
     impl_->uncapped_present =
+        (present_mode && *present_mode && (*present_mode)->GetText() == "mailbox") ||
         (gpu_vsync.has_value() && gpu_vsync.value() &&
          gpu_vsync.value()->GetText() == "false");
     // A hidden or occluded layer must not strand the worker during shutdown.
@@ -493,6 +515,10 @@ bool Backend::Initialize(void* borrowed_nsview, uint32_t width, uint32_t height,
     [CATransaction flush];
     impl_->device = device;
     impl_->queue = queue;
+    impl_->present_queue = present_queue;
+    impl_->copy_ready = copy_ready;
+    impl_->read_done = read_done;
+    impl_->next_copy_value = impl_->last_read_value = 0;
     impl_->child = child;
     impl_->layer = layer;
     impl_->width = width;
@@ -603,21 +629,12 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
             {
               std::unique_lock<std::mutex> wlock(impl_->async_mutex);
               impl_->async_cv.wait(wlock, [&] {
-                return impl_->async_count > 0 || impl_->async_pending_slot != kSlotCount ||
-                       impl_->async_worker_stop;
+                return impl_->async_count > 0 || impl_->async_worker_stop;
               });
-              if (impl_->async_count == 0 && impl_->async_pending_slot == kSlotCount &&
-                  impl_->async_worker_stop) {
-                break;
-              }
-              if (impl_->async_pending_slot != kSlotCount) {
-                job = impl_->async_pending_job;
-                impl_->async_pending_slot = kSlotCount;
-              } else {
-                job = impl_->async_queue[impl_->async_head];
-                impl_->async_head = (impl_->async_head + 1) % kSlotCount;
-                --impl_->async_count;
-              }
+              if (impl_->async_count == 0 && impl_->async_worker_stop) break;
+              job = impl_->async_queue[impl_->async_head];
+              impl_->async_head = (impl_->async_head + 1) % kSlotCount;
+              --impl_->async_count;
               impl_->async_active_slot = job.copy_slot;
               impl_->async_job_active = true;
               job_tex = impl_->async_copies[job.copy_slot].texture;
@@ -628,9 +645,13 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
                 {}, job.source_width, job.source_height, job.swizzle, job.gamma,
                 job.letterbox, dummy_bgra, {}, job_error, nullptr,
                 (__bridge void*)job_tex, job.guest_frame_id, nullptr,
-                job.min_present_duration_s);
+                job.min_present_duration_s, job.copy_value);
             {
               std::lock_guard<std::mutex> wlock(impl_->async_mutex);
+              // Only committed reads signal read_done. A busy, skipped or
+              // superseded job must never create an unsatisfiable GPU wait.
+              if (res == SubmitResult::submitted)
+                impl_->async_copies[job.copy_slot].last_read = job.copy_value;
               impl_->async_copies[job.copy_slot].in_use = false;
               impl_->async_active_slot = kSlotCount;
               impl_->async_job_active = false;
@@ -642,37 +663,33 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
           }
         });
       }
-      if (impl_->uncapped_present) {
-        if (!impl_->async_last_error.empty()) {
-          error = impl_->async_last_error;
-          return SubmitResult::error;
-        }
-        // Latest-frame mailbox: kSlotCount == 3 guarantees a free slot distinct
-        // from async_active_slot and async_pending_slot so uncapped producers never block.
-        copy_idx = kSlotCount;
-        for (size_t i = 0; i < kSlotCount; ++i) {
-          if (i != impl_->async_active_slot && i != impl_->async_pending_slot) {
-            copy_idx = i;
-            break;
+      // Each ring entry owns its matching texture until the worker submits
+      // its read. The worker removes the active entry before releasing this
+      // mutex, so only the last still-queued gameplay job can be replaced.
+      // Never jump across or replace a duration-paced movie frame.
+      impl_->async_cv.wait(lock, [&] {
+        if (impl_->async_worker_stop || !impl_->async_last_error.empty()) return true;
+        copy_idx = impl_->async_tail;
+        const bool full = impl_->async_copies[copy_idx].in_use;
+        if (min_present_duration_s == 0.0 && impl_->async_count &&
+            (impl_->uncapped_present || full)) {
+          const size_t last = (copy_idx + kSlotCount - 1) % kSlotCount;
+          if (last != impl_->async_active_slot &&
+              impl_->async_queue[last].min_present_duration_s == 0.0) {
+            copy_idx = last;
+            superseded = true;
+            return true;
           }
         }
-      } else {
-        copy_idx = impl_->async_next_copy;
-        // Slots are returned in FIFO order, after the worker submits its read
-        // to the same Metal queue. Never overwrite a pending snapshot.
-        auto ready = [&] {
-          return !impl_->async_copies[copy_idx].in_use || impl_->async_worker_stop ||
-                 !impl_->async_last_error.empty();
-        };
-        impl_->async_cv.wait(lock, ready);
-        if (!impl_->async_last_error.empty()) {
-          error = impl_->async_last_error;
-          return SubmitResult::error;
-        }
-        if (impl_->async_worker_stop) {
-          error = "Native Metal backend is shutting down";
-          return SubmitResult::error;
-        }
+        return !full;
+      });
+      if (!impl_->async_last_error.empty()) {
+        error = impl_->async_last_error;
+        return SubmitResult::error;
+      }
+      if (impl_->async_worker_stop) {
+        error = "Native Metal backend is shutting down";
+        return SubmitResult::error;
       }
       auto& slot_copy = impl_->async_copies[copy_idx];
       const uint32_t w = uint32_t(src_tex.width);
@@ -686,17 +703,17 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
                                                                  mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageShaderRead;
-        slot_copy.texture = [impl_->device newTextureWithDescriptor:td];
-        if (!slot_copy.texture) {
+        dst_tex = [impl_->device newTextureWithDescriptor:td];
+        if (!dst_tex) {
           error = "Native Metal async present copy texture allocation failed";
           return SubmitResult::error;
         }
-        slot_copy.width = w;
-        slot_copy.height = h;
-        slot_copy.format = fmt;
+      } else {
+        dst_tex = slot_copy.texture;
       }
-      dst_tex = slot_copy.texture;
       id<MTLCommandBuffer> blit_cmd = [impl_->queue commandBuffer];
+      if (slot_copy.last_read && dst_tex == slot_copy.texture)
+        [blit_cmd encodeWaitForEvent:impl_->read_done value:slot_copy.last_read];
       id<MTLBlitCommandEncoder> blit = blit_cmd ? [blit_cmd blitCommandEncoder] : nil;
       if (!blit) {
         error = "Native Metal async present blit encoder failed";
@@ -713,9 +730,13 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
            destinationLevel:0
           destinationOrigin:MTLOriginMake(0, 0, 0)];
       [blit endEncoding];
+      const uint64_t copy_value = impl_->present_queue ? ++impl_->next_copy_value : 0;
+      if (copy_value)
+        [blit_cmd encodeSignalEvent:impl_->copy_ready value:copy_value];
       [blit_cmd commit];
 
       Impl::AsyncPresentJob job{};
+      job.copy_value = copy_value;
       job.copy_slot = copy_idx;
       job.source_width = source_width;
       job.source_height = source_height;
@@ -724,23 +745,23 @@ SubmitResult Backend::PresentQuadAsync(uint32_t source_width, uint32_t source_he
       std::copy_n(letterbox_rect.data(), 4, job.letterbox.data());
       job.guest_frame_id = guest_frame_id;
       job.min_present_duration_s = min_present_duration_s;
+      // Publish only after a successful blit commit. Allocation or encoder
+      // failure leaves a superseded job and its original texture intact.
+      slot_copy.texture = dst_tex;
+      slot_copy.last_read = 0;  // Further copies are ordered on the guest queue.
+      slot_copy.width = w;
+      slot_copy.height = h;
+      slot_copy.format = fmt;
       slot_copy.in_use = true;
-      if (impl_->uncapped_present) {
-        if (impl_->async_pending_slot != kSlotCount) {
-          impl_->async_copies[impl_->async_pending_slot].in_use = false;
-          superseded = true;
-        }
-        impl_->async_pending_slot = copy_idx;
-        impl_->async_pending_job = job;
-      } else {
-        impl_->async_next_copy = (copy_idx + 1) % kSlotCount;
-        impl_->async_queue[impl_->async_tail] = job;
-        impl_->async_tail = (impl_->async_tail + 1) % kSlotCount;
+      impl_->async_queue[copy_idx] = job;
+      if (!superseded) {
+        impl_->async_tail = (copy_idx + 1) % kSlotCount;
         ++impl_->async_count;
       }
     }
     if (superseded) {
       std::lock_guard<std::mutex> book_lock(impl_->book->mutex);
+      ++impl_->book->stats.queued_replacements;
       ++impl_->book->stats.coalesced_presents;
     }
     impl_->async_cv.notify_one();
@@ -774,7 +795,7 @@ SubmitResult Backend::PresentQuadImpl(std::span<const uint8_t> rgba, uint32_t so
                                       const FrontBuffer* raw_front,
                                       void* front_texture, uint64_t guest_frame_id,
                                       const TemporalInputs* temporal,
-                                      double min_present_duration_s) {
+                                      double min_present_duration_s, uint64_t copy_ready_value) {
   if (!source_width || !source_height || (!front_texture && !raw_front && rgba.size()!=size_t(source_width)*source_height*4) ||
       letterbox_rect.size()!=4 ||
       (!capture.empty() && !expected_bgra.empty() && expected_bgra.size()!=size_t(impl_->width)*impl_->height*4)) {
@@ -809,7 +830,9 @@ SubmitResult Backend::PresentQuadImpl(std::span<const uint8_t> rgba, uint32_t so
     // the consumer thread waits on GPU completion. Main-thread diagnostic
     // submits are not paced; they must never block AppKit.
     const bool paced_present = front_texture != nullptr;
-    const bool nonblocking_uncapped = paced_present && capture.empty() && impl_->uncapped_present;
+    const bool nonblocking_uncapped = paced_present && capture.empty() && expected_bgra.empty() &&
+                                      !temporal && min_present_duration_s == 0.0 &&
+                                      impl_->uncapped_present;
     bool pacing_reserved = false;
     struct PacingGuard {
       Impl* impl;
@@ -1096,7 +1119,19 @@ SubmitResult Backend::PresentQuadImpl(std::span<const uint8_t> rgba, uint32_t so
       if (!s_quad_pso) { error = "Quad presentation PSO creation failed: " + Text(n.localizedDescription); return SubmitResult::error; }
     }
 
-    id<MTLCommandBuffer> command = [impl_->queue commandBuffer];
+    id<MTLCommandQueue> quad_queue = copy_ready_value ? impl_->present_queue : impl_->queue;
+    id<MTLCommandBuffer> command = [quad_queue commandBuffer];
+    if (!command) {
+      error = "Native Metal could not allocate the presentation command buffer";
+      return SubmitResult::error;
+    }
+    if (copy_ready_value) {
+      [command encodeWaitForEvent:impl_->copy_ready value:copy_ready_value];
+    } else if (impl_->last_read_value) {
+      // DrainAsyncWorker drains CPU submissions only. Order synchronous
+      // captures and shared upscaler resources after the last async draw.
+      [command encodeWaitForEvent:impl_->read_done value:impl_->last_read_value];
+    }
     if (!front_texture) {
       auto compute=[command computeCommandEncoder];
       [compute setComputePipelineState:s_decode_pso];
@@ -1391,6 +1426,8 @@ kernel void build_temporal_inputs_ms(
     [enc setFragmentBytes:&present_params length:sizeof(present_params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
+    if (copy_ready_value)
+      [command encodeSignalEvent:impl_->read_done value:copy_ready_value];
 
     id<MTLBuffer> readback = nil;
     if (!capture.empty()) {
@@ -1438,6 +1475,7 @@ kernel void build_temporal_inputs_ms(
       book->records[index] = {frame, false};
       ++book->pending_callbacks;
       ++book->stats.submitted;
+      if (copy_ready_value) ++book->stats.separate_queue_submits;
       ++book->stats.in_flight;
     }
     auto census = MetalGpuCensus::GetGlobalInstance();
@@ -1520,6 +1558,7 @@ kernel void build_temporal_inputs_ms(
       [command presentDrawable:drawable];
     }
     [command commit];
+    if (copy_ready_value) impl_->last_read_value = copy_ready_value;
     return SubmitResult::submitted;
   }
 }
@@ -1588,6 +1627,8 @@ SubmitResult Backend::Submit(uint32_t rgba, std::span<const uint8_t> bgra,
       error = "Native Metal could not allocate a command buffer";
       return SubmitResult::error;
     }
+    if (impl_->last_read_value)
+      [command encodeWaitForEvent:impl_->read_done value:impl_->last_read_value];
     if (bgra.empty()) {
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     MTLRenderPassColorAttachmentDescriptor* color = pass.colorAttachments[0];
@@ -1863,6 +1904,9 @@ bool Backend::Shutdown(std::string& error) {
     impl_->child = nil;
     impl_->layer = nil;
     impl_->readbacks.fill(nil);
+    impl_->present_queue = nil;
+    impl_->copy_ready = nil;
+    impl_->read_done = nil;
     impl_->queue = nil;
     impl_->device = nil;
     impl_->width = impl_->height = 0;

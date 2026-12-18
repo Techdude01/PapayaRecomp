@@ -152,7 +152,7 @@ void InitContext(PPCContext& ctx, std::mt19937& rng, uint32_t r4, uint32_t r5, u
   else ctx.fpscr.DisableFlushMode();
 }
 
-unsigned direct_hits = 0;
+unsigned direct_hits = 0, dual_vec = 0, dual_mat = 0, dual_overlap = 0;
 bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, int trial, bool direct = false) {
   // Randomize source buffer (including NaNs, -0.0, subnormals) and device shadow.
   uint8_t* src_o = rex::memory::GuestPtr<uint8_t*>(base_orig, kSrcBase);
@@ -234,6 +234,8 @@ bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, i
   std::memcpy(&ctx_cand_snap, &ctx_orig, sizeof(ctx_orig));
 
   if (direct) {
+    ctx_orig.xer.ca = ctx_cand.xer.ca = ctx_cand_snap.xer.ca = trial & 1;
+    ctx_orig.ctr.u64 = ctx_cand.ctr.u64 = ctx_cand_snap.ctr.u64 = trial + 1;
     if (trial % 7 == 1) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x821673BC;
     if (trial % 7 == 2) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x82167464;
     if (trial % 7 == 3) ctx_orig.lr = ctx_cand.lr = ctx_cand_snap.lr = 0x12345678;
@@ -241,11 +243,16 @@ bool RunParityTrial(uint8_t* base_orig, uint8_t* base_cand, std::mt19937& rng, i
     auto* stack_c = base_cand + kStackTop - 160;
     std::memset(stack_o, 0xA5, 160);
     std::memset(stack_c, 0xA5, 160);
-    const bool handled = cosmic_destruct::TryDirectShaderUpload(ctx_cand, base_cand);
+    const bool handled = cosmic_destruct::TryDirectShaderUpload(ctx_cand, base_cand, head_sub_8247B018);
     if (handled) {
       ++direct_hits;
-      head_sub_82166B08(ctx_orig, base_orig);
-      if (kind > 1 || (stage != 0 && stage != 3) || ctx_cand_snap.lr == 0x12345678 || std::memcmp(dev_o, dev_c, kDeviceSize) ||
+      if (stage == 6) {
+        if (kind == 0) ++dual_vec;
+        if (kind == 1) ++dual_mat;
+        if (trial % 29 == 0) ++dual_overlap;
+      }
+      sub_82166B08(ctx_orig, base_orig);
+      if (kind > 1 || (stage != 0 && stage != 3 && stage != 6) || ctx_cand_snap.lr == 0x12345678 || std::memcmp(dev_o, dev_c, kDeviceSize) ||
           std::memcmp(stack_o, stack_c, 160) || std::memcmp(&ctx_orig, &ctx_cand, sizeof(ctx_orig))) {
         std::fprintf(stderr, "Direct upload mismatch on trial %d stage %u\n", trial, stage);
         return false;
@@ -352,7 +359,9 @@ int main() {
   for (int t = 0; t < 20000; ++t) {
     if (!RunParityTrial(base_orig, base_cand, direct_rng, t, true)) return 3;
   }
-  if (direct_hits < 1000) return 3;
+  std::printf("Dual-stage parity: %u vectors, %u matrices, %u overlapping sources.\n",
+              dual_vec, dual_mat, dual_overlap);
+  if (direct_hits < 1000 || !dual_vec || !dual_mat || !dual_overlap) return 3;
   std::printf("Direct upload parity passed %u full context, stack and device checks.\n", direct_hits);
   if (!RunFallbackSuite(base_cand, rng)) return 2;
   std::printf("Parity: PASSED 20,000 randomized/edge trials + 9 fallback untouched checks.\n");
@@ -408,6 +417,14 @@ int main() {
       bool ok = cosmic_destruct::PackAndUploadShaderConstants(ctx, base_orig);
       if (!ok) std::abort();
     }, kIters, kRounds, m_cand, p_cand);
+    if (c.r4 == 5) {
+      double direct = 0, p_direct = 0;
+      BenchScenario(c.label, [&]() {
+        ctx.r4.u64 = c.r4; ctx.r5.u64 = c.r5; ctx.r6.u64 = c.r6; ctx.r7.u64 = c.r7;
+        if (!cosmic_destruct::TryDirectShaderUpload(ctx, base_orig, head_sub_8247B018)) std::abort();
+      }, kIters, kRounds, direct, p_direct);
+      std::printf("Stage 6 direct vs hooked PPC: %.2f vs %.2f ns\n", direct, m_head);
+    }
     std::printf("%-20s | %7.2f ns | %7.2f ns | %7.2f ns | %6.2fx  | %6.2fx\n",
                 c.label, m_orig, m_head, m_cand, m_head / m_cand, m_orig / m_cand);
   }

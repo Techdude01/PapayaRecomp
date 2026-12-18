@@ -40,9 +40,11 @@ struct Stats {
   // never handed to the compositor.
   uint64_t dropped_busy_slots = 0;
   uint64_t dropped_no_drawable = 0;
-  // Presentation callbacks observed with presentedTime == 0. These presents
-  // reached the compositor but were replaced before being displayed.
+  // Total includes queued replacements, pacing skips and zero-time callbacks.
   uint64_t coalesced_presents = 0;
+  uint64_t queued_replacements = 0;
+  uint64_t pacing_skips = 0;
+  uint64_t separate_queue_submits = 0;
   // CPU pacing: reservations that had to proceed after the pacing wait timed
   // out (should stay 0; non-zero means a completion callback was very late).
   uint64_t pacing_timeouts = 0;
@@ -52,7 +54,7 @@ struct Stats {
 // calls. Deltas are between consecutive displayed frames inside the window.
 struct DisplayMetrics {
   uint64_t presented = 0;   // cumulative displayed frames (presentedTime > 0)
-  uint64_t coalesced = 0;   // cumulative coalesced presentation callbacks
+  uint64_t coalesced = 0;   // cumulative coalesced_presents
   uint64_t samples = 0;     // displayed intervals inside the requested window
   double fps = 0.0;         // 1000 / mean displayed interval
   double frame_time_ms = 0.0;  // mean displayed interval
@@ -85,7 +87,8 @@ class Backend {
   SubmitResult PresentPixels(std::span<const uint8_t> bgra,
                              const std::filesystem::path& capture, std::string& error);
   // Snapshot the guest texture on the render queue. Only the worker acquires
-  // the drawable. Uncapped producers return busy if all snapshots are in use.
+  // the drawable. Mailbox replaces pending gameplay frames immediately,
+  // vsync only at capacity. Duration-paced frames always use FIFO.
   SubmitResult PresentQuadAsync(uint32_t source_width, uint32_t source_height,
                                 uint32_t swizzle, const std::array<uint32_t, 256>& gamma,
                                 std::span<const float> letterbox_rect,
@@ -128,7 +131,7 @@ class Backend {
                                const std::filesystem::path& capture, std::string& error,
                                const FrontBuffer* raw_front, void* front_texture,
                                uint64_t guest_frame_id, const TemporalInputs* temporal,
-                               double min_present_duration_s);
+                               double min_present_duration_s, uint64_t copy_ready_value = 0);
   SubmitResult Submit(uint32_t rgba, std::span<const uint8_t> bgra,
                       const std::filesystem::path& capture, std::string& error);
   struct Impl;

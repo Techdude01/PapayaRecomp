@@ -214,6 +214,7 @@ using cosmic_destruct::ReadGuestU32;
 #define PAPAYA_NOTE_TILING_BEGIN() ((void)0)
 #define PAPAYA_NOTE_TILING_END() ((void)0)
 #define PAPAYA_NOTE_SHADOW_MUTATION() ((void)0)
+#define PAPAYA_FLUSH_DIRECT_STATS() ((void)0)
 #define PAPAYA_PRINT_DIRECT_STATS() ((void)0)
 #define PAPAYA_FINISH_DIRECT_FALLBACK(call_id, saved_dev) ((void)0)
 #endif
@@ -616,6 +617,7 @@ REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_PRESENT)) {
     PAPAYA_IMP_SUB(PAPAYA_ADDR_PRESENT)(ctx, base);
     return;
   }
+  PAPAYA_FLUSH_DIRECT_STATS();
   uint64_t count = g_telemetry.present.fetch_add(1, std::memory_order_relaxed);
   if (telem_active && (count < 5 || (count % 150 == 0))) {
     REXLOG_INFO("[D3D_HOOK] Present #{} dev={:08X} frontTexture={:08X} presentationArgs={:08X}",

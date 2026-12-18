@@ -22,6 +22,7 @@ bool TryDirectSetStreamSource(PPCContext& ctx, uint8_t* base);
 bool TryDirectSetIndices(PPCContext& ctx, uint8_t* base);
 bool TryDirectConstantUpload(bool pixel, PPCContext& ctx, uint8_t* base);
 
+void FlushDirectStats();
 void PrintDirectStats();
 
 }  // namespace cosmic_destruct::d3d9

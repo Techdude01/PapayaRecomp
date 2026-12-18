@@ -49,6 +49,13 @@ bool IsPapayaDev() {
   return [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.papaya.launcher.dev"];
 }
 
+// The SDK otherwise writes next to the game binary, invalidating the app seal.
+NSString* GameLogRootArgument() {
+  NSString* directory = IsPapayaDev() ? @"Library/Logs/Papaya Dev" : @"Library/Logs/Papaya";
+  return [@"--app.log_root=" stringByAppendingString:
+      [NSHomeDirectory() stringByAppendingPathComponent:directory]];
+}
+
 std::filesystem::path PapayaAppSupportDir(const std::filesystem::path& exe_dir) {
   const auto home = HomeDir();
   if (home.empty()) return exe_dir / "papaya-data";
@@ -145,6 +152,7 @@ void RunPrecacheIfNeeded(const std::filesystem::path& bin,
     precache.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bin.c_str()]];
     precache.arguments = @[
       @"--cosmic.launcher=false",
+      GameLogRootArgument(),
       @"--cosmic.precache_shaders=true",
       [NSString stringWithFormat:@"--title.game_root=%s", game_root.c_str()],
     ];
@@ -278,11 +286,20 @@ void RunPrecacheIfNeeded(const std::filesystem::path& bin,
 
       NSMutableArray<NSString*>* args = [NSMutableArray arrayWithArray:@[
         @"--cosmic.launcher=false",
+        GameLogRootArgument(),
         [NSString stringWithFormat:@"--title.game_root=%s", root.c_str()],
       ]];
       for (const auto& cvar : plan.cvars) {
         if (cvar.name == "title.game_root") continue;
         [args addObject:[NSString stringWithFormat:@"--%s=%s", cvar.name.c_str(), cvar.value.c_str()]];
+      }
+      if (id == "cosmic_destruct") {
+        [args addObjectsFromArray:@[
+          @"--cosmic.direct_d3d9=true",
+          @"--native_metal.direct_state_cache=true",
+          @"--native_metal.direct_shader_upload=true",
+          @"--native_metal.separate_present_queue=true",
+        ]];
       }
       task.arguments = args;
       if (plan.metal_hud.has_value()) {

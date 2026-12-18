@@ -56,3 +56,51 @@ Verification on `amazon-ampfibian` (run `2ad753`, B-only standalone 1440p vs `f8
 - Exact `[100:1000]` draw parity (`calls.draw == total_draws == 5424`) and `0` errors.
 
 This option remains **experimental** pending cooldown-matched A/B validation and visual acceptance review.
+
+## Presentation and direct producer follow-up
+
+Async gameplay presentation uses one ordered snapshot queue. Mailbox or `gpu.vsync=false` replaces the newest queued gameplay frame. Vsync does so only at capacity. A worker-owned frame and duration-paced movie jobs cannot be replaced. Only explicit immediate mode disables display synchronization.
+
+The direct producer compares merged texture words and stream descriptors before setting fetch dirty bits. It still stamps old resource fences, even for unchanged bindings. The thread-local shader cache compares the full key, including object tags and strides, on its most recent hit. A tracker epoch change clears the table. At capacity, unlearned keys take the guest fallback. Producer telemetry publishes at guest Present, so another thread reading totals can miss the current partial frame.
+
+The five-second heavy sample in `6e3842` attributed 1,133 of 1,475 Main XThread samples to recompiled PPC leaves and 138 to the RecordDirectDraw subtree. Sampling disturbed frame times. The table uses separate runs without sampling, on the Amazon + AmpFibian 1440p standalone route.
+
+| Run | Heavy frames | Guest FPS | Displayed FPS | Present ms | Fence park ms | Unblocked interval ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Historical Phase 2b `2ad753` | 1,527 | 150.47 | 150.36 | 0.789 | 0.429 | 6.196 |
+| Presenter only `5a8248` | 1,417 | 139.91 | 137.13 | 0.057 | 0.001 | 7.111 |
+| Combined, default sync `5ffd17` | 1,673 | 165.14 | 158.71 | 0.041 | 0.010 | 6.056 |
+| Combined, `gpu.vsync=false` `6bfabd` | 1,673 | 165.15 | 158.22 | 0.043 | 0.014 | 6.043 |
+
+Heavy means `draws_deferred >= 1650`. Unblocked also requires present under 0.2 ms and zero fence park. Displayed FPS uses the positive presentation count delta over the corresponding guest intervals. Both combined runs had zero frame errors, zero other draw fallbacks, over 99.66% direct hits, and per-frame equality of `calls.draw` and `counters.total_draws` in [100, 1000). These historical comparisons cannot isolate the producer speedup. The 5.75 ms target remains open.
+
+### Papaya and the separate Metal presentation queue
+
+Papaya enables direct D3D9, direct state caching, direct shader uploads and
+the separate presentation queue for Cosmic Destruction. Standalone CLI
+launches retain the opt-in defaults. Papaya stores game and shader precache
+logs under `~/Library/Logs/Papaya` so they stay outside the signed bundle.
+The full NativeXRenderer patch includes register capture and its producer
+header. Apply it once against NativeXRenderer revision `4f1c286`.
+
+`--native_metal.separate_present_queue=true` moves asynchronous quad work to
+a second Metal queue. The guest queue still snapshots the front buffer. One
+Metal event signals snapshot readiness and a second releases the slot after
+the quad finishes reading it. Only submitted reads require a return signal.
+Both queue configurations support
+`--nxr.present_mode=vsync` and `--nxr.present_mode=mailbox` with display sync
+enabled. Hold `gpu.vsync=true` when comparing these policies.
+
+Check `METAL_PRESENT` for `separate_queue_submits`, `queued_replacements`,
+`pacing_skips`, and `zero_time_callbacks`. Compare positive presentation
+timestamps and guest wall time over the same heavy segment. A short
+`nextDrawable` wait alone does not establish improved display cadence.
+
+The old Amazon/AmpFibian profile predates dual-stage uploads. CMake skips
+profile use with a warning when the watched backend or shader sources are
+newer than the profile. This timestamp check cannot verify training flags.
+For a dual-stage profile, train current sources with
+`native_metal.direct_shader_upload=true`, confirm nonzero dual-stage uploads
+in gameplay and merge into a fresh profile path. Use the same queue policy
+during training and measurement. Regenerate build files from CMake instead
+of reusing old standalone Ninja files.

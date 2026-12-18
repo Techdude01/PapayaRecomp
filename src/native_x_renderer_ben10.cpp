@@ -36,6 +36,8 @@
 #define PAPAYA_NOTE_SHADOW_MUTATION()                                                \
   if (cosmic_destruct::d3d9::direct_enabled) cosmic_destruct::d3d9::NoteShadowMutation()
 
+#define PAPAYA_FLUSH_DIRECT_STATS() \
+  if (cosmic_destruct::d3d9::direct_enabled) cosmic_destruct::d3d9::FlushDirectStats()
 #define PAPAYA_PRINT_DIRECT_STATS() cosmic_destruct::d3d9::PrintDirectStats()
 
 #define PAPAYA_FINISH_DIRECT_FALLBACK(call_id, saved_dev)                            \
@@ -112,7 +114,7 @@ REX_HOOK_RAW(sub_82166B08) {
   if (!native_x_renderer::detail::g_track_shadow_setters &&
       !cosmic_destruct::g_hooks_active.load(std::memory_order_relaxed) &&
       cosmic::metal::GetNativeMetalSettings().direct_shader_upload.Get() &&
-      cosmic_destruct::TryDirectShaderUpload(ctx, base)) return;
+      cosmic_destruct::TryDirectShaderUpload(ctx, base, sub_8247B018)) return;
   __imp__sub_82166B08(ctx, base);
 }
 #else

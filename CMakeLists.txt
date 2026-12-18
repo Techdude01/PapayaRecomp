@@ -113,6 +113,26 @@ if(APPLE)
         endif()
         target_link_options(cosmic_destruct PRIVATE -flto=thin "-Wl,-cache_path_lto,${CMAKE_BINARY_DIR}/lto-cache")
     endif()
+    # Recheck the trained paths on incremental builds, including when the
+    # merged profile is replaced at the same path.
+    if(COSMIC_PGO_MODE STREQUAL "USE" AND COSMIC_PGO_PROFILE)
+        set(_pgo_inputs
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/shader_direct_upload.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/shader_upload.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/native_x_renderer_ben10.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/native_metal_backend.mm")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            ${_pgo_inputs} "${COSMIC_PGO_PROFILE}")
+        foreach(_input IN LISTS _pgo_inputs)
+            if("${_input}" IS_NEWER_THAN "${COSMIC_PGO_PROFILE}")
+                message(WARNING
+                    "Skipping stale PGO profile ${COSMIC_PGO_PROFILE} for this build. "
+                    "Retrain with the current ${_input} and intended runtime flags.")
+                set(COSMIC_PGO_MODE "OFF")
+                break()
+            endif()
+        endforeach()
+    endif()
     if(COSMIC_PGO_MODE STREQUAL "GENERATE")
         foreach(_pgo_target IN ITEMS cosmic_destruct cosmic_destruct_recompiled native_x_renderer cosmic_metal_shader cosmic_native_metal)
             if(TARGET ${_pgo_target})
@@ -123,7 +143,7 @@ if(APPLE)
     elseif(COSMIC_PGO_MODE STREQUAL "USE" AND COSMIC_PGO_PROFILE)
         foreach(_pgo_target IN ITEMS cosmic_destruct cosmic_destruct_recompiled native_x_renderer cosmic_metal_shader cosmic_native_metal)
             if(TARGET ${_pgo_target})
-                target_compile_options(${_pgo_target} PRIVATE "-fprofile-instr-use=${COSMIC_PGO_PROFILE}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+                target_compile_options(${_pgo_target} PRIVATE "-fprofile-instr-use=${COSMIC_PGO_PROFILE}" -Wno-profile-instr-unprofiled -Wprofile-instr-out-of-date)
             endif()
         endforeach()
         target_link_options(cosmic_destruct PRIVATE "-fprofile-instr-use=${COSMIC_PGO_PROFILE}")

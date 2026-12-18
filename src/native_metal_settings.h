@@ -58,12 +58,14 @@ class NativeMetalSettings final : public rex::SettingOwner {
   // --- [App / Perf Plumbing] (internal Metal submission/memory/resolve optimizations) ---
   REX_SETTING(rex::u32, pacing_depth, 3,
               "[Perf] Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
+  REX_SETTING(bool, separate_present_queue, false,
+              "[Experimental] Present async snapshots on a dedicated Metal command queue");
   REX_SETTING(bool, private_guest_textures, true,
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
   REX_SETTING(bool, trust_dxt_write_watch, true,
               "[Perf] Trust physical memory write-watch invalidation for DXT textures");
   REX_SETTING(bool, direct_shader_upload, false,
-              "[Perf] Fuse aligned Cosmic single-stage shader constant uploads");
+              "[Perf] Fuse aligned Cosmic single-stage and dual-stage shader constant uploads");
   REX_SETTING(bool, vertex_write_watch_shadow, false,
               "[Diagnostic] Compare vertex write-watch predictions against ring bytes");
   REX_SETTING(bool, vertex_write_watch_fast_path, false,

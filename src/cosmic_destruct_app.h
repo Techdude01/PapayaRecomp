@@ -166,6 +166,22 @@ class CosmicDestructApp : public rex::app::TitleApp {
 
   rex::AppSysRequirements GetRequirements() const override {
     auto needs = rex::app::TitleApp::GetRequirements();
+    // Settings have settled here, before the SDK chooses input plugins.
+    // The trace drives user 0, then the built-in idle pad supplies neutral
+    // input during the measurement tail. Recording and manual play stay live.
+    auto& settings = REX_SETTINGS();
+    if (auto replay = settings.Find("hid.input_replay_path");
+        replay && *replay && !(*replay)->GetText().empty()) {
+      needs.input = false;  // Keep rexhid, but require no physical driver.
+      for (const auto* key : {"hid.drivers", "hid.mnk_mode", "hid.mnk_mouse", "hid.mnk_passthrough"}) {
+        const std::string_view value = std::string_view(key) == "hid.drivers" ? "" : "false";
+        if (!settings.SetText(rex::SettingLayer::kRuntime, key, value)) {
+          REXLOG_ERROR("Cannot disable {} for input replay", key);
+          std::abort();
+        }
+      }
+      REXLOG_INFO("[REPLAY] Physical controllers and keyboard/mouse disabled");
+    }
     if (cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
       needs.graphics_family = rex::GraphicsFamily::kNone;
     }
@@ -978,10 +994,13 @@ class CosmicDestructApp : public rex::app::TitleApp {
                 REXLOG_INFO(
                     "[METAL_PRESENT] submits={} completed={} presented={} coalesced={} "
                     "busy_slots={} no_drawable={} pacing_timeouts={} displayed_fps={:.1f} "
-                    "displayed_ms={:.2f} on_glass_ms={:.2f}",
+                    "displayed_ms={:.2f} on_glass_ms={:.2f} separate_queue_submits={} "
+                    "queued_replacements={} pacing_skips={} zero_time_callbacks={}",
                     stats.submitted, stats.completed, stats.presented, stats.coalesced_presents,
                     stats.dropped_busy_slots, stats.dropped_no_drawable, stats.pacing_timeouts,
-                    display.fps, display.frame_time_ms, display.last_interval_ms);
+                    display.fps, display.frame_time_ms, display.last_interval_ms,
+                    stats.separate_queue_submits, stats.queued_replacements, stats.pacing_skips,
+                    stats.presentation_callbacks - stats.presented);
               }
               error.clear();
               return true;

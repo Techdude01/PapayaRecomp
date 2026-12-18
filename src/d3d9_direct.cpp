@@ -1,8 +1,9 @@
 #include "d3d9_direct.h"
+#include "d3d9_shader_cache.h"
 
 #include "d3d9_prediction.h"
 #include "native_x_renderer_ben10.h"
-#include "shader_upload.h"
+#include "shader_direct_upload.h"
 
 #include <native_x_renderer/hooks.h>
 #include <rex/logging/log_category.h>
@@ -10,7 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
-#include <unordered_map>
+#include <array>
 #include <utility>
 #include <vector>
 
@@ -32,35 +33,38 @@ namespace {
 // DrawVerticesUP calls; safely inside 512 MiB physical memory and overlaid via Command::copies.
 constexpr uint32_t kDirectInlineVa = 0x1FE00000u;
 
-struct DirectStats {
-  std::atomic<uint64_t> draw_indexed_hit{0};
-  std::atomic<uint64_t> draw_vertices_hit{0};
-  std::atomic<uint64_t> draw_up_hit{0};
-  std::atomic<uint64_t> fallback_shader{0};
-  std::atomic<uint64_t> fallback_tiling_rt{0};
-  std::atomic<uint64_t> fallback_clip{0};
-  std::atomic<uint64_t> fallback_other{0};
-  std::atomic<uint64_t> fallback_uninit{0};
-  std::atomic<uint64_t> float_pre_flush{0};
-  std::atomic<uint64_t> shader_cache_hit{0};
-  std::atomic<uint64_t> shader_cache_learned{0};
-  std::atomic<uint64_t> shader_miss_no_vs{0};
-  std::atomic<uint64_t> shader_miss_lookup{0};
-  std::atomic<uint64_t> shader_learn_skip{0};
-  std::atomic<uint64_t> set_texture_hit{0};
-  std::atomic<uint64_t> set_texture_fallback{0};
-  std::atomic<uint64_t> set_stream_hit{0};
-  std::atomic<uint64_t> set_stream_fallback{0};
-  std::atomic<uint64_t> set_indices_hit{0};
-  std::atomic<uint64_t> set_indices_fallback{0};
-  std::atomic<uint64_t> set_const_general_hit{0};
+// Publish once per guest present instead of issuing an atomic operation on
+// each draw and setter. Global totals remain readable by the shutdown thread.
+enum Counter : size_t {
+  draw_indexed_hit,
+  draw_vertices_hit,
+  draw_up_hit,
+  fallback_shader,
+  fallback_tiling_rt,
+  fallback_clip,
+  fallback_other,
+  fallback_uninit,
+  float_pre_flush,
+  shader_cache_hit,
+  shader_cache_learned,
+  shader_miss_no_vs,
+  shader_miss_lookup,
+  shader_learn_skip,
+  set_texture_hit,
+  set_texture_fallback,
+  set_stream_hit,
+  set_stream_fallback,
+  set_indices_hit,
+  set_indices_fallback,
+  set_const_general_hit,
+  dual_stage_hit,
+  kCounterCount
 };
-DirectStats g_stats;
+std::array<std::atomic<uint64_t>, kCounterCount> g_stats{};
+thread_local std::array<uint64_t, kCounterCount> t_stats{};
 
 thread_local bool t_in_tiling = false;
 thread_local bool t_force_shadow_sync = true;
-
-constexpr size_t kMaxShaderCacheEntries = 8192;
 
 struct ShaderFlushKey {
   uint64_t strides_lo = 0;
@@ -144,7 +148,7 @@ struct PendingShaderLearn {
 };
 
 thread_local uint32_t t_cache_epoch = UINT32_MAX;
-thread_local std::unordered_map<ShaderFlushKey, ShaderFlushEntry, ShaderFlushKeyHash> t_shader_cache;
+thread_local ShaderFlushCache<ShaderFlushKey, ShaderFlushEntry, ShaderFlushKeyHash> t_shader_cache;
 thread_local PendingShaderLearn t_pending_learn{};
 
 inline void WriteGuestU32(uint8_t* base, uint32_t guest_addr, uint32_t value) {
@@ -225,7 +229,7 @@ inline bool TryPreFlushFloats(uint8_t* base, uint32_t dev, uint64_t vs_dirty, ui
   }
   if (vs_dirty) WriteGuestU64(base, dev + D::kVsConstantsDirty, 0);
   if (ps_dirty) WriteGuestU64(base, dev + D::kPsConstantsDirty, 0);
-  g_stats.float_pre_flush.fetch_add(1, std::memory_order_relaxed);
+  ++t_stats[Counter::float_pre_flush];
   return true;
 }
 
@@ -260,13 +264,13 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   using Call = native_x_renderer::Call;
   t_pending_learn.active = false;
   if (!::native_x_renderer::detail::g_tracker_initialized) {
-    g_stats.fallback_uninit.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_uninit];
     t_force_shadow_sync = true;
     return false;
   }
   const uint32_t dev = ctx.r3.u32;
   if (!dev) {
-    g_stats.fallback_other.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_other];
     t_force_shadow_sync = true;
     return false;
   }
@@ -279,13 +283,13 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   const uint64_t tiling_mask = ReadGuestU64(base, dev + 40);
 
   if ((g0 & tiling_mask) != 0) {
-    g_stats.fallback_tiling_rt.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_tiling_rt];
     TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
     t_force_shadow_sync = true;
     return false;
   }
   if ((g2 & (63ULL << 49)) != 0) {
-    g_stats.fallback_clip.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_clip];
     TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
     t_force_shadow_sync = true;
     return false;
@@ -296,7 +300,7 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   const uint32_t prim = ctx.r4.u32;
   const uint32_t count = indexed ? ctx.r7.u32 : (up ? ctx.r5.u32 : ctx.r6.u32);
   if (count == 0 || count > 65535u) {
-    g_stats.fallback_other.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_other];
     TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
     t_force_shadow_sync = true;
     return false;
@@ -320,7 +324,7 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   if (indexed) {
     const uint32_t ib = ReadGuestU32(base, dev + D::kIndexBuffer);
     if (!ib) {
-      g_stats.fallback_other.fetch_add(1, std::memory_order_relaxed);
+      ++t_stats[Counter::fallback_other];
       TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
       t_force_shadow_sync = true;
       return false;
@@ -337,7 +341,7 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
     const uint32_t stride = ctx.r7.u32;
     const uint64_t bytes = uint64_t(count) * stride;
     if (!user_ptr || !stride || (stride & 3u) != 0 || (stride >> 2) > 255u || bytes > (1u << 20)) {
-      g_stats.fallback_other.fetch_add(1, std::memory_order_relaxed);
+      ++t_stats[Counter::fallback_other];
       TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
       t_force_shadow_sync = true;
       return false;
@@ -367,8 +371,8 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   const uint32_t shader_flags = uint32_t(effective_g0 & 0x1E0000ULL);
   if (shader_flags != 0) {
     if (!in.has_vertex_shader) {
-      g_stats.fallback_shader.fetch_add(1, std::memory_order_relaxed);
-      g_stats.shader_miss_no_vs.fetch_add(1, std::memory_order_relaxed);
+      ++t_stats[Counter::fallback_shader];
+      ++t_stats[Counter::shader_miss_no_vs];
       TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
       t_force_shadow_sync = true;
       return false;
@@ -376,23 +380,22 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
     const uint32_t epoch = ::native_x_renderer::detail::g_tracker_epoch;
     if (t_cache_epoch != epoch) {
       t_shader_cache.clear();
-      t_shader_cache.reserve(1024);
       t_cache_epoch = epoch;
     }
     const ShaderFlushKey key = MakeShaderFlushKey(base, dev, shader_flags, up_stride_override);
-    auto it = t_shader_cache.find(key);
-    if (it == t_shader_cache.end()) {
+    const auto* hit = t_shader_cache.find(key);
+    if (!hit) {
       t_pending_learn = {true, t_cache_epoch, key};
-      g_stats.fallback_shader.fetch_add(1, std::memory_order_relaxed);
-      g_stats.shader_miss_lookup.fetch_add(1, std::memory_order_relaxed);
+      ++t_stats[Counter::fallback_shader];
+      ++t_stats[Counter::shader_miss_lookup];
       TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
       t_force_shadow_sync = true;
       return false;
     }
-    const ShaderFlushEntry& entry = it->second;
+    const ShaderFlushEntry& entry = *hit;
     if ((in.has_vertex_shader && !entry.vs_program) ||
         (in.has_pixel_shader && !entry.ps_program)) {
-      g_stats.fallback_shader.fetch_add(1, std::memory_order_relaxed);
+      ++t_stats[Counter::fallback_shader];
       TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
       t_force_shadow_sync = true;
       return false;
@@ -410,7 +413,7 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   }
 
   if (!::native_x_renderer::detail::TryDirectDraw(in, base)) {
-    g_stats.fallback_other.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::fallback_other];
     TryPreFlushFloats(base, dev, vs_dirty, ps_dirty);
     t_force_shadow_sync = true;
     return false;
@@ -426,10 +429,10 @@ bool TryDirectDraw(native_x_renderer::Call call, PPCContext& ctx, uint8_t* base)
   WriteGuestU64(base, dev + D::kGroupDirty2, 0);
   t_force_shadow_sync = false;
 
-  if (shader_hit) g_stats.shader_cache_hit.fetch_add(1, std::memory_order_relaxed);
-  if (indexed) g_stats.draw_indexed_hit.fetch_add(1, std::memory_order_relaxed);
-  else if (up) g_stats.draw_up_hit.fetch_add(1, std::memory_order_relaxed);
-  else g_stats.draw_vertices_hit.fetch_add(1, std::memory_order_relaxed);
+  if (shader_hit) ++t_stats[Counter::shader_cache_hit];
+  if (indexed) ++t_stats[Counter::draw_indexed_hit];
+  else if (up) ++t_stats[Counter::draw_up_hit];
+  else ++t_stats[Counter::draw_vertices_hit];
   return true;
 }
 
@@ -440,23 +443,18 @@ void FinishDirectDrawFallback(native_x_renderer::Call call, uint32_t dev, uint8_
   t_pending_learn.active = false;
   if (!dev || pending.key.device != dev ||
       pending.epoch != ::native_x_renderer::detail::g_tracker_epoch) {
-    g_stats.shader_learn_skip.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::shader_learn_skip];
     return;
   }
   ::native_x_renderer::detail::LearnedShaderFlush learned{};
   if (!::native_x_renderer::detail::CaptureLastShaderFlush(learned)) {
-    g_stats.shader_learn_skip.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::shader_learn_skip];
     return;
   }
   if ((pending.key.vs && !learned.vs_program) || (pending.key.ps && !learned.ps_program)) {
-    g_stats.shader_learn_skip.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::shader_learn_skip];
     return;
   }
-  if (t_shader_cache.size() >= kMaxShaderCacheEntries) {
-    g_stats.shader_learn_skip.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
-
   ShaderFlushEntry entry{};
   entry.vs_program = learned.vs_program;
   entry.ps_program = learned.ps_program;
@@ -477,9 +475,9 @@ void FinishDirectDrawFallback(native_x_renderer::Call call, uint32_t dev, uint8_
   entry.out_12016 = ReadGuestU64(base, dev + 12016);
   entry.loads = std::move(learned.loads);
 
-  auto [it, inserted] = t_shader_cache.emplace(pending.key, std::move(entry));
-  if (inserted) g_stats.shader_cache_learned.fetch_add(1, std::memory_order_relaxed);
-  else g_stats.shader_learn_skip.fetch_add(1, std::memory_order_relaxed);
+  const bool inserted = t_shader_cache.insert(pending.key, std::move(entry));
+  if (inserted) ++t_stats[Counter::shader_cache_learned];
+  else ++t_stats[Counter::shader_learn_skip];
 }
 
 bool TryDirectSetTexture(PPCContext& ctx, uint8_t* base) {
@@ -488,13 +486,13 @@ bool TryDirectSetTexture(PPCContext& ctx, uint8_t* base) {
   const uint32_t tex = ctx.r5.u32;
   const uint64_t dirty_bit = ctx.r6.u64;
   if (!dev || slot >= 26u) {
-    g_stats.set_texture_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_texture_fallback];
     return false;
   }
   const uint32_t old_tex = ReadGuestU32(base, dev + D::kTextures + 4 * slot);
   const uint32_t fence = ReadGuestU32(base, dev + D::kFenceCounter);
   if (old_tex != 0 && fence == 0) {
-    g_stats.set_texture_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_texture_fallback];
     return false;
   }
 
@@ -509,17 +507,18 @@ bool TryDirectSetTexture(PPCContext& ctx, uint8_t* base) {
     const uint8_t min_lod = ReadGuestU8(base, dev + 12126 + slot);
     const uint8_t max_lod = ReadGuestU8(base, dev + 12152 + slot);
     const Fetch merged = BindTexture(old_fetch, desc, min_lod, max_lod);
-    for (unsigned i = 0; i < 6; ++i) {
-      WriteGuestU32(base, fetch_addr + 4 * i, merged[i]);
+    if (merged != old_fetch) {
+      for (unsigned i = 0; i < 6; ++i) WriteGuestU32(base, fetch_addr + 4 * i, merged[i]);
+      WriteGuestU64(base, dev + D::kGroupDirty1, ReadGuestU64(base, dev + D::kGroupDirty1) | dirty_bit);
     }
-    WriteGuestU64(base, dev + D::kGroupDirty1, ReadGuestU64(base, dev + D::kGroupDirty1) | dirty_bit);
   } else {
-    WriteGuestU32(base, fetch_addr, ReadGuestU32(base, fetch_addr) & ~3u);
+    const auto word = ReadGuestU32(base, fetch_addr);
+    if (word & 3u) WriteGuestU32(base, fetch_addr, word & ~3u);
   }
 
-  WriteGuestU32(base, dev + D::kTextures + 4 * slot, tex);
+  if (tex != old_tex) WriteGuestU32(base, dev + D::kTextures + 4 * slot, tex);
   if (old_tex != 0) WriteGuestU32(base, old_tex + 8, fence);
-  g_stats.set_texture_hit.fetch_add(1, std::memory_order_relaxed);
+  ++t_stats[Counter::set_texture_hit];
   return true;
 }
 
@@ -531,13 +530,13 @@ bool TryDirectSetStreamSource(PPCContext& ctx, uint8_t* base) {
   const uint32_t stride = ctx.r7.u32;
   const uint64_t dirty_bit = ctx.r8.u64;
   if (!dev || stream >= 16u) {
-    g_stats.set_stream_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_stream_fallback];
     return false;
   }
   const uint32_t old_vb = ReadGuestU32(base, dev + D::kVertexBuffers + 4 * stream);
   const uint32_t fence = ReadGuestU32(base, dev + D::kFenceCounter);
   if (old_vb != 0 && fence == 0) {
-    g_stats.set_stream_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_stream_fallback];
     return false;
   }
 
@@ -545,19 +544,24 @@ bool TryDirectSetStreamSource(PPCContext& ctx, uint8_t* base) {
     const uint32_t vb_addr = ReadGuestU32(base, vb + 24) + offset;
     const uint32_t vb_size = ReadGuestU32(base, vb + 28) - offset;
     const uint32_t slot_addr = dev + D::kFetchConstants + 4 * (190 - 2 * stream);
-    WriteGuestU32(base, slot_addr, Physical(vb_addr));
-    WriteGuestU32(base, slot_addr + 4, vb_size);
-    WriteGuestU64(base, dev + D::kGroupDirty1, ReadGuestU64(base, dev + D::kGroupDirty1) | dirty_bit);
+    const uint32_t address = Physical(vb_addr);
+    if (ReadGuestU32(base, slot_addr) != address || ReadGuestU32(base, slot_addr + 4) != vb_size) {
+      WriteGuestU32(base, slot_addr, address);
+      WriteGuestU32(base, slot_addr + 4, vb_size);
+      WriteGuestU64(base, dev + D::kGroupDirty1, ReadGuestU64(base, dev + D::kGroupDirty1) | dirty_bit);
+    }
   }
 
-  WriteGuestU32(base, dev + D::kVertexBuffers + 4 * stream, vb);
-  WriteGuestU8(base, dev + D::kVertexBufferStrides + stream, uint8_t((stride >> 2) & 0xFFu));
-  const uint32_t stride_dw = (stride >> 2) & 0x3FFFFFFFu;
+  if (vb != old_vb) WriteGuestU32(base, dev + D::kVertexBuffers + 4 * stream, vb);
+  const uint32_t stride_dw = stride >> 2;
+  const uint32_t stride_addr = dev + D::kVertexBufferStrides + stream;
+  if (ReadGuestU8(base, stride_addr) != uint8_t(stride_dw))
+    WriteGuestU8(base, stride_addr, uint8_t(stride_dw));
   if (stride_dw != 0 && stride_dw != ReadGuestU8(base, dev + 12008 + stream)) {
     WriteGuestU64(base, dev + D::kGroupDirty0, ReadGuestU64(base, dev + D::kGroupDirty0) | 0x80000ULL);
   }
   if (old_vb != 0) WriteGuestU32(base, old_vb + 8, fence);
-  g_stats.set_stream_hit.fetch_add(1, std::memory_order_relaxed);
+  ++t_stats[Counter::set_stream_hit];
   return true;
 }
 
@@ -565,18 +569,18 @@ bool TryDirectSetIndices(PPCContext& ctx, uint8_t* base) {
   const uint32_t dev = ctx.r3.u32;
   const uint32_t ib = ctx.r4.u32;
   if (!dev) {
-    g_stats.set_indices_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_indices_fallback];
     return false;
   }
   const uint32_t old_ib = ReadGuestU32(base, dev + D::kIndexBuffer);
   const uint32_t fence = ReadGuestU32(base, dev + D::kFenceCounter);
   if (old_ib != 0 && fence == 0) {
-    g_stats.set_indices_fallback.fetch_add(1, std::memory_order_relaxed);
+    ++t_stats[Counter::set_indices_fallback];
     return false;
   }
   if (old_ib != 0) WriteGuestU32(base, old_ib + 8, fence);
-  WriteGuestU32(base, dev + D::kIndexBuffer, ib);
-  g_stats.set_indices_hit.fetch_add(1, std::memory_order_relaxed);
+  if (ib != old_ib) WriteGuestU32(base, dev + D::kIndexBuffer, ib);
+  ++t_stats[Counter::set_indices_hit];
   return true;
 }
 
@@ -605,28 +609,37 @@ bool TryDirectConstantUpload(bool pixel, PPCContext& ctx, uint8_t* base) {
   std::memcpy(rex::memory::GuestPtr<uint8_t*>(base, dst_addr),
               rex::memory::GuestPtr<const uint8_t*>(base, src), bytes);
   WriteGuestU64(base, dev + dirty, ReadGuestU64(base, dev + dirty) | dirty_mask);
-  g_stats.set_const_general_hit.fetch_add(1, std::memory_order_relaxed);
+  ++t_stats[Counter::set_const_general_hit];
   return true;
+}
+
+void FlushDirectStats() {
+  t_stats[Counter::dual_stage_hit] += std::exchange(dual_shader_uploads, 0);
+  for (size_t i = 0; i < t_stats.size(); ++i) {
+    if (t_stats[i]) g_stats[i].fetch_add(std::exchange(t_stats[i], 0), std::memory_order_relaxed);
+  }
 }
 
 void PrintDirectStats() {
   if (!direct_enabled) return;
+  FlushDirectStats();
   REXLOG_INFO("=== Direct D3D9 Bypass Telemetry ===");
   REXLOG_INFO("  Draws direct hit: indexed={} vertices={} up={}",
-              g_stats.draw_indexed_hit.load(), g_stats.draw_vertices_hit.load(),
-              g_stats.draw_up_hit.load());
+              g_stats[Counter::draw_indexed_hit].load(), g_stats[Counter::draw_vertices_hit].load(),
+              g_stats[Counter::draw_up_hit].load());
   REXLOG_INFO("  Draws fallback: shader={} tiling_rt={} clip={} other={} uninit={} float_pre_flush={} shader_cache_hit={} shader_learned={} shader_no_vs={} shader_miss={} shader_learn_skip={}",
-              g_stats.fallback_shader.load(), g_stats.fallback_tiling_rt.load(),
-              g_stats.fallback_clip.load(), g_stats.fallback_other.load(),
-              g_stats.fallback_uninit.load(), g_stats.float_pre_flush.load(),
-              g_stats.shader_cache_hit.load(), g_stats.shader_cache_learned.load(),
-              g_stats.shader_miss_no_vs.load(), g_stats.shader_miss_lookup.load(),
-              g_stats.shader_learn_skip.load());
+              g_stats[Counter::fallback_shader].load(), g_stats[Counter::fallback_tiling_rt].load(),
+              g_stats[Counter::fallback_clip].load(), g_stats[Counter::fallback_other].load(),
+              g_stats[Counter::fallback_uninit].load(), g_stats[Counter::float_pre_flush].load(),
+              g_stats[Counter::shader_cache_hit].load(), g_stats[Counter::shader_cache_learned].load(),
+              g_stats[Counter::shader_miss_no_vs].load(), g_stats[Counter::shader_miss_lookup].load(),
+              g_stats[Counter::shader_learn_skip].load());
+  REXLOG_INFO("  Dual-stage shader uploads: {}", g_stats[Counter::dual_stage_hit].load());
   REXLOG_INFO("  Setters direct hit/fallback: tex={}/{} stream={}/{} ib={}/{} const_gen={}",
-              g_stats.set_texture_hit.load(), g_stats.set_texture_fallback.load(),
-              g_stats.set_stream_hit.load(), g_stats.set_stream_fallback.load(),
-              g_stats.set_indices_hit.load(), g_stats.set_indices_fallback.load(),
-              g_stats.set_const_general_hit.load());
+              g_stats[Counter::set_texture_hit].load(), g_stats[Counter::set_texture_fallback].load(),
+              g_stats[Counter::set_stream_hit].load(), g_stats[Counter::set_stream_fallback].load(),
+              g_stats[Counter::set_indices_hit].load(), g_stats[Counter::set_indices_fallback].load(),
+              g_stats[Counter::set_const_general_hit].load());
   REXLOG_INFO("====================================");
 }
 

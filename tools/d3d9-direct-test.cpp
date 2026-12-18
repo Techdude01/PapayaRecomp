@@ -1,5 +1,6 @@
 // Offline unit tests for Direct D3D9 bypass guards, setters, and draw word emission.
 #include "../src/d3d9_direct.h"
+#include "../src/d3d9_shader_cache.h"
 #include "../src/d3d9_prediction.h"
 #include "../src/native_x_renderer_ben10.h"
 
@@ -133,6 +134,20 @@ void TestSetTexture() {
     assert(LoadBE32(mem.data(), kDev + D::kFetchConstants + 24 * 1 + 4 * i) == expected[i]);
   }
 
+  // An identical bind preserves unrelated pending work and stamps the fence.
+  StoreBE64(mem.data(), kDev + D::kGroupDirty1, 8);
+  assert(TryDirectSetTexture(ctx, mem.data()));
+  assert(LoadBE64(mem.data(), kDev + D::kGroupDirty1) == 8);
+  assert(LoadBE32(mem.data(), kNewTex + 8) == 0x1234u);
+  mem[kDev + 12126 + 1] = 4;
+  mem[kDev + 12152 + 1] = 6;
+  const Fetch changed = BindTexture(expected, desc, 4, 6);
+  assert(changed != expected);
+  assert(TryDirectSetTexture(ctx, mem.data()));
+  assert(LoadBE64(mem.data(), kDev + D::kGroupDirty1) == 0x40000008ULL);
+  for (unsigned i = 0; i < 6; ++i)
+    assert(LoadBE32(mem.data(), kDev + D::kFetchConstants + 24 + 4 * i) == changed[i]);
+
   // Null texture clears low 2 bits of fetch[0], clears kTextures[1], stamps old kNewTex.
   ctx.r5.u64 = 0;
   StoreBE64(mem.data(), kDev + D::kGroupDirty1, 0);
@@ -174,11 +189,22 @@ void TestSetStreamSourceAndIndices() {
   assert(LoadBE64(mem.data(), kDev + D::kGroupDirty1) == 1ULL);
   assert(LoadBE64(mem.data(), kDev + D::kGroupDirty0) == 0x80000ULL);
 
+  StoreBE64(mem.data(), kDev + D::kGroupDirty1, 0);
+  assert(TryDirectSetStreamSource(ctx, mem.data()));
+  assert(LoadBE64(mem.data(), kDev + D::kGroupDirty1) == 0);
+  assert(LoadBE32(mem.data(), kVb + 8) == 0x42u);
+  StoreBE32(mem.data(), kVb + 28, 8192u);
+  assert(TryDirectSetStreamSource(ctx, mem.data()));
+  assert(LoadBE64(mem.data(), kDev + D::kGroupDirty1) == 1);
+  assert(LoadBE32(mem.data(), kDev + D::kFetchConstants + 4 * 191) == 7936u);
+
   // SetIndices
   ctx.r3.u64 = kDev;
   ctx.r4.u64 = kIb;
   assert(TryDirectSetIndices(ctx, mem.data()));
   assert(LoadBE32(mem.data(), kDev + D::kIndexBuffer) == kIb);
+  assert(TryDirectSetIndices(ctx, mem.data()));
+  assert(LoadBE32(mem.data(), kIb + 8) == 0x42u);
 }
 
 void TestConstantUploadGeneral() {
@@ -300,6 +326,26 @@ void TestDirectDrawAndGuards() {
   NoteTilingEnd();
   assert(TryDirectDraw(Call::kDrawIndexedVertices, ctx, mem.data()));
   assert(nd::g_last_draw.sync_shadow);
+}
+
+struct CollidingHash {
+  static inline int calls = 0;
+  size_t operator()(int) const { ++calls; return 3; }
+};
+
+void TestFlatCache() {
+  ShaderFlushCache<int, int, CollidingHash, 4> cache;
+  for (int i = 1; i <= 4; ++i) assert(cache.insert(i, i * 10));
+  assert(!cache.insert(5, 50) && !cache.find(5));
+  assert(!cache.insert(2, 99));
+  for (int i = 1; i <= 4; ++i) {
+    assert(*cache.find(i) == i * 10);
+    const int before = CollidingHash::calls;
+    assert(*cache.find(i) == i * 10 && CollidingHash::calls == before);
+  }
+  cache.clear();
+  assert(!cache.find(4) && !cache.find(1));
+  assert(cache.insert(4, 99) && *cache.find(4) == 99);
 }
 
 void TestShaderFlushCache() {
@@ -469,6 +515,7 @@ int main() {
   TestSetStreamSourceAndIndices();
   TestConstantUploadGeneral();
   TestDirectDrawAndGuards();
+  TestFlatCache();
   TestShaderFlushCache();
   std::puts("PASS d3d9-direct-test");
   return 0;

@@ -70,8 +70,7 @@ template <bool pixel>
   }
   ctx.r5.u64 = 16;
   ctx.r10.u64 = ctx.r3.u64 + offset + count * 16;
-  ctx.ctr.u64 = 0;
-  ctx.cr6.Compare<uint32_t>(ctx.r9.u32, 0, ctx.xer);
+  // Both generated setters keep CTR and CR6 local to the function.
   auto* mask = rex::memory::GuestPtr<volatile uint64_t*>(base, dev + dirty);
   ctx.r11.u64 = __builtin_bswap64(*mask) | ctx.r7.u64;
   *mask = __builtin_bswap64(ctx.r11.u64);

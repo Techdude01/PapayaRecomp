@@ -29,6 +29,11 @@ def main() -> int:
     ap.add_argument("targets", nargs="*", help="test targets or 'all' (default: 3 core metal tests)")
     ap.add_argument("--no-build", action="store_true", help="skip cmake build step")
     ap.add_argument("--verbose", action="store_true", help="show full build/test output")
+    ap.add_argument("--present-queue-bench", action="store_true",
+                    help="compare shared and dedicated queues in native_metal_backend_test")
+    for flag in ("--screen", "--width", "--height", "--modes", "--gpu-ms",
+                 "--target-ratio", "--target-hz", "--jitter-ms", "--hitch-ms", "--frames"):
+        ap.add_argument(flag, default=None, help=f"forward {flag}=VALUE to --present-queue-bench")
     args = ap.parse_args()
 
     if not args.targets:
@@ -64,11 +69,30 @@ def main() -> int:
                 continue
             t0 = time.monotonic()
             ev_dir = Path(tmpdir) / target
-            proc = subprocess.run([str(binary), str(ev_dir)], cwd=ROOT, capture_output=True, text=True)
+            bench = args.present_queue_bench and target == "native_metal_backend_test"
+            cmd = [str(binary), str(ev_dir)]
+            if bench:
+                cmd.append("--present-queue-bench")
+                for attr, flag in (
+                    ("screen", "--screen"),
+                    ("width", "--width"),
+                    ("height", "--height"),
+                    ("modes", "--modes"),
+                    ("gpu_ms", "--gpu-ms"),
+                    ("target_ratio", "--target-ratio"),
+                    ("target_hz", "--target-hz"),
+                    ("jitter_ms", "--jitter-ms"),
+                    ("hitch_ms", "--hitch-ms"),
+                    ("frames", "--frames"),
+                ):
+                    val = getattr(args, attr, None)
+                    if val is not None:
+                        cmd.append(f"{flag}={val}")
+            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
             dt = time.monotonic() - t0
             if proc.returncode == 0:
                 print(f"PASS {target} ({dt:.2f}s)")
-                if args.verbose and proc.stdout.strip():
+                if (args.verbose or bench) and proc.stdout.strip():
                     print(proc.stdout.strip())
             else:
                 print(f"FAIL {target} ({dt:.2f}s, exit={proc.returncode})")

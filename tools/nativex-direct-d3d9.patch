@@ -577,7 +577,7 @@ index 85bab56..5a401bc 100644
  
  struct SubmitRetirementInfo {
 diff --git a/src/state.cpp b/src/state.cpp
-index d5a7fcb..2d6cda6 100644
+index d5a7fcb..caf1e5a 100644
 --- a/src/state.cpp
 +++ b/src/state.cpp
 @@ -46,6 +46,7 @@ constexpr uint32_t kPixelConstantsDword = 4 * 256;
@@ -588,7 +588,23 @@ index d5a7fcb..2d6cda6 100644
  constexpr uint32_t kVgtDmaBase = 0x21FA;
  constexpr uint32_t kVgtDmaSize = 0x21FB;
  constexpr uint32_t kVgtDrawInitiator = 0x21FC;
-@@ -193,18 +194,26 @@ StateTracker::~StateTracker() = default;
+@@ -180,7 +181,14 @@ StateTracker::StateTracker(const Profile& profile)
+     uint32_t run = 0;
+     for (uint32_t i = 0; i <= g.count; ++i) {
+       if (i < g.count && !IsPacketRegister(g.first_register + i)) continue;
+-      if (i > run) shadow_runs_.push_back({g.first_register + run, g.offset + 4 * run, i - run});
++      if (i > run) {
++        // Decode the direct draw group once. 2000 spans two 128-word
++        // ranges. Runs outside 2000..23ff retain unconditional replay.
++        const uint32_t first = g.first_register + run;
++        const uint32_t group = first < 0x2000 || first >= 0x2400 ? 0x100u :
++                               first < 0x2100 ? 1u : 1u << ((first - 0x2000) >> 7);
++        shadow_runs_.push_back({first, g.offset + 4 * run, i - run, group});
++      }
+       run = i + 1;
+     }
+   }
+@@ -193,18 +201,26 @@ StateTracker::~StateTracker() = default;
  
  const uint32_t* StateTracker::values() const { return registers_->values; }
  
@@ -615,7 +631,7 @@ index d5a7fcb..2d6cda6 100644
    inline_begin_ = {};
  }
  
-@@ -214,6 +223,10 @@ void StateTracker::ScanPackets(const uint8_t* base, uint32_t begin, uint32_t end
+@@ -214,6 +230,10 @@ void StateTracker::ScanPackets(const uint8_t* base, uint32_t begin, uint32_t end
    diag::Scan& scan_diag = diag::scan();
    const bool diag_on = scan_diag.enabled.load(std::memory_order_relaxed);
    const uint8_t* window_mem = GuestPointer(base, begin);
@@ -626,7 +642,7 @@ index d5a7fcb..2d6cda6 100644
    auto read32 = [window_mem, begin](uint32_t addr) -> uint32_t {
      uint32_t v;
      std::memcpy(&v, window_mem + (addr - begin), sizeof(v));
-@@ -628,52 +641,16 @@ bool StateTracker::LastWrite(uint32_t reg, uint32_t& value) const {
+@@ -628,52 +648,16 @@ bool StateTracker::LastWrite(uint32_t reg, uint32_t& value) const {
    return false;
  }
  
@@ -679,16 +695,16 @@ index d5a7fcb..2d6cda6 100644
 +  const auto* words = reinterpret_cast<const uint32_t*>(source);
 +  if (GetProducerCapture().recording) [[unlikely]] {
 +    GetProducerCapture().OnShadow(first, words, count);
-   }
++  }
 +  if (compact_) {
 +    compact_->Capture(first, words, count);
 +    if (!audit_) return;
-+  }
+   }
 +  FilterShadow(record_, image_.get() + first, first, words, count);
  }
  
  void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t* base) {
-@@ -705,16 +682,7 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
+@@ -705,16 +689,7 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
    if (draw) {
      // The flush uploads the dirty float constant groups (4 vec4 each) from the shadow, before the program
      // flush loads the literals. Group g is bit 63 - g; consecutive groups go together.
@@ -706,7 +722,7 @@ index d5a7fcb..2d6cda6 100644
      // A fetch slot flushed from the shadow loses what packets wrote there before.
      if (fetch_dirty_slots && (fetch_overridden_[0] | fetch_overridden_[1] | fetch_overridden_[2])) {
        for (uint32_t m = fetch_dirty_slots; m;) {
-@@ -818,4 +786,138 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
+@@ -818,4 +793,131 @@ void StateTracker::Gather(const Pending& p, Call call, bool draw, const uint8_t*
    if (!keep_record_) record_.Clear();
  }
  
@@ -750,7 +766,7 @@ index d5a7fcb..2d6cda6 100644
 +  const uint8_t* device = GuestPointer(base, in.device);
 +  last_device_ = in.device;
 +
-+  SendDirectFloatConstants(in.device, in.vs_dirty, in.ps_dirty, base);
++  if (in.vs_dirty || in.ps_dirty) SendDirectFloatConstants(in.device, in.vs_dirty, in.ps_dirty, base);
 +
 +  if (in.has_shader_override) {
 +    programs_[0] = static_cast<const Program*>(in.vs_program);
@@ -815,17 +831,10 @@ index d5a7fcb..2d6cda6 100644
 +    const bool d2280 = (in.group1_dirty & 0xFFFFFFFC00000000ULL) != 0;
 +    const bool d2300 = (in.group2_dirty & 0x3FFFFFFFFFULL) != 0;
 +    const bool d2380 = (in.group2_dirty & (0xFFULL << 38)) != 0;
++    const uint32_t dirty = 0x100u | d2000 | (d2100 << 2) | (d2180 << 3) |
++                           (d2200 << 4) | (d2280 << 5) | (d2300 << 6) | (d2380 << 7);
 +    for (const ShadowRun& run : shadow_runs_) {
-+      bool send = true;
-+      const uint32_t r = run.first_register;
-+      if (r >= 0x2000u && r < 0x2100u) send = d2000;
-+      else if (r >= 0x2100u && r < 0x2180u) send = d2100;
-+      else if (r >= 0x2180u && r < 0x2200u) send = d2180;
-+      else if (r >= 0x2200u && r < 0x2280u) send = d2200;
-+      else if (r >= 0x2280u && r < 0x2300u) send = d2280;
-+      else if (r >= 0x2300u && r < 0x2380u) send = d2300;
-+      else if (r >= 0x2380u && r < 0x2400u) send = d2380;
-+      if (send) Send(run.first_register, device + run.offset, run.count);
++      if (dirty & run.direct_group) Send(run.first_register, device + run.offset, run.count);
 +    }
 +  }
 +  if (in.sync_shadow || (in.group2_dirty & (1ULL << 56)) != 0) {
@@ -846,7 +855,7 @@ index d5a7fcb..2d6cda6 100644
 +
  }  // namespace native_x_renderer
 diff --git a/src/state.h b/src/state.h
-index b8424a5..c1daeee 100644
+index b8424a5..eba7aa7 100644
 --- a/src/state.h
 +++ b/src/state.h
 @@ -29,12 +29,14 @@
@@ -930,6 +939,15 @@ index b8424a5..c1daeee 100644
      uint32_t big_endian = std::byteswap(value);
      if (image_[reg] == big_endian) return;
      image_[reg] = big_endian;
+@@ -233,7 +257,7 @@ class StateTracker {
+   // The register groups as runs of consecutive registers, without the registers the library writes only into
+   // the command buffer: what a draw copies from the shadow (D68).
+   struct ShadowRun {
+-    uint32_t first_register, offset, count;
++    uint32_t first_register, offset, count, direct_group;
+   };
+   std::vector<ShadowRun> shadow_runs_;
+   std::array<uint64_t, 3> fetch_overridden_{};
 @@ -241,6 +265,8 @@ class StateTracker {
    // The register file the records have built so far, big-endian: compared with the shadow as it is (D73).
    std::unique_ptr<uint32_t[]> image_;
@@ -939,3 +957,459 @@ index b8424a5..c1daeee 100644
    bool apply_locally_ = false;
    bool keep_record_ = true;
    std::array<const Program*, 2> programs_{};
+diff --git a/src/producer_capture.h b/src/producer_capture.h
+new file mode 100644
+index 0000000..00f5e42
+--- /dev/null
++++ b/src/producer_capture.h
+@@ -0,0 +1,450 @@
++// NativeXRenderer - binary capture & reader for real Main XThread producer workloads (NXPC v1).
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace native_x_renderer {
++
++namespace producer_capture {
++
++inline constexpr char kMagic[4] = {'N', 'X', 'P', 'C'};
++inline constexpr uint32_t kVersion = 1;
++inline constexpr uint32_t kRegisterCount = 0x5003;
++
++enum class RecordTag : uint8_t {
++  kWindowBegin = 1,
++  kOpShadow = 2,
++  kOpValue = 3,
++  kOpPacketWindow = 4,
++  kOpTake = 5,
++  kOpFrameEnd = 6,
++  kWindowEnd = 7,
++};
++
++enum PacketFlags : uint8_t {
++  kFlagSkipConstants = 1u << 0,
++  kFlagDirectWrites = 1u << 1,
++  kFlagDraw = 1u << 2,
++};
++
++struct WindowSpec {
++  uint32_t start_frame = 0;
++  uint32_t target_frames = 0;
++  uint32_t min_draws = 0;
++  uint32_t max_draws = 0xFFFFFFFFu;
++};
++
++class ProducerCapture {
++ public:
++  bool enabled = false;
++  bool recording = false;
++
++  ProducerCapture() {
++    const char* path = std::getenv("COSMIC_PRODUCER_CAPTURE");
++    if (!path || !*path) return;
++    output_path_ = path;
++    windows_ = ParseWindows(std::getenv("COSMIC_PRODUCER_CAPTURE_WINDOWS"));
++    if (windows_.empty()) return;
++    buffer_.reserve(kFlushThreshold + 65536);
++    enabled = true;
++  }
++
++  ~ProducerCapture() { Close(); }
++
++  void OnShadow(uint32_t first, const uint32_t* words, uint32_t count) {
++    if (!recording || !count) return;
++    AppendU8(uint8_t(RecordTag::kOpShadow));
++    AppendU16(uint16_t(first));
++    AppendU16(uint16_t(count));
++    AppendBytes(words, size_t(count) * sizeof(uint32_t));
++    MaybeFlush();
++  }
++
++  void OnValue(uint32_t reg, uint32_t value) {
++    if (!recording) return;
++    AppendU8(uint8_t(RecordTag::kOpValue));
++    AppendU16(uint16_t(reg));
++    AppendU16(0);
++    AppendU32(value);
++    MaybeFlush();
++  }
++
++  void OnPacketWindow(uint32_t begin_addr, const uint8_t* bytes, uint32_t byte_len,
++                      bool skip_constants, bool direct_writes, bool draw) {
++    if (!recording || !byte_len) return;
++    uint8_t flags = 0;
++    if (skip_constants) flags |= kFlagSkipConstants;
++    if (direct_writes) flags |= kFlagDirectWrites;
++    if (draw) flags |= kFlagDraw;
++    AppendU8(uint8_t(RecordTag::kOpPacketWindow));
++    AppendU32(begin_addr);
++    AppendU32(byte_len);
++    AppendU8(flags);
++    AppendU8(0);
++    AppendU16(0);
++    AppendBytes(bytes, byte_len);
++    MaybeFlush();
++  }
++
++  void OnTake(bool is_present) {
++    if (!is_present) ++frame_draws_;
++    if (!recording) return;
++    AppendU8(uint8_t(RecordTag::kOpTake));
++    AppendU8(is_present ? 1 : 0);
++    AppendU16(0);
++    MaybeFlush();
++  }
++
++  void OnPresentBoundary(const uint32_t* shadow_image, size_t reg_count) {
++    if (!enabled) return;
++    if (recording) {
++      AppendU8(uint8_t(RecordTag::kOpFrameEnd));
++      AppendU32(frame_);
++      AppendU32(frame_draws_);
++      ++frames_in_window_;
++      draws_in_window_ += frame_draws_;
++      if (frames_in_window_ >= windows_[window_index_].target_frames) {
++        AppendU8(uint8_t(RecordTag::kWindowEnd));
++        AppendU32(uint32_t(window_index_));
++        AppendU32(frames_in_window_);
++        AppendU32(draws_in_window_);
++        Flush();
++        std::fprintf(stderr, "[PRODUCER_CAPTURE] window=%zu done frames=%u draws=%u path=%s\n",
++                     window_index_, frames_in_window_, draws_in_window_, output_path_.c_str());
++        recording = false;
++        matched_streak_ = 0;
++        ++window_index_;
++        if (window_index_ >= windows_.size()) {
++          Close();
++          enabled = false;
++        }
++      }
++    }
++    const uint32_t completed_draws = frame_draws_;
++    ++frame_;
++    frame_draws_ = 0;
++    if (enabled && !recording && window_index_ < windows_.size()) {
++      const auto& w = windows_[window_index_];
++      if (frame_ >= w.start_frame && completed_draws >= w.min_draws &&
++          completed_draws <= w.max_draws) {
++        if (w.min_draws == 0 || ++matched_streak_ >= 2) {
++          matched_streak_ = 0;
++          BeginWindow(shadow_image, reg_count);
++        }
++      } else {
++        matched_streak_ = 0;
++      }
++    }
++  }
++
++ private:
++  static constexpr size_t kFlushThreshold = 1024 * 1024;
++
++  static std::vector<WindowSpec> ParseWindows(const char* env) {
++    const std::string spec =
++        (env && *env) ? env : "5500:10:1450:1620,5500:10:1700:5000";
++    std::vector<WindowSpec> out;
++    size_t pos = 0;
++    while (pos < spec.size()) {
++      size_t comma = spec.find(',', pos);
++      if (comma == std::string::npos) comma = spec.size();
++      std::string item = spec.substr(pos, comma - pos);
++      std::vector<uint32_t> fields;
++      size_t fpos = 0;
++      while (fpos < item.size()) {
++        size_t colon = item.find(':', fpos);
++        if (colon == std::string::npos) colon = item.size();
++        fields.push_back(uint32_t(std::strtoul(item.substr(fpos, colon - fpos).c_str(), nullptr, 10)));
++        if (colon == item.size()) break;
++        fpos = colon + 1;
++      }
++      if (fields.size() >= 2 && fields[1] > 0) {
++        WindowSpec w;
++        w.start_frame = fields[0];
++        w.target_frames = fields[1];
++        if (fields.size() >= 3) w.min_draws = fields[2];
++        if (fields.size() >= 4) w.max_draws = fields[3];
++        out.push_back(w);
++      }
++      pos = comma + 1;
++    }
++    return out;
++  }
++
++  void BeginWindow(const uint32_t* shadow_image, size_t reg_count) {
++    if (!file_) {
++      std::error_code ec;
++      std::filesystem::path p(output_path_);
++      if (!p.parent_path().empty()) std::filesystem::create_directories(p.parent_path(), ec);
++      file_ = std::fopen(output_path_.c_str(), "wb");
++      if (!file_) {
++        enabled = false;
++        return;
++      }
++      AppendBytes(kMagic, sizeof(kMagic));
++      AppendU32(kVersion);
++      AppendU32(uint32_t(reg_count));
++    }
++    frames_in_window_ = 0;
++    draws_in_window_ = 0;
++    AppendU8(uint8_t(RecordTag::kWindowBegin));
++    AppendU32(uint32_t(window_index_));
++    AppendU32(frame_);
++    AppendU32(windows_[window_index_].target_frames);
++    AppendBytes(shadow_image, reg_count * sizeof(uint32_t));
++    std::fprintf(stderr, "[PRODUCER_CAPTURE] window=%zu start frame=%u target=%u\n",
++                 window_index_, frame_, windows_[window_index_].target_frames);
++    recording = true;
++    MaybeFlush();
++  }
++
++  void AppendU8(uint8_t v) { buffer_.push_back(v); }
++  void AppendU16(uint16_t v) { AppendBytes(&v, sizeof(v)); }
++  void AppendU32(uint32_t v) { AppendBytes(&v, sizeof(v)); }
++  void AppendBytes(const void* data, size_t bytes) {
++    const auto* p = static_cast<const uint8_t*>(data);
++    buffer_.insert(buffer_.end(), p, p + bytes);
++  }
++  void MaybeFlush() {
++    if (buffer_.size() >= kFlushThreshold) Flush();
++  }
++  void Flush() {
++    if (file_ && !buffer_.empty()) {
++      std::fwrite(buffer_.data(), 1, buffer_.size(), file_);
++      buffer_.clear();
++    }
++  }
++  void Close() {
++    Flush();
++    if (file_) {
++      std::fclose(file_);
++      file_ = nullptr;
++    }
++  }
++
++  std::string output_path_;
++  std::vector<WindowSpec> windows_;
++  size_t window_index_ = 0;
++  uint32_t frame_ = 0;
++  uint32_t frame_draws_ = 0;
++  uint32_t frames_in_window_ = 0;
++  uint32_t draws_in_window_ = 0;
++  uint32_t matched_streak_ = 0;
++  std::vector<uint8_t> buffer_;
++  std::FILE* file_ = nullptr;
++};
++
++// --- Offline Reader Structures ---
++
++struct CapturedOp {
++  enum Kind : uint8_t { kShadow = 0, kValue = 1, kTake = 2 };
++  Kind kind = kShadow;
++  uint8_t is_present = 0;
++  uint16_t reg = 0;    // first or reg
++  uint32_t param = 0;  // count (for kShadow -> offset in shadow_words) or value (for kValue)
++  uint32_t offset = 0; // word offset into CapturedWindow::shadow_words
++};
++
++struct CapturedPacketWindow {
++  uint32_t begin_addr = 0;
++  uint32_t byte_len = 0;
++  uint8_t flags = 0;
++  uint32_t data_offset = 0;  // byte offset into CapturedWindow::packet_bytes
++};
++
++struct CapturedFrame {
++  uint32_t frame_index = 0;
++  uint32_t draws = 0;
++  uint32_t op_begin = 0;
++  uint32_t op_end = 0;
++  uint32_t pkt_begin = 0;
++  uint32_t pkt_end = 0;
++};
++
++struct CapturedWindow {
++  uint32_t window_id = 0;
++  uint32_t start_frame = 0;
++  uint32_t target_frames = 0;
++  uint32_t frames_captured = 0;
++  uint32_t draws_captured = 0;
++  std::vector<uint32_t> initial_image;
++  std::vector<uint32_t> shadow_words;
++  std::vector<CapturedOp> ops;
++  std::vector<uint8_t> packet_bytes;
++  std::vector<CapturedPacketWindow> packet_windows;
++  std::vector<CapturedFrame> frames;
++};
++
++inline bool LoadProducerCapture(const std::filesystem::path& path,
++                                std::vector<CapturedWindow>& out_windows, std::string& error) {
++  out_windows.clear();
++  std::FILE* f = std::fopen(path.c_str(), "rb");
++  if (!f) {
++    error = "failed to open " + path.string();
++    return false;
++  }
++  std::fseek(f, 0, SEEK_END);
++  long sz = std::ftell(f);
++  std::fseek(f, 0, SEEK_SET);
++  if (sz < 12) {
++    std::fclose(f);
++    error = "capture file too small";
++    return false;
++  }
++  std::vector<uint8_t> raw(static_cast<size_t>(sz));
++  if (std::fread(raw.data(), 1, raw.size(), f) != raw.size()) {
++    std::fclose(f);
++    error = "failed to read full capture file";
++    return false;
++  }
++  std::fclose(f);
++
++  size_t cur = 0;
++  auto read_bytes = [&](void* dst, size_t n) -> bool {
++    if (cur + n > raw.size()) return false;
++    std::memcpy(dst, raw.data() + cur, n);
++    cur += n;
++    return true;
++  };
++  auto read_u8 = [&](uint8_t& v) { return read_bytes(&v, 1); };
++  auto read_u16 = [&](uint16_t& v) { return read_bytes(&v, 2); };
++  auto read_u32 = [&](uint32_t& v) { return read_bytes(&v, 4); };
++
++  char magic[4]{};
++  uint32_t version = 0, reg_count = 0;
++  if (!read_bytes(magic, 4) || std::memcmp(magic, kMagic, 4) != 0 || !read_u32(version) ||
++      version != kVersion || !read_u32(reg_count) || reg_count != kRegisterCount) {
++    error = "invalid NXPC header";
++    return false;
++  }
++
++  CapturedWindow* active = nullptr;
++  uint32_t frame_op_begin = 0;
++  uint32_t frame_pkt_begin = 0;
++
++  while (cur < raw.size()) {
++    uint8_t tag_raw = 0;
++    if (!read_u8(tag_raw)) break;
++    switch (RecordTag(tag_raw)) {
++      case RecordTag::kWindowBegin: {
++        out_windows.emplace_back();
++        active = &out_windows.back();
++        if (!read_u32(active->window_id) || !read_u32(active->start_frame) ||
++            !read_u32(active->target_frames)) {
++          error = "truncated kWindowBegin";
++          return false;
++        }
++        active->initial_image.resize(reg_count);
++        if (!read_bytes(active->initial_image.data(), reg_count * sizeof(uint32_t))) {
++          error = "truncated initial_image";
++          return false;
++        }
++        frame_op_begin = 0;
++        frame_pkt_begin = 0;
++        break;
++      }
++      case RecordTag::kOpShadow: {
++        uint16_t first = 0, count = 0;
++        if (!active || !read_u16(first) || !read_u16(count)) {
++          error = "truncated kOpShadow";
++          return false;
++        }
++        uint32_t off = uint32_t(active->shadow_words.size());
++        active->shadow_words.resize(off + count);
++        if (!read_bytes(active->shadow_words.data() + off, size_t(count) * sizeof(uint32_t))) {
++          error = "truncated kOpShadow payload";
++          return false;
++        }
++        active->ops.push_back({CapturedOp::kShadow, 0, first, count, off});
++        break;
++      }
++      case RecordTag::kOpValue: {
++        uint16_t reg = 0, pad = 0;
++        uint32_t val = 0;
++        if (!active || !read_u16(reg) || !read_u16(pad) || !read_u32(val)) {
++          error = "truncated kOpValue";
++          return false;
++        }
++        active->ops.push_back({CapturedOp::kValue, 0, reg, val, 0});
++        break;
++      }
++      case RecordTag::kOpPacketWindow: {
++        uint32_t begin_addr = 0, byte_len = 0;
++        uint8_t flags = 0, pad8 = 0;
++        uint16_t pad16 = 0;
++        if (!active || !read_u32(begin_addr) || !read_u32(byte_len) || !read_u8(flags) ||
++            !read_u8(pad8) || !read_u16(pad16)) {
++          error = "truncated kOpPacketWindow";
++          return false;
++        }
++        uint32_t off = uint32_t(active->packet_bytes.size());
++        active->packet_bytes.resize(off + byte_len);
++        if (!read_bytes(active->packet_bytes.data() + off, byte_len)) {
++          error = "truncated kOpPacketWindow bytes";
++          return false;
++        }
++        active->packet_windows.push_back({begin_addr, byte_len, flags, off});
++        break;
++      }
++      case RecordTag::kOpTake: {
++        uint8_t is_present = 0;
++        uint16_t pad = 0;
++        if (!active || !read_u8(is_present) || !read_u16(pad)) {
++          error = "truncated kOpTake";
++          return false;
++        }
++        active->ops.push_back({CapturedOp::kTake, is_present, 0, 0, 0});
++        break;
++      }
++      case RecordTag::kOpFrameEnd: {
++        uint32_t fi = 0, draws = 0;
++        if (!active || !read_u32(fi) || !read_u32(draws)) {
++          error = "truncated kOpFrameEnd";
++          return false;
++        }
++        uint32_t op_end = uint32_t(active->ops.size());
++        uint32_t pkt_end = uint32_t(active->packet_windows.size());
++        active->frames.push_back({fi, draws, frame_op_begin, op_end, frame_pkt_begin, pkt_end});
++        frame_op_begin = op_end;
++        frame_pkt_begin = pkt_end;
++        break;
++      }
++      case RecordTag::kWindowEnd: {
++        uint32_t wid = 0, fc = 0, dc = 0;
++        if (!active || !read_u32(wid) || !read_u32(fc) || !read_u32(dc)) {
++          error = "truncated kWindowEnd";
++          return false;
++        }
++        active->frames_captured = fc;
++        active->draws_captured = dc;
++        active = nullptr;
++        break;
++      }
++      default:
++        error = "unknown NXPC record tag";
++        return false;
++    }
++  }
++  if (out_windows.empty()) {
++    error = "no captured windows found";
++    return false;
++  }
++  return true;
++}
++
++}  // namespace producer_capture
++
++inline producer_capture::ProducerCapture& GetProducerCapture() {
++  static producer_capture::ProducerCapture instance;
++  return instance;
++}
++
++}  // namespace native_x_renderer
