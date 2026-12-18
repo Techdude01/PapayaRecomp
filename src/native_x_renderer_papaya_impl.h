@@ -6,6 +6,7 @@
 #include "native_metal_fence.h"
 
 #include <rex/logging/log_category.h>
+#include <rex/kernel/object/kernel_thread.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
@@ -1060,6 +1061,12 @@ REX_EXTERN(PAPAYA_IMP_SUB(PAPAYA_ADDR_FENCE_POLL));
 REX_HOOK_RAW(PAPAYA_SUB(PAPAYA_ADDR_FENCE_POLL)) {
   if (ctx.lr == PAPAYA_FENCE_POLL_RETURN && ::native_x_renderer::detail::g_hooks_active &&
       cosmic::metal::GetNativeMetalSettings().standalone.Get()) {
+    // ReleaseTitleHandles closes the executor before the SDK stops guest
+    // threads. A pending fence may never advance. Raw hooks lack the stop
+    // check in GuestToHostThunk, so honor it here on the verified retry edge.
+    if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
+      rex::kernel::KernelThread::CheckStop();
+    }
     const uint32_t dev = g_fence_wait_dev ? g_fence_wait_dev : ctx.r31.u32;
     const uint32_t target = g_fence_wait_target ? g_fence_wait_target : ctx.r30.u32;
     const uint32_t wb = ReadGuestU32(base, dev + Ben10DeviceOffsets::kWriteBackBlock);
