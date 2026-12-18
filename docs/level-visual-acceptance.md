@@ -48,4 +48,10 @@ When accepting a performance or visual change:
 2. Append the commit/date, trace, settings, matched `interval_ms` / `displayed_fps` delta, and capture summary here.
 
 - **2026-12-13 (`elide_resolve_clear_materialization=true`, `metal-native-1440p-standalone` @ 4K `scale=3`, `out/run-inputs/amazon/input.trace`):** Accepted across two alternating pairs (`ee6715`/`ec754d` and `66c900`/`57f03c`): `-0.073 ms` (`+0.8` heavy FPS) and `-0.464 ms` (`+4.2` heavy FPS), mean `-0.269 ms` (`+2.5` heavy FPS), `-1.106 ms` GPU envelope; GPU census (`404a41` vs `9e5e4d`) confirmed `materialized_clears` `6 -> 0` and encoders `22 -> 16` on frame `4500`. Visual sanity verified via `out/ab-compare/resolve-clear-elision/` frame `4500` captures.
+- **2026-12-18 (Papaya `v1.2.0`, commit `c685044`, 180 Hz cap, all 4 fast-path flags on by default, `2560×1440` window):**
+  - Heavy `amazon/input.trace` (`max_draws = 1,512`, `draws >= 1400` bucket):
+    - **720p (`scale=1`, `4bb992`):** `5.42 ms` (`184.6 FPS` guest / `179.0 FPS` displayed, `1.45 ms` GPU med); full replay `6.30 ms` (`158.7 FPS`).
+    - **1440p (`scale=2`, `a4530c`):** `5.40 ms` (`185.1 FPS` guest / `180.0 FPS` displayed, `4.72 ms` GPU med); full replay `6.27 ms` (`159.6 FPS`).
+    - **4K (`scale=3`, `ae1ef3`):** `9.81 ms` (`101.9 FPS` guest / `100.6 FPS` displayed, `14.43 ms` GPU med); full replay `7.75 ms` (`129.1 FPS`).
+  - Normal `ben-face-rotate/input.trace` (`max_draws = 536`): **720p** (`a43d08`) `180.0` displayed (`1.17 ms` GPU med), **1440p** (`a67ea1`) `177.0` displayed (`3.06 ms` GPU med), **4K** (`822554`) `177.9` displayed (`4.90 ms` GPU med).
 
