@@ -31,11 +31,6 @@ BETA_GAMES=0
 if [[ -f "$BUILD/CMakeCache.txt" ]] && grep -q '^PAPAYA_ENABLE_BETA_GAMES:BOOL=ON$' "$BUILD/CMakeCache.txt"; then
   BETA_GAMES=1
 fi
-if [[ "$DEV" != "1" && "$BETA_GAMES" == "1" ]]; then
-  echo "error: $BUILD was configured with PAPAYA_ENABLE_BETA_GAMES=ON, but PAPAYA_DEV!=1." >&2
-  echo "Reconfigure with -DPAPAYA_ENABLE_BETA_GAMES=OFF for a Release build, or pass PAPAYA_DEV=1." >&2
-  exit 1
-fi
 
 rm -rf "$APP"
 mkdir -p "$MACOS" "$RESOURCES" "$MACOS/logs"

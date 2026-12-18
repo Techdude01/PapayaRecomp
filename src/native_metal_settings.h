@@ -58,20 +58,20 @@ class NativeMetalSettings final : public rex::SettingOwner {
   // --- [App / Perf Plumbing] (internal Metal submission/memory/resolve optimizations) ---
   REX_SETTING(rex::u32, pacing_depth, 3,
               "[Perf] Maximum presentation command buffers in flight before AcquirePacing blocks (1..3)");
-  REX_SETTING(bool, separate_present_queue, false,
-              "[Experimental] Present async snapshots on a dedicated Metal command queue");
+  REX_SETTING(bool, separate_present_queue, true,
+              "[Perf] Present async snapshots on a dedicated Metal command queue");
   REX_SETTING(bool, private_guest_textures, true,
               "[Perf] Upload static guest textures into MTLStorageModePrivate memory");
   REX_SETTING(bool, trust_dxt_write_watch, true,
               "[Perf] Trust physical memory write-watch invalidation for DXT textures");
-  REX_SETTING(bool, direct_shader_upload, false,
+  REX_SETTING(bool, direct_shader_upload, true,
               "[Perf] Fuse aligned Cosmic single-stage and dual-stage shader constant uploads");
   REX_SETTING(bool, vertex_write_watch_shadow, false,
               "[Diagnostic] Compare vertex write-watch predictions against ring bytes");
   REX_SETTING(bool, vertex_write_watch_fast_path, false,
               "[Diagnostic] Reuse watched vertex uploads without comparing clean bytes");
-  REX_SETTING(bool, direct_state_cache, false,
-              "[Experimental] Cache static vertex/index buffers in write-watched slabs and skip unchanged draw state/constants via dirty-register tracking");
+  REX_SETTING(bool, direct_state_cache, true,
+              "[Perf] Cache static vertex/index buffers in write-watched slabs and skip unchanged draw state/constants via dirty-register tracking");
   REX_SETTING(bool, memory_optimizations, false,
               "[Perf] Test bounded resolve offset caching, indexed memory ownership, and lean depth uploads");
   REX_SETTING(bool, compact_resolves, true,

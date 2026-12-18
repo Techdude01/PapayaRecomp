@@ -22,5 +22,7 @@ Everything you need to run, build, test, and understand Papaya (`PapayaRecomp`).
 - [Architecture](ARCHITECTURE.md) — PowerPC-to-arm64 static recompilation and runtime pipeline
 - [Multi-Game Layout](PAPAYA-MULTI-GAME.md) — How Papaya shares the ReXGlue + Native Metal stack across titles
 - [Native Metal & Settings Map](NATIVE-METAL-MAP.md) — Quick index of renderer files and launcher settings wiring
+- [Direct D3D9 Oracle & Bypass](D3D9-ORACLE.md) — Experimental Phase 0–2 direct D3D9 intercept and parity verifier
+- [Tools Index](../tools/README.md) — Operational CLIs, harnesses, unit tests, `uv` usage, and NativeX patches
 - [Runtime Dependencies](dependencies.md) — Pinned libraries, frameworks, and distribution posture
 - [ReXGlue SDK Pin](rexglue-pin.md) — Details on the pinned `v0.11.0-cosmicr` submodule branch

@@ -51,6 +51,7 @@ add_custom_command(TARGET cosmic_destruct_codegen POST_BUILD
 # Sources
 set(COSMICDESTRUCT_SOURCES
     src/main.cpp
+    src/cosmic_destruct_app.cpp
     src/high_fps_fixes.cpp
     src/native_x_renderer_ben10.cpp
 )
@@ -86,7 +87,7 @@ if(APPLE)
     include(cmake/metal-live.cmake)
     target_sources(cosmic_metal_shader PRIVATE src/native_metal_depth_resolve.mm)
     set_source_files_properties(src/native_metal_depth_resolve.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc" SKIP_PRECOMPILE_HEADERS ON)
-    add_library(cosmic_native_metal STATIC src/d3d9_direct.cpp src/d3d9_oracle.cpp src/native_metal_backend.mm src/native_metal_guest.mm src/native_metal_oracle.mm src/native_metal_color_ops.mm src/native_metal_present.cpp src/native_metal_classifier.mm src/macos_keyboard_ui.mm)
+    add_library(cosmic_native_metal STATIC src/d3d9_direct.cpp src/d3d9_oracle.cpp src/native_metal_backend.mm src/native_metal_guest.mm src/native_metal_guest_helpers.mm src/native_metal_oracle.mm src/native_metal_color_ops.mm src/native_metal_present.cpp src/native_metal_classifier.mm src/macos_keyboard_ui.mm)
     target_include_directories(cosmic_native_metal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(cosmic_native_metal PRIVATE -fobjc-arc)
     target_include_directories(cosmic_native_metal PRIVATE
@@ -318,7 +319,8 @@ target_link_libraries(cosmic_save_history PRIVATE rex::sdk)
 target_link_libraries(cosmic_destruct PRIVATE cosmic_settings_runtime cosmic_save_history)
 include(cmake/game-manifest.cmake)
 add_library(cosmic_launcher STATIC src/launcher_model.cpp src/launcher_view.cpp
-    src/game_validation.cpp src/launcher_host.cpp src/launcher_platform.mm src/launcher_webview.mm)
+    src/game_validation.cpp src/launcher_host.cpp src/launcher_platform.mm
+    src/launcher_hd_scan.cpp src/launcher_webview.mm)
 target_include_directories(cosmic_launcher PUBLIC "${CMAKE_CURRENT_LIST_DIR}/src" PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/launcher-generated" "${REXSDK_DIR}/thirdparty/imgui"
     "${REXSDK_DIR}/thirdparty/inja/third_party/include")
@@ -454,7 +456,7 @@ endif()
 
 # Optional dev/beta Papaya targets (disabled in Release builds by default).
 # Pass -DPAPAYA_ENABLE_BETA_GAMES=ON to build and expose beta titles (e.g. Vilgax Attacks).
-option(PAPAYA_ENABLE_BETA_GAMES "Build and expose experimental/beta games in Papaya (dev builds only)" OFF)
+option(PAPAYA_ENABLE_BETA_GAMES "Build and expose experimental/beta games in Papaya (marked Beta in launcher)" ON)
 set(PAPAYA_VILGAX_GAME_DIR "${CMAKE_CURRENT_LIST_DIR}/game_vilgax" CACHE PATH
     "Optional folder containing Vilgax Attacks default.xex and asset folders")
 if(PAPAYA_ENABLE_BETA_GAMES AND
@@ -469,9 +471,9 @@ if(PAPAYA_ENABLE_BETA_GAMES AND
         OUTPUT_DIR generated/vilgax_attacks
         MANIFEST "${CMAKE_CURRENT_LIST_DIR}/codegen/vilgax_attacks_manifest.toml")
     if(WIN32)
-        add_executable(vilgax_attacks WIN32 src/vilgax_main.cpp src/native_x_renderer_vilgax.cpp)
+        add_executable(vilgax_attacks WIN32 src/vilgax_main.cpp src/cosmic_destruct_app.cpp src/native_x_renderer_vilgax.cpp)
     else()
-        add_executable(vilgax_attacks src/vilgax_main.cpp src/native_x_renderer_vilgax.cpp)
+        add_executable(vilgax_attacks src/vilgax_main.cpp src/cosmic_destruct_app.cpp src/native_x_renderer_vilgax.cpp)
     endif()
     rexglue_setup_target(vilgax_attacks)
     target_link_libraries(vilgax_attacks PRIVATE

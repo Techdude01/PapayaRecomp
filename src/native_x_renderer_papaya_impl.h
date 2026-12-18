@@ -190,7 +190,9 @@ void PAPAYA_NXR_PRINT_TELEM_FN() {
   REXLOG_INFO("  Swap/Flush            (0x82486A88): {}", g_telemetry.swap.load());
   REXLOG_INFO("  Present               (0x8248B2F0): {}", g_telemetry.present.load());
   REXLOG_INFO("=========================================");
+#ifdef PAPAYA_PRINT_DIRECT_STATS
   PAPAYA_PRINT_DIRECT_STATS();
+#endif
 }
 
 }  // namespace PAPAYA_NXR_NAMESPACE

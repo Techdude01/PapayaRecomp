@@ -1,4 +1,5 @@
 #include "native_metal_guest.h"
+#include "native_metal_guest_helpers.h"
 #include "native_metal_backend.h"
 #include "native_metal_scale.h"
 #include "native_metal_submission.h"
@@ -46,152 +47,6 @@ namespace xenos = rex::xenos;
 using native_x_renderer::Command;
 using native_x_renderer::GuestSurface;
 
-namespace {
-
-enum ScalarDirtyBit : uint8_t {
-  kDirtyVp = 1u << 0,
-  kDirtyPso = 1u << 1,
-  kDirtyDss = 1u << 2,
-  kDirtyRaster = 1u << 3,
-  kDirtySys = 1u << 4,
-};
-
-consteval std::array<uint8_t, 0x400> BuildScalarDirtyMask() {
-  std::array<uint8_t, 0x400> m{};
-  auto mark = [&](rex::xenos::Register reg, uint8_t bits) {
-    const uint32_t idx = std::to_underlying(reg) - 0x2000u;
-    if (idx < m.size()) m[idx] |= bits;
-  };
-  using R = rex::xenos::Register;
-  mark(R::PA_CL_VPORT_XSCALE, kDirtyVp);
-  mark(R::PA_CL_VPORT_XOFFSET, kDirtyVp);
-  mark(R::PA_CL_VPORT_YSCALE, kDirtyVp);
-  mark(R::PA_CL_VPORT_YOFFSET, kDirtyVp);
-  mark(R::PA_CL_VPORT_ZSCALE, kDirtyVp);
-  mark(R::PA_CL_VPORT_ZOFFSET, kDirtyVp);
-  mark(R::PA_CL_VTE_CNTL, kDirtyVp | kDirtySys);
-  mark(R::PA_SC_WINDOW_OFFSET, kDirtyVp);
-  mark(R::PA_SC_WINDOW_SCISSOR_TL, kDirtyVp);
-  mark(R::PA_SC_WINDOW_SCISSOR_BR, kDirtyVp);
-  mark(R::PA_SC_SCREEN_SCISSOR_TL, kDirtyVp);
-  mark(R::PA_SC_SCREEN_SCISSOR_BR, kDirtyVp);
-  mark(R::PA_CL_CLIP_CNTL, kDirtyVp | kDirtySys);
-  mark(R::PA_SU_VTX_CNTL, kDirtyVp);
-  mark(R::RB_DEPTH_INFO, kDirtyVp | kDirtySys);
-  mark(R::PA_SU_SC_MODE_CNTL, kDirtyVp | kDirtyRaster | kDirtySys);
-  mark(R::RB_SURFACE_INFO, kDirtyVp | kDirtyPso | kDirtySys);
-  mark(R::RB_MODECONTROL, kDirtyVp | kDirtyPso | kDirtyDss);
-  mark(R::RB_DEPTHCONTROL, kDirtyVp | kDirtyDss);
-  mark(R::RB_COLOR_MASK, kDirtyPso);
-  mark(R::RB_BLENDCONTROL0, kDirtyPso);
-  mark(R::RB_COLORCONTROL, kDirtyPso | kDirtySys);
-  mark(R::RB_ALPHA_REF, kDirtySys);
-  mark(R::VGT_INDX_OFFSET, kDirtySys);
-  mark(R::VGT_MIN_VTX_INDX, kDirtySys);
-  mark(R::VGT_MAX_VTX_INDX, kDirtySys);
-  mark(R::PA_SU_POINT_MINMAX, kDirtySys);
-  mark(R::PA_SU_POINT_SIZE, kDirtySys);
-  mark(R::RB_COLOR_INFO, kDirtySys);
-  mark(R::RB_COLOR1_INFO, kDirtySys);
-  mark(R::RB_COLOR2_INFO, kDirtySys);
-  mark(R::RB_COLOR3_INFO, kDirtySys);
-  const uint32_t ucp_base = std::to_underlying(R::PA_CL_UCP_0_X) - 0x2000u;
-  for (uint32_t i = 0; i < 24; ++i) {
-    if (ucp_base + i < m.size()) m[ucp_base + i] |= kDirtySys;
-  }
-  mark(R::RB_STENCILREFMASK, kDirtyDss);
-  mark(R::RB_STENCILREFMASK_BF, kDirtyDss);
-  mark(R::RB_BLEND_RED, kDirtyRaster);
-  mark(R::RB_BLEND_GREEN, kDirtyRaster);
-  mark(R::RB_BLEND_BLUE, kDirtyRaster);
-  mark(R::RB_BLEND_ALPHA, kDirtyRaster);
-  mark(R::PA_SU_POLY_OFFSET_FRONT_SCALE, kDirtyRaster);
-  mark(R::PA_SU_POLY_OFFSET_FRONT_OFFSET, kDirtyRaster);
-  return m;
-}
-
-inline void MarkRegisterRangeDirty(uint32_t first, uint32_t count,
-                                   SubmissionBatch::RegisterDirtyState& dirty,
-                                   SubmissionBatch::EncoderState& es) {
-  static constexpr auto kScalarDirtyMask = BuildScalarDirtyMask();
-  if (!count) return;
-  const uint32_t end = first + count;
-  if (first < 0x4400u && end > 0x4000u) {
-    const uint32_t lo = std::max(first, 0x4000u) - 0x4000u;
-    const uint32_t hi = std::min(end, 0x4400u) - 0x4000u;
-    const uint32_t b0 = lo >> 4;
-    const uint32_t b1 = (hi - 1u) >> 4;
-    es.vs_dirty_blocks |= ((~uint64_t{0} >> (63u - (b1 - b0))) << b0);
-  }
-  if (first < 0x4800u && end > 0x4400u) {
-    const uint32_t lo = std::max(first, 0x4400u) - 0x4400u;
-    const uint32_t hi = std::min(end, 0x4800u) - 0x4400u;
-    const uint32_t b0 = lo >> 4;
-    const uint32_t b1 = (hi - 1u) >> 4;
-    es.ps_dirty_blocks |= ((~uint64_t{0} >> (63u - (b1 - b0))) << b0);
-  }
-  if (first < 0x48C0u && end > 0x4800u) {
-    const uint32_t s0 = (std::max(first, 0x4800u) - 0x4800u) / 6u;
-    const uint32_t s1 = (std::min(end, 0x48C0u) - 0x4800u - 1u) / 6u;
-    for (uint32_t s = s0; s <= s1; ++s) ++dirty.fetch_slot_gen[s];
-    ++dirty.fetch_all_gen;
-  }
-  if (first < 0x4928u && end > 0x4900u) {
-    ++dirty.bool_loop_gen;
-  }
-  if (first < 0x2400u && end > 0x2000u) {
-    const uint32_t lo = std::max(first, 0x2000u) - 0x2000u;
-    const uint32_t hi = std::min(end, 0x2400u) - 0x2000u;
-    uint8_t bits = 0;
-    for (uint32_t idx = lo; idx < hi; ++idx) bits |= kScalarDirtyMask[idx];
-    if (bits & kDirtyVp) ++dirty.vp_scissor_gen;
-    if (bits & kDirtyPso) ++dirty.pso_gen;
-    if (bits & kDirtyDss) ++dirty.dss_gen;
-    if (bits & kDirtyRaster) ++dirty.raster_gen;
-    if (bits & kDirtySys) ++dirty.sys_gen;
-  }
-}
-
-inline void ApplyRecordTracked(const uint32_t* record, size_t size, uint32_t* registers,
-                               SubmissionBatch::RegisterDirtyState& dirty,
-                               SubmissionBatch::EncoderState& es) {
-  while (size >= 2) {
-    const uint32_t h = *record++;
-    --size;
-    if (h & native_x_renderer::CompactRegisters::kTag) {
-      const uint32_t count = (h >> 16) & 0x7FFFu;
-      const uint32_t first = h & 0xFFFFu;
-      uint32_t* dst = registers + first;
-      if (!count) {
-        *dst = *record++;
-        --size;
-        MarkRegisterRangeDirty(first, 1u, dirty, es);
-        continue;
-      }
-      if (count > size) return;
-      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
-      MarkRegisterRangeDirty(first, count, dirty, es);
-      record += count;
-      size -= count;
-      continue;
-    }
-    const uint32_t count = h & 0xFFFFFFu;
-    if (count > size - 1) return;
-    const uint32_t first = *record++;
-    uint32_t* dst = registers + first;
-    if ((h >> 24) == native_x_renderer::RegisterRecord::kShadow) {
-      for (uint32_t i = 0; i < count; ++i) dst[i] = std::byteswap(record[i]);
-    } else {
-      std::memcpy(dst, record, size_t(count) * sizeof(uint32_t));
-    }
-    MarkRegisterRangeDirty(first, count, dirty, es);
-    record += count;
-    size -= 1 + count;
-  }
-  dirty.active = true;
-}
-
-}  // namespace
 struct GuestExecutor::Impl {
   CpuWriteWatch cpu_write_watch;
   std::atomic<bool> cpu_dirty_pending{false};
@@ -251,16 +106,11 @@ struct GuestExecutor::Impl {
   std::atomic<uint64_t> cpu_notification_bytes{0};
   double last_timing_serialization_ms = 0.0;
   uint32_t ShadowMapScale() const {
-    if (cached_shadow_scale == 0) {
-      return render_scale == 1 ? 1u : (render_scale == RenderScale::k1_5x ? RenderScale::k1_5x : 2u);
-    }
-    return RenderScale{cached_shadow_scale}.Supported() ? cached_shadow_scale : 1u;
+    return ComputeShadowMapScale(render_scale, cached_shadow_scale);
   }
   uint32_t SurfaceScale(const GuestSurface& s) const {
-    if (s.depth && s.width == 1024 && s.height == 1024) return ShadowMapScale();
-    if (fast_path && !retain_all && cached_native_small_targets &&
-        s.width == 320 && s.height == 180) return 1;
-    return render_scale;
+    return ComputeSurfaceScale(s, render_scale, cached_shadow_scale,
+                               fast_path, retain_all, cached_native_small_targets);
   }
   Rect HostRect(Rect guest, uint32_t scale) const {
     Rect host{};
@@ -280,58 +130,6 @@ struct GuestExecutor::Impl {
 
   bool UpsampleLighting(id<MTLTexture> destination, std::string& error) {
     if (!light_upsample_pso || light_upsample_format != destination.pixelFormat) {
-      static const char* shader = R"metal(
-#include <metal_stdlib>
-using namespace metal;
-vertex float4 light_vertex(uint id [[vertex_id]]) {
-  return float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0, 1);
-}
-fragment half4 light_fragment(float4 position [[position]],
-                              texture2d<half, access::read> light [[texture(0)]],
-                              depth2d<float, access::sample> coarse [[texture(1)]],
-                              depth2d<float, access::read> scene [[texture(2)]]) {
-  constexpr sampler s_gather(coord::normalized, filter::nearest, address::clamp_to_edge);
-  int2 size(light.get_width(), light.get_height());
-  uint2 sp = uint2(position.xy);
-  uint2 smax = uint2(scene.get_width() - 1, scene.get_height() - 1);
-  float z = scene.read(sp);
-  float zL = scene.read(uint2(sp.x > 0 ? sp.x - 1 : 0, sp.y));
-  float zR = scene.read(uint2(sp.x < smax.x ? sp.x + 1 : smax.x, sp.y));
-  float zU = scene.read(uint2(sp.x, sp.y > 0 ? sp.y - 1 : 0));
-  float zD = scene.read(uint2(sp.x, sp.y < smax.y ? sp.y + 1 : smax.y));
-  half slope = half(min(abs(z - zL), abs(z - zR)) + min(abs(z - zU), abs(z - zD)));
-  half inv_sigma = half(1.0h) / max(slope * half(3.5h), half(1.5e-4h));
-  float2 p = position.xy * float2(size) / float2(scene.get_width(), scene.get_height()) - 0.5f;
-  int2 origin = int2(floor(p));
-  half2 f = half2(fract(p));
-  float2 gather_uv = (float2(origin) + 1.0f) / float2(size);
-  float4 cz = coarse.gather(s_gather, gather_uv);
-  // Metal gather component mapping: w=(0,0), z=(1,0), x=(0,1), y=(1,1)
-  half4 delta = half4(abs(float4(cz.w, cz.z, cz.x, cz.y) - z));
-  uint2 xy0 = uint2(clamp(origin, int2(0), size - 1));
-  uint2 xy1 = uint2(clamp(origin + int2(1, 0), int2(0), size - 1));
-  uint2 xy2 = uint2(clamp(origin + int2(0, 1), int2(0), size - 1));
-  uint2 xy3 = uint2(clamp(origin + int2(1, 1), int2(0), size - 1));
-  half4 spatial = half4((half(1.0h) - f.x) * (half(1.0h) - f.y),
-                        f.x * (half(1.0h) - f.y),
-                        (half(1.0h) - f.x) * f.y,
-                        f.x * f.y);
-  half4 r = delta * inv_sigma;
-  half4 r2 = r * r;
-  half4 w = spatial / (half(1.0h) + r2 * r2);
-  half4 c0 = light.read(xy0);
-  half4 c1 = light.read(xy1);
-  half4 c2 = light.read(xy2);
-  half4 c3 = light.read(xy3);
-  half4 color = c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w;
-  half sum = w.x + w.y + w.z + w.w;
-  if (sum > half(1e-4h)) return color / sum;
-  half min01 = min(delta.x, delta.y);
-  half min23 = min(delta.z, delta.w);
-  if (min01 <= min23) return (delta.x <= delta.y) ? c0 : c1;
-  return (delta.z <= delta.w) ? c2 : c3;
-}
-)metal";
       NSError* ns_error = nil;
       auto opt = [MTLCompileOptions new];
       if (@available(macOS 15.0, *)) {
@@ -342,7 +140,7 @@ fragment half4 light_fragment(float4 position [[position]],
         opt.fastMathEnabled = YES;
 #pragma clang diagnostic pop
       }
-      auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:shader]
+      auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kHalfResLightUpsampleShader]
                                      options:opt error:&ns_error];
       if (!lib) { error = ns_error.localizedDescription.UTF8String; return false; }
       auto desc = [MTLRenderPipelineDescriptor new];
@@ -391,24 +189,8 @@ fragment half4 light_fragment(float4 position [[position]],
       }
     }
     if (!half_res_depth_copy_pso) {
-      static NSString* const kSrc =
-          @"#include <metal_stdlib>\n"
-           "using namespace metal;\n"
-           "struct VOut { float4 pos [[position]]; float2 uv; };\n"
-           "vertex VOut vs_copy(uint vid [[vertex_id]]) {\n"
-           "  VOut o;\n"
-           "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
-           "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-           "  o.uv = float2(p.x, 1.0 - p.y);\n"
-           "  return o;\n"
-           "}\n"
-           "struct FOut { float depth [[depth(any)]]; };\n"
-           "fragment FOut fs_copy(VOut in [[stage_in]], depth2d<float> src [[texture(0)]]) {\n"
-           "  constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
-           "  FOut o; o.depth = src.sample(s, in.uv); return o;\n"
-           "}\n";
       NSError* err = nil;
-      id<MTLLibrary> lib = [device newLibraryWithSource:kSrc options:nil error:&err];
+      id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kHalfResDepthCopyShader] options:nil error:&err];
       if (!lib) { error = "half-res depth copy shader compile failed"; return false; }
       auto pd = [MTLRenderPipelineDescriptor new];
       pd.vertexFunction = [lib newFunctionWithName:@"vs_copy"];
@@ -743,51 +525,6 @@ fragment half4 light_fragment(float4 position [[position]],
   bool latest_temporal_valid = false;
   bool latest_frame_was_fmv = false;
 
-  static float Halton(uint32_t index, uint32_t base) {
-    float f = 1.0f, r = 0.0f;
-    while (index > 0) {
-      f /= float(base);
-      r += f * float(index % base);
-      index /= base;
-    }
-    return r;
-  }
-
-  static bool Invert4x4(const float m[16], float invOut[16]) {
-    double inv[16];
-    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
-    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
-    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
-    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
-    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
-    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
-    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
-    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
-    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
-    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
-    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
-    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
-    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
-    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
-    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
-    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
-    double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
-    det = 1.0 / det;
-    for (int i = 0; i < 16; ++i) invOut[i] = float(inv[i] * det);
-    return true;
-  }
-
-  static void Mul4x4ColMajor(const float a[16], const float b[16], float out[16]) {
-    for (int col = 0; col < 4; ++col) {
-      for (int row = 0; row < 4; ++row) {
-        double sum = 0.0;
-        for (int k = 0; k < 4; ++k) sum += double(a[k * 4 + row]) * double(b[col * 4 + k]);
-        out[col * 4 + row] = float(sum);
-      }
-    }
-  }
-
   void RefreshFrameSettings() {
     const auto& settings = GetNativeMetalSettings();
     const uint32_t next_msaa = settings.msaa.Get();
@@ -890,25 +627,11 @@ fragment half4 light_fragment(float4 position [[position]],
   bool aspect_box = false;
 
   uint32_t EffectiveMaxMsaaEnum() const {
-    if (!fast_path || retain_all) return 2u;
-    if (msaa_override == 1u) return 0u;  // xenos::MsaaSamples::k1X
-    if (msaa_override == 2u) return 1u;  // xenos::MsaaSamples::k2X
-    if (msaa_override == 4u) return 2u;  // xenos::MsaaSamples::k4X
-    return cached_metalfx ? 0u : 1u;
+    return ComputeEffectiveMaxMsaaEnum(fast_path, retain_all, msaa_override, cached_metalfx);
   }
 
   GuestSurface EffectiveSurface(GuestSurface s) const {
-    if (!s) return s;
-    const uint32_t cur_msaa = (s.surface_info >> 16) & 3u;
-    if (fast_path && !retain_all && msaa_override == 4u && cur_msaa == 1u) {
-      s.surface_info = (s.surface_info & ~(3u << 16)) | (2u << 16);
-      return s;
-    }
-    const uint32_t max_msaa = EffectiveMaxMsaaEnum();
-    if (cur_msaa > max_msaa) {
-      s.surface_info = (s.surface_info & ~(3u << 16)) | (max_msaa << 16);
-    }
-    return s;
+    return ComputeEffectiveSurface(s, fast_path, retain_all, msaa_override, cached_metalfx);
   }
 
   void InvalidateResolvedCpuWrite(uint32_t address, uint32_t size) {
@@ -2390,14 +2113,7 @@ fragment half4 light_fragment(float4 position [[position]],
         }
         const bool observe = GetNativeMetalSettings().observe_submissions.Get();
         const uint32_t delay_us = GetNativeMetalSettings().retirement_delay_us.Get();
-        auto swap_for_endian = [](uint32_t value, uint32_t endian_bits) -> uint32_t {
-          switch (endian_bits & 3u) {
-            case 2u: return __builtin_bswap32(value);  // k8in32
-            case 1u: return ((value & 0x00FF00FFu) << 8) | ((value & 0xFF00FF00u) >> 8);  // k8in16
-            default: return value;
-          }
-        };
-        auto on_gpu_complete = [this, r, observe, delay_us, swap_for_endian](bool gpu_ok, uint32_t status) {
+        auto on_gpu_complete = [this, r, observe, delay_us](bool gpu_ok, uint32_t status) {
           if (!gpu_ok || failed || retirement_aborted.load(std::memory_order_acquire)) {
             retirement_aborted.store(true, std::memory_order_release);
             retirements_failed.fetch_add(1, std::memory_order_relaxed);
@@ -2446,7 +2162,7 @@ fragment half4 light_fragment(float4 position [[position]],
                 const uint32_t ctr_val =
                     vblank_counter ? vblank_counter->load(std::memory_order_acquire) : 0u;
                 actions.push_back({GuestExecutor::SyncAction::Kind::kWrite32, ctr_addr,
-                                   swap_for_endian(ctr_val, ctr_raw & 3u), 0u, 0u});
+                                   SwapForEndian(ctr_val, ctr_raw & 3u), 0u, 0u});
                 standalone_counters_written.fetch_add(1, std::memory_order_relaxed);
               }
               for (const auto& act : r.sync_actions) {
@@ -2477,8 +2193,8 @@ fragment half4 light_fragment(float4 position [[position]],
               // Hybrid mode (Step 2): write retirement pair directly from Metal completion.
               const uint32_t prog_addr = r.progress_dest_raw & ~3u;
               const uint32_t seq_addr = r.seq_dest_raw & ~3u;
-              const uint32_t prog_word = swap_for_endian(r.progress_val, r.progress_dest_raw & 3u);
-              const uint32_t seq_word = swap_for_endian(r.seq_val, r.seq_dest_raw & 3u);
+              const uint32_t prog_word = SwapForEndian(r.progress_val, r.progress_dest_raw & 3u);
+              const uint32_t seq_word = SwapForEndian(r.seq_val, r.seq_dest_raw & 3u);
               if (!write_u32(prog_addr, prog_word) || !write_u32(seq_addr, seq_word)) {
                 retirement_aborted.store(true, std::memory_order_release);
                 retirements_failed.fetch_add(1, std::memory_order_relaxed);
