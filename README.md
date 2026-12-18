@@ -52,22 +52,25 @@ Want to build from source or try dev builds? See [docs/BUILDING.md](docs/BUILDIN
 
 ## Performance
 
-On an Apple M3 Pro, *Cosmic Destruction* runs at **4K 120 FPS** (MetalFX Spatial), **1440p 150+ FPS**, and **720p 240 FPS** using the Native Metal backend.
+On an Apple M3 Pro (**v1.2.0**, Native Metal backend, 180 Hz cap):
+- **720p:** **179–180 FPS displayed** (locked to 180 Hz even in heavy scenes; 240 FPS cap available)
+- **1440p:** **180 FPS displayed** in heavy scenes (`185 FPS` guest submit; `4.72 ms` GPU med)
+- **4K native:** **178 FPS displayed** in normal scenes (`4.90 ms` GPU med), **~101 FPS displayed** in heavy 1,512-draw scenes (`14.43 ms` GPU med)
 
 <details>
 <summary>M3 Pro benchmark breakdown</summary>
 
-Measured in-game on an M3 Pro using the Native Metal backend:
+Measured on an Apple M3 Pro using the Native Metal backend (`v1.2.0`, commit `c685044`, 180 Hz cap, `2560×1440` window with internal resolution scaling for the 720p/1440p/4K rows):
 
-| Resolution | Available caps | Recommended cap | Observed in-game |
+| Resolution | Available caps | Recommended cap | Observed in-game (v1.2.0) |
 | --- | --- | ---: | ---: |
-| 720p native | 60 / 120 / 180 / 240 | 240 FPS | ~250 FPS (~231 displayed) |
-| 1080p native | 60 / 120 / 180 / 240 | 180 FPS | ~189 FPS (~179 displayed) |
-| 1440p native | 60 / 120 / 180 / 240 | 120–180 FPS | ~157–160 FPS (~156+ displayed) |
-| 4K (MetalFX Spatial) | 60 / 120 | 120 FPS | ~123 FPS (~120 displayed) |
-| 4K native | 60 | 60 FPS | ~61 FPS (~60 displayed) |
+| 720p native (`scale=1`) | 60 / 120 / 180 / 240 | 180–240 FPS | ~185 FPS guest (~179–180 displayed @ 180 Hz cap) |
+| 1080p native | 60 / 120 / 180 / 240 | 180 FPS | ~189 FPS (~179 displayed) *(prior baseline)* |
+| 1440p native (`scale=2`) | 60 / 120 / 180 / 240 | 180 FPS | ~185 FPS guest (~177–180 displayed @ 180 Hz cap) |
+| 4K (MetalFX Spatial) | 60 / 120 | 120 FPS | ~123 FPS (~120 displayed) *(prior baseline)* |
+| 4K native (`scale=3`) | 60 / 120 | 60–120 FPS | ~102 FPS heavy / ~178 displayed normal |
 
-30 FPS is also available in the launcher. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#m3-pro-performance) for measurement notes.
+30 FPS is also available in the launcher. See [docs/BENCHMARKING.md](docs/BENCHMARKING.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#m3-pro-performance) for measurement notes.
 
 </details>
 
